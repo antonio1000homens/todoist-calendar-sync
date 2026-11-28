@@ -1533,6 +1533,31 @@ test("active Calendar exception updates the recurring Todoist task but preserves
   assert.equal(state.audits.some((entry) => entry.action === "todoist_recurrence_calendar_active_exception_applied"), true);
 });
 
+test("a stale active exception cannot overwrite newer Calendar series metadata", async () => {
+  const current = instance("current", "2026-09-06", "2026-09-07");
+  const moved = { ...current, start: { date: "2026-09-09" }, end: { date: "2026-09-10" },
+    summary: "Old exception title" };
+  const next = instance("next", "2026-09-13", "2026-09-14");
+  const seriesTitle = "Renamed Calendar series";
+  const link = { ...linkFor(moved), calendarProgressVersion: 1, syncedTitle: seriesTitle, syncedDescription: "" };
+  const state = new FakeState(link);
+  const task = { id: link.taskId, project_id: profiles[PROFILE].todoistProjectId, content: seriesTitle, description: "",
+    due: { date: "2026-09-06", string: "every day", is_recurring: true } };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", summary: seriesTitle, description: "",
+    start: { date: "2026-09-06" }, end: { date: "2026-09-07" }, recurrence: ["RRULE:FREQ=DAILY"],
+    etag: "master-v2", extendedProperties: { shared: { taskId: link.taskId } } };
+  const clients = fakeClients(state, [moved, next], new Map([[task.id, task]]), moved, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.process({ id: "stale-active-exception", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-09-06T10:00:00Z", headers: {}, body: "" });
+
+  assert.equal(clients.todoistRecurringUpdates.length, 1);
+  assert.equal(clients.todoistRecurringUpdates[0].stored.due.date, "2026-09-09");
+  assert.equal(clients.todoistRecurringUpdates[0].stored.content, seriesTitle);
+  assert.equal(state.mappingsByTask.get(task.id).syncedTitle, seriesTitle);
+});
+
 test("deleting a Todoist-native Calendar master deletes its task and a stale completion cannot recreate it", async () => {
   const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
   const master = { ...toCalendarEvent(task), id: "todoist-master", status: "confirmed" };
