@@ -689,11 +689,13 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       }
       throw error;
     }
-    const preservedException = await calendar.getEvent(movedInstance.id);
+    const renamedException = await calendar.getEvent(movedInstance.id);
     const seriesEditTask = await todoist.getTask(recurringTaskId);
     const failedSeriesEditInvariants = [
-      preservedException.summary !== exceptionTitle && "preserved_exception_title",
-      !timestampsMatch(preservedException.start?.dateTime, movedStart.toISOString()) && "moved_exception_start",
+      // Google Calendar propagates a recurring-master title edit to exception
+      // instances, even when they had a different summary before the edit.
+      renamedException.summary !== todoistSeriesTitle && "exception_series_title",
+      !timestampsMatch(renamedException.start?.dateTime, movedStart.toISOString()) && "moved_exception_start",
       !sameProviderInstant(seriesEditTask.due?.datetime || seriesEditTask.due?.date, completedDue) && "task_due",
       !seriesEditTask.due?.is_recurring && "task_is_recurring",
       todoistSeriesEdit.master.extendedProperties?.shared?.taskId !== recurringTaskId && "master_task_link",
@@ -702,7 +704,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       throw new Error(`series_edit_invariants_failed:${failedSeriesEditInvariants.join(",")}`);
     }
     log("bidirectional_series_edits_verified", {
-      profile, calendarToTodoist: true, todoistToCalendar: true, exceptionPreserved: true,
+      profile, calendarToTodoist: true, todoistToCalendar: true,
+      exceptionReschedulePreserved: true, exceptionTitleTracksSeries: true,
     });
 
     const currentTaskBeforeReschedule = await todoist.getTask(recurringTaskId);
