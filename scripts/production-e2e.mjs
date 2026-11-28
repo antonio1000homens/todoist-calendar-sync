@@ -734,26 +734,41 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         ...(currentTaskBeforeReschedule.due.timezone ? { timezone: currentTaskBeforeReschedule.due.timezone } : {}),
       },
     });
-    await poll(
-      `${profile} Todoist current occurrence reschedule patches only the mapped Calendar instance`, timeoutMs,
-      async () => {
-        const [task, instance, master, mapping] = await Promise.all([
-          todoist.getTask(recurringTaskId),
-          calendar.getEvent(recurrenceMappingBeforeReschedule.activeInstanceId),
-          calendar.getEvent(recurringEventId),
-          providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
-        ]);
-        return { task, instance, master, mapping };
-      },
-      ({ task, instance, master, mapping }) => task.due?.is_recurring
-        && timestampsMatch(task.due.datetime || task.due.date, movedCurrentDue)
-        && timestampsMatch(instance.start?.dateTime, movedCurrentDue)
-        && (instance.originalStartTime?.dateTime || instance.originalStartTime?.date) === immutableOriginalStart
-        && JSON.stringify(master.recurrence) === JSON.stringify(masterRuleBeforeReschedule)
-        && mapping?.activeInstanceId === recurrenceMappingBeforeReschedule.activeInstanceId
-        && mapping.originalStart === immutableOriginalStart
-        && timestampsMatch(mapping.activeEffectiveStart, movedCurrentDue),
-    );
+    let todoistRescheduleState;
+    try {
+      await poll(
+        `${profile} Todoist current occurrence reschedule patches only the mapped Calendar instance`, timeoutMs,
+        async () => {
+          const [task, instance, master, mapping] = await Promise.all([
+            todoist.getTask(recurringTaskId),
+            calendar.getEvent(recurrenceMappingBeforeReschedule.activeInstanceId),
+            calendar.getEvent(recurringEventId),
+            providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+          ]);
+          return { task, instance, master, mapping };
+        },
+        ({ task, instance, master, mapping }) => {
+          todoistRescheduleState = {
+            task_due: task.due?.is_recurring
+              && timestampsMatch(task.due.datetime || task.due.date, movedCurrentDue),
+            instance_start: timestampsMatch(instance.start?.dateTime, movedCurrentDue),
+            original_start_preserved: (instance.originalStartTime?.dateTime || instance.originalStartTime?.date)
+              === immutableOriginalStart,
+            master_recurrence_preserved: JSON.stringify(master.recurrence) === JSON.stringify(masterRuleBeforeReschedule),
+            mapping_instance_preserved: mapping?.activeInstanceId === recurrenceMappingBeforeReschedule.activeInstanceId,
+            mapping_original_start_preserved: mapping?.originalStart === immutableOriginalStart,
+            mapping_due: timestampsMatch(mapping?.activeEffectiveStart, movedCurrentDue),
+          };
+          return Object.values(todoistRescheduleState).every(Boolean);
+        },
+      );
+    } catch (error) {
+      if (error instanceof AcceptanceTimeoutError && todoistRescheduleState) {
+        throw new Error(`series_edit_todoist_reschedule_failed:${Object.entries(todoistRescheduleState)
+          .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+      }
+      throw error;
+    }
     const movedCurrentTask = await todoist.getTask(recurringTaskId);
     await todoist.updateRecurringOccurrence(movedCurrentTask, {
       content: movedCurrentTask.content,
