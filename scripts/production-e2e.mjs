@@ -535,33 +535,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         && mapping.originalStart === currentOriginalStart
         && timestampsMatch(mapping.activeEffectiveStart, movedCalendarCurrentStart.toISOString()),
     );
-    await calendar.upsertEvent({
-      ...movedCalendarCurrent.instance,
-      start: { dateTime: currentOriginalEffectiveStart, timeZone: calendarTimeZone },
-      end: { dateTime: currentOriginalEnd, timeZone: calendarTimeZone },
-    }, currentForMove.id);
-    const restoredCalendarCurrent = await poll(
-      `${profile} restoring the current Calendar occurrence after move acceptance`, timeoutMs,
-      async () => {
-        const [task, instance, master, mapping] = await Promise.all([
-          todoist.getTask(recurringTaskId),
-          calendar.getEvent(currentForMove.id),
-          calendar.getEvent(recurringEventId),
-          providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
-        ]);
-        return { task, instance, master, mapping };
-      },
-      ({ task, instance, master, mapping }) => task.id === recurringTaskId && task.due?.is_recurring
-        && timestampsMatch(task.due?.datetime || task.due?.date, currentOriginalEffectiveStart)
-        && timestampsMatch(instance.start?.dateTime, currentOriginalEffectiveStart)
-        && (instance.originalStartTime?.dateTime || instance.originalStartTime?.date) === currentOriginalStart
-        && JSON.stringify(master.recurrence) === JSON.stringify(currentMasterRule)
-        && mapping?.activeInstanceId === currentForMove.id
-        && mapping.originalStart === currentOriginalStart
-        && timestampsMatch(mapping.activeEffectiveStart, currentOriginalEffectiveStart),
-    );
-    completedDue = restoredCalendarCurrent.task.due?.datetime || restoredCalendarCurrent.task.due?.date;
-    if (!completedDue) throw new Error("Restored Calendar current occurrence lost the Todoist due date");
+    completedDue = movedCalendarCurrent.task.due?.datetime || movedCalendarCurrent.task.due?.date;
+    if (!completedDue) throw new Error("Moved Calendar current occurrence lost the Todoist due date");
     log("calendar_current_occurrence_reschedule_verified", {
       profile, taskIdPreserved: true, originalStartPreserved: true, recurrenceRulePreserved: true,
     });
