@@ -707,7 +707,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       throw new Error("Todoist current-occurrence reschedule acceptance requires a timed mapped instance");
     }
     const movedCurrentDue = new Date(Date.parse(currentDueBeforeReschedule) + 30 * 60 * 1000).toISOString();
-    await todoist.updateRecurringOccurrence(currentTaskBeforeReschedule, {
+    const todoistRescheduleWriteback = await todoist.updateRecurringOccurrence(currentTaskBeforeReschedule, {
       content: currentTaskBeforeReschedule.content,
       description: currentTaskBeforeReschedule.description || "",
       due: {
@@ -716,6 +716,19 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         ...(currentTaskBeforeReschedule.due.timezone ? { timezone: currentTaskBeforeReschedule.due.timezone } : {}),
       },
     });
+    const todoistRescheduleWriteReadback = {
+      task_id: todoistRescheduleWriteback.id === recurringTaskId,
+      task_recurring: Boolean(todoistRescheduleWriteback.due?.is_recurring),
+      task_due: todoistRescheduleWriteback.due?.is_recurring
+        && timestampsMatch(todoistRescheduleWriteback.due.datetime || todoistRescheduleWriteback.due.date, movedCurrentDue),
+    };
+    log("todoist_current_occurrence_reschedule_write_readback", {
+      profile, ...todoistRescheduleWriteReadback,
+    });
+    if (Object.values(todoistRescheduleWriteReadback).some((passed) => !passed)) {
+      throw new Error(`series_edit_todoist_reschedule_write_failed:${Object.entries(todoistRescheduleWriteReadback)
+        .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+    }
     let todoistRescheduleState;
     try {
       await poll(
