@@ -559,9 +559,10 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         && mapping.originalStart === currentOriginalStart
         && timestampsMatch(mapping.activeEffectiveStart, currentOriginalEffectiveStart),
     );
-    // Provider callbacks can deliver a duplicate restoration after readbacks
-    // converge. Let those callbacks settle before issuing the next Todoist edit.
-    await sleep(90_000);
+    // Provider callbacks can deliver a delayed restoration after readbacks
+    // converge. Let the complete callback chain settle before issuing the next
+    // Todoist edit.
+    await sleep(180_000);
     const settledCalendarCurrent = await poll(
       `${profile} current Calendar occurrence restoration settles`, timeoutMs,
       async () => {
