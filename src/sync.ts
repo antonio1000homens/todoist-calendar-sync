@@ -1785,13 +1785,36 @@ export class Synchronizer {
         existingMirrorPreserved: true, outcome: "source_left_unchanged",
       });
     }
-    // The active instance may be an exception created before a later master
-    // metadata edit. Its summary/description can therefore be stale even when
-    // the master and provider mapping already contain the newer series value.
-    // This Todoist task represents the Calendar-owned series, so use the
-    // verified master metadata while applying the instance's date/exception.
-    const seriesSummary = normalizedText(master.summary) || "Untitled calendar event";
-    const seriesDescription = normalizedDescription(master.description);
+    // The active instance may be a stale exception. Resolve metadata against
+    // the last confirmed mapping baseline so this delayed Calendar event does
+    // not overwrite a newer Todoist edit (or vice versa).
+    const masterSummary = normalizedText(master.summary) || "Untitled calendar event";
+    const masterDescription = normalizedDescription(master.description);
+    const taskSummary = normalizedText(task.content);
+    const taskDescription = normalizedDescription(task.description);
+    const baselineSummary = mapping.syncedTitle;
+    const baselineDescription = mapping.syncedDescription;
+    const taskTitleChanged = baselineSummary !== undefined && taskSummary !== baselineSummary;
+    const masterTitleChanged = baselineSummary !== undefined && masterSummary !== baselineSummary;
+    const taskDescriptionChanged = baselineDescription !== undefined && taskDescription !== baselineDescription;
+    const masterDescriptionChanged = baselineDescription !== undefined && masterDescription !== baselineDescription;
+    const titleUnverifiable = baselineSummary === undefined && taskSummary !== masterSummary;
+    const descriptionUnverifiable = baselineDescription === undefined && taskDescription !== masterDescription;
+    if ((taskTitleChanged && masterTitleChanged) || (taskDescriptionChanged && masterDescriptionChanged)
+      || titleUnverifiable || descriptionUnverifiable) {
+      return this.state.audit(delivery.profile, "calendar_owned_metadata_conflict", {
+        seriesId: mapping.seriesId, taskId: task.id, masterEventId: master.id,
+        fields: [
+          ...(taskTitleChanged && masterTitleChanged || titleUnverifiable ? ["title"] : []),
+          ...(taskDescriptionChanged && masterDescriptionChanged || descriptionUnverifiable ? ["description"] : []),
+        ], reason: "concurrent_edits_or_missing_baseline",
+      });
+    }
+    const seriesSummary = taskTitleChanged ? taskSummary : masterSummary;
+    const seriesDescription = taskDescriptionChanged ? taskDescription : masterDescription;
+    const nextSyncedTitle = taskTitleChanged && !masterTitleChanged ? mapping.syncedTitle : seriesSummary;
+    const nextSyncedDescription = taskDescriptionChanged && !masterDescriptionChanged
+      ? mapping.syncedDescription : seriesDescription;
     const metadataMatches = normalizedText(task.content) === seriesSummary
       && normalizedDescription(task.description) === seriesDescription;
     let nextTask = task;
@@ -1823,8 +1846,8 @@ export class Synchronizer {
       originalStart,
       activeEffectiveStart: eventEffectiveStart(current),
       calendarProgressVersion: 1,
-      syncedTitle: seriesSummary,
-      syncedDescription: seriesDescription,
+      syncedTitle: nextSyncedTitle,
+      syncedDescription: nextSyncedDescription,
       ...(eventEffectiveStart(current) ? { syncedDue: eventEffectiveStart(current) } : {}),
       updatedAt: new Date().toISOString(),
     };
