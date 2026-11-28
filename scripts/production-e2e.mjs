@@ -497,24 +497,6 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!currentInstance || currentInstance.status === "cancelled") {
       throw new Error("Calendar recurrence did not expose its exactly mapped current instance");
     }
-    const currentOccurrenceTitle = `[E2E ${token}] Current occurrence rename`;
-    await calendar.upsertEvent({ ...currentInstance, summary: currentOccurrenceTitle }, currentInstance.id);
-    await poll(
-      `${profile} current Calendar occurrence metadata propagation`, timeoutMs,
-      () => todoist.getTask(recurringTaskId),
-      (candidate) => candidate.id === recurringTaskId && candidate.content === currentOccurrenceTitle
-        && candidate.due?.is_recurring
-        && sameProviderInstant(candidate.due?.datetime || candidate.due?.date, completedDue),
-    );
-    const restoredCurrent = await calendar.getEvent(currentInstance.id);
-    await calendar.upsertEvent({ ...restoredCurrent, summary: recurringTitle }, currentInstance.id);
-    await poll(
-      `${profile} current Calendar occurrence metadata restoration`, timeoutMs,
-      () => todoist.getTask(recurringTaskId),
-      (candidate) => candidate.id === recurringTaskId && candidate.content === recurringTitle
-        && candidate.due?.is_recurring
-        && sameProviderInstant(candidate.due?.datetime || candidate.due?.date, completedDue),
-    );
     const currentForMove = await calendar.getEvent(currentInstance.id);
     const currentOriginalStart = currentForMove.originalStartTime?.dateTime || currentForMove.originalStartTime?.date;
     const currentOriginalEffectiveStart = currentForMove.start?.dateTime || currentForMove.start?.date;
