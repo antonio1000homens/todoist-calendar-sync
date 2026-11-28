@@ -1785,8 +1785,15 @@ export class Synchronizer {
         existingMirrorPreserved: true, outcome: "source_left_unchanged",
       });
     }
-    const metadataMatches = normalizedText(task.content) === (normalizedText(current.summary) || "Untitled calendar event")
-      && normalizedDescription(task.description) === normalizedDescription(current.description);
+    // The active instance may be an exception created before a later master
+    // metadata edit. Its summary/description can therefore be stale even when
+    // the master and provider mapping already contain the newer series value.
+    // This Todoist task represents the Calendar-owned series, so use the
+    // verified master metadata while applying the instance's date/exception.
+    const seriesSummary = normalizedText(master.summary) || "Untitled calendar event";
+    const seriesDescription = normalizedDescription(master.description);
+    const metadataMatches = normalizedText(task.content) === seriesSummary
+      && normalizedDescription(task.description) === seriesDescription;
     let nextTask = task;
     if (!currentStateMatches || !metadataMatches) {
       if (!modeAllowsMutations(delivery, await this.state.mutationAllowed(delivery.profile))) {
@@ -1794,12 +1801,12 @@ export class Synchronizer {
           taskId: task.id, eventId: current.id, masterEventId: master.id, mode: delivery.mode,
         });
       }
-      const payload = toTodoistTask(current);
+      const payload = { ...toTodoistTask(current), content: seriesSummary, description: seriesDescription };
       if (payload.due?.datetime) payload.due.timezone = timeZone;
       nextTask = await todoist.updateRecurringOccurrence(task, payload);
       if (nextTask.id !== task.id || !calendarOwnedRecurringTaskReadback(nextTask, current, recurrence, timeZone).matches
-        || normalizedText(nextTask.content) !== (normalizedText(current.summary) || "Untitled calendar event")
-        || normalizedDescription(nextTask.description) !== normalizedDescription(current.description)) {
+        || normalizedText(nextTask.content) !== seriesSummary
+        || normalizedDescription(nextTask.description) !== seriesDescription) {
         return this.state.audit(delivery.profile, "calendar_recurrence_instance_readback_mismatch", {
           taskId: task.id, eventId: current.id, masterEventId: master.id,
         });
@@ -1816,8 +1823,8 @@ export class Synchronizer {
       originalStart,
       activeEffectiveStart: eventEffectiveStart(current),
       calendarProgressVersion: 1,
-      syncedTitle: normalizedText(current.summary) || "Untitled calendar event",
-      syncedDescription: normalizedDescription(current.description),
+      syncedTitle: seriesSummary,
+      syncedDescription: seriesDescription,
       ...(eventEffectiveStart(current) ? { syncedDue: eventEffectiveStart(current) } : {}),
       updatedAt: new Date().toISOString(),
     };
