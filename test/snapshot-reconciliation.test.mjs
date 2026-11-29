@@ -969,3 +969,71 @@ test("Todoist recurrence retirement follows exact provider reads without a legac
     assert.deepEqual(clients.metrics.calendarUpdates,[]);
   }
 });
+
+test("verified deletion cleanup reports stored identity and transaction conflicts before retiring provider evidence", async () => {
+  for (const [outcome, message] of [
+    ["identity_conflict", /verified deletion cleanup found conflicting stored identities/],
+    ["transaction_conflict", /verified deletion cleanup hit a transaction conflict/],
+    ["deleted", undefined],
+  ]) {
+    const m = { ...mapping(), projectCommentId: "comment-1" };
+    const state = new FakeState(m);
+    const store = new FakeStore(m, baseline(task(), event()));
+    const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: new Map() });
+    const calls = [];
+    const makePair = clients.factory;
+    clients.factory = async profile => {
+      const pair = await makePair(profile);
+      for (const [provider, method] of [[pair.todoist, "getTask"], [pair.calendar, "getEvent"]]) {
+        const read = provider[method];
+        provider[method] = async id => {
+          calls.push(method);
+          return read(id);
+        };
+      }
+      pair.todoist.getComment = async () => ({
+        id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME),
+      });
+      pair.todoist.deleteComment = async () => { calls.push("deleteComment"); };
+      return pair;
+    };
+    state.purgeDeletedPairWithOutcome = async input => {
+      assert.deepEqual(input, {
+        profile: "home", taskId: m.taskId, eventIds: [m.eventId], seriesIds: [],
+        verifiedLegacyRecurrenceEventId: m.eventId,
+      });
+      calls.push("cleanup");
+      return { ok: outcome === "deleted", deletedCount: outcome === "deleted" ? 1 : 0, outcome };
+    };
+    const run = makeReconciler({ state, store, clients }).reconcile("home");
+    if (message) {
+      await assert.rejects(run, error => error.cleanupConflict === outcome && message.test(error.message));
+      assert.deepEqual(calls, ["getTask", "getEvent", "cleanup"]);
+      assert.equal(store.baselines.size, 1);
+      assert.equal(state.audits.find(a => a.action === "todoist_snapshot_reconcile_item_failed").detail.cleanupConflict, outcome);
+    } else {
+      assert.equal((await run).counts.converged, 1);
+      assert.deepEqual(calls, ["getTask", "getEvent", "cleanup", "deleteComment"]);
+      assert.equal(store.baselines.size, 0);
+    }
+  }
+});
+
+test("a missing projection for a completed live task does not authorize legacy recurrence cleanup", async () => {
+  const m = mapping();
+  const completed = task({ is_completed: true });
+  const state = new FakeState(m);
+  const clients = fakeClients({
+    listedTasks: [], taskById: new Map([[m.taskId, completed]]), calendarEvents: new Map(),
+  });
+  let cleanups = 0;
+  state.purgeDeletedPairWithOutcome = async input => {
+    cleanups++;
+    assert.equal(input.verifiedLegacyRecurrenceEventId, undefined);
+    return { ok: true, deletedCount: 0, outcome: "already_absent" };
+  };
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+  assert.equal(result.counts.removed, 1);
+  assert.equal(cleanups, 1);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
