@@ -57,7 +57,7 @@ for (const initialRevision of [undefined, 0, 3]) {
     for (const [index, command] of updates.entries()) {
       const input = command.input;
       // DynamoDB rejects unused expression values, even when the condition succeeds.
-      const referenced = new Set(`${input.UpdateExpression} ${input.ConditionExpression}`.match(/:\\w+/g));
+      const referenced = new Set(`${input.UpdateExpression} ${input.ConditionExpression}`.match(/:[A-Za-z0-9_]+/g));
       assert.deepEqual(new Set(Object.keys(input.ExpressionAttributeValues)), referenced);
       const expectedRevision = index === 0 ? initialRevision : (initialRevision ?? 0) + 1;
       if (expectedRevision === undefined) {
