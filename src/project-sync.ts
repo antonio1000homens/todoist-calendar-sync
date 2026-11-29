@@ -3,7 +3,7 @@ import {defaultProviderClientFactory} from "./mutation-budget.js";
 import { acquireErasureProtocolLease, ErasureEpochChangedError, getErasureEpoch } from "./erasure-protocol.js";
 import { googleCredentials, profileForTodoistProject, profiles, todoistToken } from "./config.js";
 import { attachProjectCommentReference, deleteMappingComments } from "./mapping-comments.js";
-import { GoogleCalendar, Todoist } from "./providers.js";
+import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
 import { hasCanonicalState, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
 import { hasGuardedRecoveryDispatchCandidate } from "./guarded-recovery-dispatch.js";
@@ -387,9 +387,12 @@ export class ProjectAwareSynchronizer {
       // A missing mapping does not prove that another calendar has no native
       // correlation. Resolve every managed calendar before choosing an owner.
       const aliases: Mapping[] = [];
+      const cancelledSeries: Array<{ profile: Profile; eventIds: string[]; seriesIds: string[] }> = [];
       for (const profile of Object.keys(profiles) as Profile[]) {
         const clients=profile===delivery.profile&&localClients?localClients:await this.clients(profile);
-        const alias = await clients.calendar.findByTodoistTaskId?.(eventTask.id);
+        const inspected = await inspectCalendarDeletionAliases(clients.calendar, profile, eventTask.id);
+        const alias = inspected.alias;
+        if (inspected.cancelledSeries) cancelledSeries.push({ profile, ...inspected.cancelledSeries });
         if (alias && alias.status !== "cancelled"
           && !retainedBeforeDeletion.some(item => item.profile === profile && item.eventId === alias.id)) {
           const correlated = this.delegate.mappingFromCalendarCorrelation(profile, alias);
@@ -398,16 +401,42 @@ export class ProjectAwareSynchronizer {
           aliases.push(correlated || { profile, eventId: alias.id, taskId: eventTask.id, updatedAt: alias.updated || new Date().toISOString() });
         }
       }
-      if (aliases.length > 1) throw new Error(`Todoist task ${eventTask.id} has Calendar correlations in multiple profiles`);
+      if (aliases.length > 1 || cancelledSeries.length > 1 || (aliases.length && cancelledSeries.length))
+        throw new Error(`Todoist task ${eventTask.id} has Calendar correlations in multiple profiles`);
       mapping = aliases[0];
       if (!mapping) {
         try {
-          const current = await localClients!.todoist.getTask(eventTask.id);
+          const current = await (localClients || await this.clients(delivery.profile)).todoist.getTask(eventTask.id);
           if (!current.is_deleted) return this.state.audit(delivery.profile,"todoist_stale_delete_replay_suppressed",{
             taskId:eventTask.id,currentUpdatedAt:current.updated_at,
           });
         } catch(error) {
           if (Number((error as {status?:number}).status)!==404) throw error;
+        }
+        const cancelled = cancelledSeries[0];
+        if (cancelled) {
+          if (delivery.mode !== "aws" || !await this.state.mutationAllowed(cancelled.profile)
+            || await this.state.syncBlocked(cancelled.profile, { taskId: eventTask.id })) {
+            return this.state.audit(cancelled.profile, "todoist_cancelled_series_cleanup_suppressed", { taskId: eventTask.id });
+          }
+          const release = await acquireMoveWriterLeases([cancelled.profile], delivery.profile);
+          try {
+            // Re-check mappings and retained history after acquiring the writer
+            // lease, and do not treat partially cleaned operational rows as a noop.
+            if (await this.delegate.providerMappingByTask(cancelled.profile, eventTask.id)
+              || (await this.completedProjectionsByTaskAnyProfile(eventTask.id)).length)
+              throw new Error("Cancelled series correlation changed before cleanup; retry or review");
+            const outcome = await this.state.purgeDeletedPairWithOutcome({
+              ...cancelled, taskId: eventTask.id,
+            });
+            if (!outcome.ok) throw new Error("Cancelled series state changed during cleanup; retry or review");
+            if (outcome.deletedCount) {
+              await this.state.recordMutation(cancelled.profile);
+              return this.state.audit(cancelled.profile, "todoist_deleted_series_state_cleaned", {
+                taskId: eventTask.id, deletedCount: outcome.deletedCount, meaningfulMutation: true,
+              });
+            }
+          } finally { await release(); }
         }
         return this.state.audit(delivery.profile,"todoist_deleted_echo_noop",{
           taskId:eventTask.id,verifiedLocalRoute:true,verifiedNoCrossProfileCorrelation:true,
