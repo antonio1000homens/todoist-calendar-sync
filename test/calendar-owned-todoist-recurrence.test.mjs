@@ -7,9 +7,12 @@ import {
   verifiedCalendarOwnedRecurrence,
   nativeCalendarRecurrenceCandidate,
   matchesCalendarOwnedRecurringRule,
+  matchesCalendarOwnedRecurringRuleAtOccurrence,
   matchesCalendarOwnedRecurringTask,
 } from "../dist/calendar-owned-todoist-recurrence.js";
 import { Todoist } from "../dist/providers.js";
+import { todoistRecurrenceToRrule } from "../dist/todoist-recurrence.js";
+import { classifyTodoistRule } from "../dist/recurrence-semantics.js";
 
 function weeklyMaster(start, rule = "RRULE:FREQ=WEEKLY;COUNT=4") {
   return {
@@ -70,6 +73,25 @@ test("all-day finite weekly recurrence preserves date-only Todoist due values", 
   }, schedule[0], recurrence), true);
 });
 
+test("historical finite weekly projection preserves its remaining inclusive end bound", () => {
+  const master = { id: "finite-historical", status: "confirmed", summary: "Weekly task",
+    start: { date: "2099-09-02" }, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=4"] };
+  const schedule = [2, 9, 16, 23].map((day, index) => ({
+    id: "finite-historical-" + index, recurringEventId: master.id, status: "confirmed",
+    originalStartTime: { date: `2099-09-${String(day).padStart(2, "0")}` },
+    start: { date: `2099-09-${String(day).padStart(2, "0")}` },
+  }));
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  const payload = calendarOwnedRecurringTaskPayload(schedule[1], recurrence, "Europe/London");
+  assert.equal(payload.due.date, "2099-09-09");
+  assert.equal(payload.due.string, "every Wednesday starting 9 Sep 2099 and ending 23 Sep 2099");
+  const task = { id: "finite-projection", ...payload };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[1], recurrence, "Europe/London"), true);
+  assert.equal(matchesCalendarOwnedRecurringTask({ ...task, due: { ...task.due, date: "2099-09-02" } },
+    schedule[1], recurrence, "Europe/London"), false);
+  assert.equal(recurrence.semantic.startDate, "2099-09-02");
+});
+
 test("unsupported or incomplete finite weekly recurrence inventories fail closed", () => {
   const master = weeklyMaster("2026-11-04T14:00:00Z", "RRULE:FREQ=DAILY;COUNT=4");
   const schedule = instances(["2026-11-04T14:00:00Z"]);
@@ -125,6 +147,51 @@ test("daily Calendar rules, including intervals, map to equivalent Todoist recur
   }
 });
 
+test("Calendar-owned recurrence rule remains verifiable when the active Todoist due needs restoration", () => {
+  const master = { id: "master", start: { dateTime: "2026-11-04T15:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=DAILY"] };
+  const recurrence = calendarOwnedTodoistRecurrence(master, [], "Europe/London");
+  const event = { id: "active", recurringEventId: "master", status: "confirmed",
+    originalStartTime: { dateTime: "2026-11-08T15:00:00Z", timeZone: "Europe/London" },
+    start: { dateTime: "2026-11-08T15:00:00Z", timeZone: "Europe/London" },
+    end: { dateTime: "2026-11-08T15:30:00Z", timeZone: "Europe/London" } };
+  const task = { id: "task", due: { datetime: "2026-11-08T15:30:00Z", timezone: "Europe/London",
+    string: recurrence.dueString, is_recurring: true } };
+
+  assert.equal(matchesCalendarOwnedRecurringRule(task, recurrence, "Europe/London"), false,
+    "the active due time differs while the recurrence text remains unchanged");
+  assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence(task, event, recurrence, "Europe/London"), true,
+    "the rule is checked using the immutable Calendar occurrence anchor");
+});
+
+test("historical weekly, monthly, and yearly interval rules project from an active date without resetting phase", () => {
+  const cases = [
+    { rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO", dates: ["2026-11-02", "2026-11-16", "2026-11-30", "2026-12-14"], phrase: "every other mon starting 16 Nov 2026" },
+    { rule: "RRULE:FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=15", dates: ["2026-01-15", "2026-04-15", "2026-07-15", "2026-10-15"], phrase: "every 3 months starting 15 Apr 2026" },
+    { rule: "RRULE:FREQ=YEARLY;INTERVAL=2;BYMONTH=1;BYMONTHDAY=1", dates: ["2023-01-01", "2025-01-01", "2027-01-01", "2029-01-01"], phrase: "every 2 years starting 1 Jan 2025" },
+  ];
+  for (const example of cases) {
+    const master = { id: "interval-master", start: { date: example.dates[0] }, recurrence: [example.rule] };
+    const schedule = example.dates.map((date, index) => ({ id: `interval-${index}`, recurringEventId: master.id,
+      status: "confirmed", originalStartTime: { date }, start: { date } }));
+    assert.equal(nativeCalendarRecurrenceCandidate(master), true, example.rule);
+    const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+    assert.ok(recurrence, example.rule);
+    const active = schedule[1];
+    const payload = calendarOwnedRecurringTaskPayload(active, recurrence, "Europe/London");
+    assert.equal(payload.due.string, example.phrase);
+    const task = { id: "interval-task", ...payload };
+    assert.equal(matchesCalendarOwnedRecurringTask(task, active, recurrence, "Europe/London"), true,
+      `${example.rule}: ${JSON.stringify(calendarOwnedRecurringTaskReadback(task, active, recurrence, "Europe/London"))}`);
+    for (const occurrence of schedule.slice(1)) {
+      const advanced = { ...task, due: { ...task.due, date: occurrence.start.date } };
+      assert.equal(matchesCalendarOwnedRecurringTask(advanced, occurrence, recurrence, "Europe/London"), true,
+        `${example.rule} at ${occurrence.start.date}`);
+    }
+    assert.equal(recurrence.semantic.startDate, example.dates[0], "the immutable RRULE anchor remains unchanged");
+  }
+});
+
 test("all-day native rules and Todoist's normalized no-start recurrence remain valid", () => {
   const shapes = [
     { date: "2099-09-02", rule: "RRULE:FREQ=WEEKLY", normalized: "every Wednesday" },
@@ -138,9 +205,37 @@ test("all-day native rules and Todoist's normalized no-start recurrence remain v
     assert.equal(matchesCalendarOwnedRecurringTask(task, event, recurrence, "Europe/London"), true);
     assert.equal(matchesCalendarOwnedRecurringRule(task, recurrence, "Europe/London"), true);
     assert.equal(matchesCalendarOwnedRecurringRule({ ...task, due: { ...task.due, is_recurring: false } }, recurrence), false);
+    if (rule === "RRULE:FREQ=YEARLY") {
+      for (const phrase of ["every year", "yearly", "annually", "annual", "every 10 Oct",
+        "every 10 October", "every October 10th", "every 10th October", "every Oct 10"]) {
+        const matching = { ...task, due: { ...task.due, string: phrase } };
+        const genericAnnual = ["every year", "yearly", "annually", "annual"].includes(phrase.toLowerCase());
+        assert.equal(todoistRecurrenceToRrule(matching), genericAnnual ? rule : "RRULE:FREQ=YEARLY;BYMONTHDAY=10;BYMONTH=10", phrase);
+        assert.equal(classifyTodoistRule(phrase, { start: date }).semantic.frequency, "YEARLY", phrase);
+        assert.equal(matchesCalendarOwnedRecurringRule(matching, recurrence, "Europe/London"), true, phrase);
+        assert.equal(matchesCalendarOwnedRecurringTask(matching, event, recurrence, "Europe/London"), true, phrase);
+        assert.equal(matchesCalendarOwnedRecurringTask({ ...matching, due: { ...matching.due, date: "2099-11-26" } },
+          event, recurrence, "Europe/London"), false, phrase);
+      }
+    }
   }
 });
 
+
+test("generic annual cadence uses the task's own verified civil date, not the compared occurrence", () => {
+  const master = { id: "master", start: { date: "2027-06-06" }, recurrence: ["RRULE:FREQ=YEARLY"] };
+  const recurrence = calendarOwnedTodoistRecurrence(master, [], "Europe/London");
+  const task = { id: "task", due: { date: "2026-11-26", string: "every year", is_recurring: true } };
+  assert.equal(matchesCalendarOwnedRecurringRule(task, recurrence, "Europe/London"), false);
+  assert.equal(calendarOwnedRecurringTaskReadback(task, master, recurrence, "Europe/London").observed.month, 11);
+  const missing = { ...task, due: { string: "every year", is_recurring: true } };
+  assert.equal(calendarOwnedRecurringTaskReadback(missing, master, recurrence, "Europe/London").observed.recurrenceParsed, false);
+  const timed = weeklyMaster("2027-06-05T23:30:00Z", "RRULE:FREQ=YEARLY");
+  const timedRule = calendarOwnedTodoistRecurrence(timed, [], "Europe/London");
+  const timedTask = { id: "task", due: { datetime: "2027-06-05T23:30:00Z", string: "every year", is_recurring: true } };
+  assert.equal(matchesCalendarOwnedRecurringRule(timedTask, timedRule, "Europe/London"), true);
+  assert.equal(matchesCalendarOwnedRecurringRule(timedTask, timedRule), false);
+});
 
 test("native weekly recurrence checks the London-local day across UTC midnight", () => {
   const master = weeklyMaster("2027-07-06T23:30:00Z", "RRULE:FREQ=WEEKLY;BYDAY=WE");
@@ -165,7 +260,6 @@ test("complex or finite non-weekly Calendar recurrences are never silently appro
     ["2026-11-15", "RRULE:FREQ=MONTHLY;UNTIL=20271231"],
     ["2028-02-29", "RRULE:FREQ=YEARLY"],
     ["2026-11-04", "RRULE:FREQ=WEEKLY;BYDAY=WE,FR"],
-    ["2026-11-04", "RRULE:FREQ=WEEKLY;INTERVAL=2"],
     ["2026-11-04", "RRULE:FREQ=WEEKLY;BYSETPOS=1"],
     ["2026-11-15", "RRULE:FREQ=MONTHLY;BYDAY=3SU"],
   ];
@@ -452,3 +546,102 @@ test("Todoist timezone lookup reads only user resource and exposes the IANA time
   assert.deepEqual(JSON.parse(new URLSearchParams(request.init.body).get("resource_types")), ["user"]);
   assert.equal(new URLSearchParams(request.init.body).get("sync_token"), "*");
 });
+
+
+test("Google default WKST=MO preserves a native timed weekly Friday recurrence", async () => {
+  const start = "2026-11-27T16:00:00Z";
+  const master = weeklyMaster(start, "RRULE:FREQ=WEEKLY;WKST=MO;BYDAY=FR");
+  const schedule = instances([start, "2026-12-04T16:00:00Z", "2026-12-11T16:00:00Z"]);
+  assert.equal(nativeCalendarRecurrenceCandidate(master), true);
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence?.dueString, "every Friday at 4:00pm starting 27 Nov 2026");
+  const implicit = calendarOwnedTodoistRecurrence(weeklyMaster(start, "RRULE:FREQ=WEEKLY;BYDAY=FR"), schedule, "Europe/London");
+  assert.equal(recurrence.dueString, implicit.dueString);
+  const payload = calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London");
+  assert.equal(payload.due.is_recurring, true);
+  assert.equal(payload.due.string, recurrence.dueString);
+  const task = { id: "same-task", due: { datetime: start, is_recurring: true, string: recurrence.dueString } };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true);
+  assert.equal(matchesCalendarOwnedRecurringTask({ ...task, due: { ...task.due, datetime: schedule[1].start.dateTime } },
+    schedule[1], recurrence, "Europe/London"), true);
+  assert.equal(await verifiedCalendarOwnedRecurrence(master, schedule, "Europe/London"), undefined,
+    "explicit exception inventory is still mandatory");
+  for (const rule of [
+    "RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=FR",
+    "RRULE:FREQ=WEEKLY;WKST=XX;BYDAY=FR",
+    "RRULE:FREQ=WEEKLY;WKST=;BYDAY=FR",
+    "RRULE:FREQ=WEEKLY;WKST=MO;WKST=MO;BYDAY=FR",
+    "RRULE:FREQ=WEEKLY;WKST=MO;BYDAY=FR;BYHOUR=16",
+  ]) {
+    const invalid = weeklyMaster(start, rule);
+    assert.equal(nativeCalendarRecurrenceCandidate(invalid), false, rule);
+    assert.equal(calendarOwnedTodoistRecurrence(invalid, schedule, "Europe/London"), undefined, rule);
+  }
+});
+
+test("weekly weekday lists translate through the shared RRULE semantics", async () => {
+  const start = "2026-11-23";
+  const master = {
+    id: "weekday-list", status: "confirmed", start: { date: start },
+    end: { date: "2026-11-24" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE"],
+  };
+  const schedule = ["2026-11-23", "2026-11-25", "2026-11-30"].map((date, index) => {
+    const end = new Date(date + "T00:00:00Z");
+    end.setUTCDate(end.getUTCDate() + 1);
+    return { id: `weekday-instance-${index}`, status: "confirmed", recurringEventId: master.id,
+      originalStartTime: { date }, start: { date }, end: { date: end.toISOString().slice(0, 10) } };
+  });
+  assert.equal(nativeCalendarRecurrenceCandidate(master), true);
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence?.dueString, "every mon, wed starting 23 Nov 2026");
+  const task = { id: "weekday-list-task", due: { date: "2026-11-25", is_recurring: true, string: recurrence.dueString } };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[1], recurrence, "Europe/London"), true);
+});
+
+
+// #551: the provider honors the recurrence expression's starting clause
+// rather than the separately supplied due.date. Exercise both boundaries.
+for (const example of [
+  { name: "annual production reproduction", rule: "RRULE:FREQ=YEARLY",
+    dates: ["2026-01-01", "2027-01-01", "2028-01-01", "2029-01-01"], phrase: "1 Jan 2027" },
+  { name: "daily interval", rule: "RRULE:FREQ=DAILY;INTERVAL=3",
+    dates: ["2026-11-21", "2026-11-24", "2026-11-27", "2026-11-30"], phrase: "24 Nov 2026" },
+  { name: "weekly", rule: "RRULE:FREQ=WEEKLY;BYDAY=MO",
+    dates: ["2026-11-16", "2026-11-23", "2026-11-30", "2026-12-07"], phrase: "23 Nov 2026" },
+  { name: "monthly", rule: "RRULE:FREQ=MONTHLY",
+    dates: ["2026-10-15", "2026-11-15", "2026-12-15", "2027-01-15"], phrase: "15 Nov 2026" },
+  { name: "monthly ordinal", rule: "RRULE:FREQ=MONTHLY;BYDAY=2MO",
+    dates: ["2026-10-12", "2026-11-09", "2026-12-14", "2027-01-11"], phrase: "9 Nov 2026" },
+  { name: "alternate weekly", rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO",
+    dates: ["2026-11-02", "2026-11-16", "2026-11-30", "2026-12-14"], phrase: "16 Nov 2026" },
+  { name: "monthly interval", rule: "RRULE:FREQ=MONTHLY;INTERVAL=3",
+    dates: ["2026-01-15", "2026-04-15", "2026-07-15", "2026-10-15"], phrase: "15 Apr 2026" },
+]) {
+  test("#551: historical " + example.name + " projection preserves master cadence", () => {
+    const master = { id: "historical", status: "confirmed",
+      start: { date: example.dates[0] }, recurrence: [example.rule] };
+    const schedule = example.dates.map((date, index) => ({
+      id: "historical-" + index, recurringEventId: master.id, status: "confirmed",
+      originalStartTime: { date }, start: { date },
+    }));
+    const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+    assert.ok(recurrence, example.name);
+    const active = schedule[1];
+    const payload = calendarOwnedRecurringTaskPayload(active, recurrence, "Europe/London");
+    assert.equal(payload.due.date, example.dates[1]);
+    assert.ok(payload.due.string.endsWith("starting " + example.phrase), payload.due.string);
+    assert.equal(recurrence.startDate, example.dates[0], "master anchor stays immutable");
+    // Readback models Todoist interpreting the generated starting clause.
+    const task = { id: "task", ...payload };
+    assert.equal(matchesCalendarOwnedRecurringTask(task, active, recurrence, "Europe/London"), true);
+    assert.equal(matchesCalendarOwnedRecurringRule(task, recurrence, "Europe/London"), true);
+    const advanced = { ...task, due: { ...task.due, date: example.dates[2] } };
+    assert.equal(matchesCalendarOwnedRecurringTask(advanced, schedule[2], recurrence, "Europe/London"), true,
+      "completion advancement retains original Calendar phase and projected start");
+    assert.equal(matchesCalendarOwnedRecurringTask({ ...task, due: { ...task.due, date: example.dates[0] } },
+      active, recurrence, "Europe/London"), false, "historical provider due must not pass readback");
+    assert.deepEqual(master.start, { date: example.dates[0] });
+    assert.deepEqual(master.recurrence, [example.rule]);
+  });
+}

@@ -1,9 +1,9 @@
 import { ChangeMessageVisibilityCommand, SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { createHash } from "node:crypto";
 import type { SQSRecord } from "aws-lambda";
-import type { Delivery, Profile } from "./types.js";
+import type { Delivery, DeliveryKind, Profile } from "./types.js";
 import { syncMessageGroupId } from "./types.js";
-import { isSafeProviderReplay } from "./safe-provider-replay.js";
+import { isSafeCalendarDeletionReplay, isSafeProviderReplay } from "./safe-provider-replay.js";
 
 /**
  * The source FIFO queue is the retry buffer. Never enqueue a replacement
@@ -34,6 +34,7 @@ type ErrorFields = {
   name?: string;
   cause?: unknown;
   status?: number;
+  code?: string;
   retryAfterMs?: number;
   $retryable?: { throttling?: boolean };
   CancellationReasons?: Array<{ Code?: string }>;
@@ -108,31 +109,59 @@ export function failedDeliveryDisposition(
   delivery: Pick<Delivery, "kind"> | undefined,
   providerMutationObserved: boolean,
   receiveCount: number,
+  calendarItemMutationObserved?: boolean,
+  earlierCalendarMutationObserved = false,
 ): FailedDeliveryDisposition {
   const attempts = Number.isInteger(receiveCount) && receiveCount > 0 ? receiveCount : 1;
   const safeReplay = isSafeProviderReplay(error);
+  const calendarDeletionReplayMarker = delivery?.kind === "calendar" && isSafeCalendarDeletionReplay(error);
+  const safeCalendarDeletionReplay = calendarDeletionReplayMarker && !earlierCalendarMutationObserved;
+  let accountCooldown = false;
+  let calendarTaskChanged = false;
+  const seen = new Set<object>();
+  let cause: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && cause && typeof cause === "object"; depth++) {
+    if (seen.has(cause)) break;
+    seen.add(cause);
+    if (fields(cause).code === "todoist_account_cooldown") accountCooldown = true;
+    if (fields(cause).code === "calendar_delta_task_changed") calendarTaskChanged = true;
+    cause = fields(cause).cause;
+  }
   const transientDynamoDb = isTransientDynamoDbFailure(error);
-  const transientProvider = !transientDynamoDb && (safeReplay || isTransientProviderFailure(error));
+  const calendarChange = delivery?.kind === "calendar" && calendarTaskChanged;
+  const transientProvider = !transientDynamoDb && (accountCooldown || calendarChange || safeReplay
+    || calendarDeletionReplayMarker || isTransientProviderFailure(error));
   if (!transientDynamoDb && !transientProvider) return { kind:"quarantine", reason:"non_transient", receiveCount:attempts };
   // A provider write may already have happened. The DynamoDB state write may
   // have failed after it, so automated replay could duplicate provider writes.
-  if (providerMutationObserved && !safeReplay) return { kind:"quarantine", reason:"partial_provider_mutation", receiveCount:attempts };
+  // Only an explicit completed-item boundary permits a normal Calendar delta
+  // to retry a later cooldown or pre-write edit race after earlier writes.
+  // Unknown boundaries, writes attempted within the failing item, and all
+  // other delivery/error types retain the conservative partial-write guard.
+  const resumableCalendarBoundary = delivery?.kind === "calendar"
+    && calendarItemMutationObserved === false && (accountCooldown || calendarChange);
+  if (providerMutationObserved && !safeReplay && !safeCalendarDeletionReplay && !resumableCalendarBoundary)
+    return { kind:"quarantine", reason:"partial_provider_mutation", receiveCount:attempts };
   // Retry only deliveries whose state is safe to re-read. Reconciliation chunks
   // are idempotent when no provider write has been attempted; repair and
   // erasure-sensitive operations remain quarantined.
-  const retryableKinds = safeReplay ? ["todoist"]
+  const retryableKinds: DeliveryKind[] = accountCooldown ? ["calendar", "todoist", "orphan", "reconcile", "manual", "repair"]
+    : safeCalendarDeletionReplay ? ["calendar"]
+    : safeReplay ? ["todoist"]
     : transientProvider ? ["calendar", "todoist", "reconcile"] : ["calendar", "todoist"];
   if (!delivery || !retryableKinds.includes(delivery.kind)) {
     return { kind:"quarantine", reason:"unverified_delivery_type", receiveCount:attempts };
   }
-  if (attempts >= MAX_SYNC_RECEIVES) return { kind:"quarantine", reason:"retries_exhausted", receiveCount:attempts };
+  if (attempts >= MAX_SYNC_RECEIVES && !accountCooldown) return { kind:"quarantine", reason:"retries_exhausted", receiveCount:attempts };
   return { kind:"retry_fifo", reason:safeReplay ? "safe_provider_replay" : transientProvider ? "transient_provider" : "transient_dynamodb", receiveCount:attempts };
 }
 
 export function transientRetryVisibilitySeconds(receiveCount: number, retryAfterMs?: number): number {
   const exponential = 30 * 2 ** Math.max(0, Math.min(3, receiveCount - 1));
   const hinted = Number.isFinite(retryAfterMs) ? Math.ceil(Math.max(0, retryAfterMs!) / 1000) : 0;
-  return Math.min(43_200, Math.max(exponential, hinted));
+  // Leave room for the worker's full five-minute Lambda execution under SQS's
+  // 12-hour maximum, which is measured from the original receive timestamp.
+  return Math.min(42_900, Math.max(exponential, hinted));
 }
 
 export function providerRetryAfterMs(error: unknown): number | undefined {

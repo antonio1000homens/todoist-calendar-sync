@@ -165,6 +165,11 @@ function parseBlockAction(interaction: SlackInteractionEnvelope, routeProfile: P
     const decisionId = typeof value?.decisionId === "string" ? value.decisionId : "";
     const action = typeof value?.action === "string" ? value.action : "";
     if (!value || profile !== routeProfile || decisionProfile(decisionId) !== routeProfile || !action) return invalid();
+    if (actionId === "gcp_sync_decision_dismiss_alert" || action === "dismiss_alert") {
+      if (actionId !== "gcp_sync_decision_dismiss_alert" || action !== "dismiss_alert"
+        || value.confirmRequired !== false || !interaction.channelId || !interaction.messageTs) return invalid();
+      return { decisionId, action };
+    }
     if (value.confirmRequired === true && value.confirmed !== true) {
       if (!interaction.channelId || !interaction.messageTs) return invalid();
       return { command: "confirm_legacy_action", targetType: "decision", targetId: decisionId, action };

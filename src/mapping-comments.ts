@@ -139,7 +139,7 @@ function validSyncBaseline(value: unknown): value is ProviderSyncBaseline {
   if (!value || typeof value !== "object") return false;
   const baseline = value as Partial<ProviderSyncBaseline>;
   const hash = (item: unknown): item is string => typeof item === "string" && /^[a-f0-9]{64}$/.test(item);
-  return baseline.version === 1 && Boolean(baseline.todoist) && Boolean(baseline.calendar)
+  return (baseline.version === 1 || baseline.version === 2) && Boolean(baseline.todoist) && Boolean(baseline.calendar)
     && hash(baseline.todoist?.content) && hash(baseline.todoist?.description) && hash(baseline.todoist?.due)
     && hash(baseline.calendar?.status) && hash(baseline.calendar?.summary)
     && hash(baseline.calendar?.description) && hash(baseline.calendar?.start)
@@ -516,12 +516,17 @@ async function verifyAndRetireDuplicateTaskMappings(
   expected: ProjectMappingCommentPayload,
   preferredCommentId?: string,
 ): Promise<Mapping> {
+  // A single canonical entry in the operation's complete inventory is a
+  // read-only no-op. Actual writes and duplicate retirement require independent
+  // provider evidence, never the write-through inventory.
+  if (unchanged && sameTaskMappingEntries(initialIndex, mapping, projectId).length === 1)
+    return mappingFromProjectMappingComment(unchanged);
   let current = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
   const matching = current.parsed.filter(entry => entry.payload.profile === mapping.profile
     && entry.payload.projectId === projectId && entry.payload.taskId === mapping.taskId
     && semanticallyEqualMappingPayload(entry.payload, expected));
   const canonical = matching.find(entry => entry.comment.id === (preferredCommentId || unchanged?.comment.id))
-    || matching.sort(newest)[0];
+    || (!preferredCommentId ? matching.sort(newest)[0] : undefined);
   if (!canonical) throw new Error("Todoist project mapping write was not visible on provider readback");
 
   const duplicates = sameTaskMappingEntries(current, mapping, projectId)

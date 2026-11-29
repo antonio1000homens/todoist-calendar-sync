@@ -1,6 +1,9 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { profileForTodoistProject, profiles, todoistProjectForToken } from "./config.js";
 import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, LEGACY_TASK_COMMENT_MARKERS, type TodoistCommentRecord } from "./mapping-comments.js";
+import { CalendarCorrelationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
+import { logEvent } from "./observability.js";
 import type { CalendarEvent, GoogleCredentials, Mapping, Profile, TodoistTask } from "./types.js";
 
 const CALENDAR_ROOT = "https://www.googleapis.com/calendar/v3";
@@ -9,6 +12,44 @@ const TODOIST_COMMENTS_ROOT = "https://api.todoist.com/api/v1/comments";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MAX_ERASURE_AUDIT_PROJECTS=2048;
 const MAX_ERASURE_AUDIT_COMMENTS=100000;
+const MAX_TODOIST_INVENTORY_RESPONSE_BYTES=16*1024*1024;
+type TodoistInventoryScope = {
+  comments: Map<string, Promise<TodoistCommentRecord[]>>;
+  tasks: Map<string, Promise<TodoistTask[]>>;
+  exactTasks: Map<string, Promise<TodoistTask>>;
+  mappingIndexes: Map<string, Promise<ReturnType<typeof buildProjectMappingIndex>>>;
+  timeZones: Map<string, Promise<string>>;
+  snapshots: Map<string, Promise<Awaited<ReturnType<Todoist["listAllTaskCommentsForErasureAudit"]>> | undefined>>;
+  exactStateReads: Map<string, Promise<unknown>>;
+};
+const todoistInventoryScope = new AsyncLocalStorage<TodoistInventoryScope>();
+
+/** Share provider inventories across clients for one bounded sync operation. */
+export function withTodoistInventoryScope<T>(operation: () => Promise<T>): Promise<T> {
+  if (todoistInventoryScope.getStore()) return operation();
+  return todoistInventoryScope.run({ comments: new Map(), tasks: new Map(), exactTasks: new Map(), mappingIndexes: new Map(), timeZones: new Map(), snapshots: new Map(), exactStateReads:new Map() }, operation);
+}
+
+/** Cache exact ownership reads only for one delivery; conditional write paths still revalidate at commit. */
+export async function readScopedExactState<T>(key:string,read:()=>Promise<T>):Promise<T> {
+  const scope=todoistInventoryScope.getStore();
+  if(!scope)return read();
+  let pending=scope.exactStateReads.get(key) as Promise<T>|undefined;
+  if(!pending) {
+    pending=read();scope.exactStateReads.set(key,pending);
+    void pending.catch(()=>{if(scope.exactStateReads.get(key)===pending)scope.exactStateReads.delete(key);});
+  }
+  return pending;
+}
+
+export function invalidateScopedExactState(key:string):void {
+  todoistInventoryScope.getStore()?.exactStateReads.delete(key);
+}
+
+/** Stable non-secret key for coordinating cooldowns across profile tokens. */
+export function todoistAccountIdentity(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
 const recurrenceCorrelationKeys = [
   "syncSeriesId", "syncMasterEventId", "syncActiveInstanceId", "syncOriginalStart",
   "syncActiveEffectiveStart", "syncProgressVersion", "syncCompletedThrough",
@@ -83,6 +124,33 @@ async function responseJson<T>(response: Response): Promise<T> {
   return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }
 
+async function boundedResponseJson<T>(response: Response, maximumBytes: number): Promise<T> {
+  const advertisedLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(advertisedLength) && advertisedLength > maximumBytes)
+    throw Object.assign(new Error("Todoist full inventory exceeded its response size limit"), { status: 413 });
+  if (!response.body) throw Object.assign(new Error("Todoist full inventory returned an empty body"), { status: 400 });
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      totalBytes += next.value.byteLength;
+      if (totalBytes > maximumBytes) {
+        await reader.cancel();
+        throw Object.assign(new Error("Todoist full inventory exceeded its response size limit"), { status: 413 });
+      }
+      chunks.push(next.value);
+    }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return JSON.parse(new TextDecoder().decode(bytes)) as T; }
+  catch { throw Object.assign(new Error("Todoist full inventory returned invalid JSON"), { status: 400 }); }
+}
+
 type ProviderRequestOptions = {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -99,6 +167,19 @@ type ProviderRequestOptions = {
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const todoistRequestPacing = new Map<string, { nextAt: number; intervalMs: number }>();
+const todoistCooldownUntil = new Map<string, number>();
+
+type TodoistCooldownStore = {
+  getTodoistCooldown(accountIdentity: string): Promise<number | undefined>;
+  extendTodoistCooldown(accountIdentity: string, until: number): Promise<void>;
+};
+const todoistCooldownStore = new AsyncLocalStorage<TodoistCooldownStore>();
+
+/** Scope durable admission to the worker invocation, including cross-profile
+ * provider clients and nested reconciliation/manual operations. */
+export function withTodoistCooldownStore<T>(store: TodoistCooldownStore, operation: () => Promise<T>): Promise<T> {
+  return todoistCooldownStore.run(store, operation);
+}
 
 function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
@@ -180,15 +261,94 @@ export function selectLinkedCalendarEvent(taskId: string, candidates: CalendarEv
   return distinct[0];
 }
 
+/** Deletion-only exception to strict alias selection. A cancelled occurrence
+ * is not an independent projection if its provider-native parent is proven
+ * cancelled too. Never use this exception for ordinary upserts. */
+// Compare only identity/status/version and recurrence evidence, not display
+// text. Sorting makes provider pagination order irrelevant; version changes
+// are intentionally conservative even when the resulting lineage is identical.
+function deletionAliasEvidence(event: CalendarEvent): unknown {
+  return [event.id, event.status, event.recurringEventId, event.iCalUID,
+    event.etag, event.updated, event.recurrence, event.originalStartTime?.date,
+    event.originalStartTime?.dateTime, event.originalStartTime?.timeZone,
+    Object.entries(event.extendedProperties?.shared || {}).sort(([a], [b]) => a.localeCompare(b))];
+}
+
+export async function inspectCalendarDeletionAliases(
+  calendar: Pick<GoogleCalendar, "listLinkedEventsByTodoistTaskId" | "getEvent" | "findByTodoistTaskId">,
+  profile: Profile, taskId: string,
+): Promise<{ alias?: CalendarEvent; cancelledSeries?: { eventIds: string[]; seriesIds: string[] }; evidenceFingerprint?: string }> {
+  // Compatibility for older test adapters; production always has the bounded
+  // paginated exact-task inventory method.
+  if (typeof calendar.listLinkedEventsByTodoistTaskId !== "function") {
+    return { alias: await calendar.findByTodoistTaskId?.(taskId) };
+  }
+  const candidates = await calendar.listLinkedEventsByTodoistTaskId(taskId);
+  const inventoryEvidence = [...candidates].sort((a, b) => a.id.localeCompare(b.id)).map(deletionAliasEvidence);
+  const evidenceFingerprint = (parent?: CalendarEvent) => createHash("sha256")
+    .update(JSON.stringify([inventoryEvidence, parent ? deletionAliasEvidence(parent) : null])).digest("hex");
+  if (candidates.length < 2) return { alias: selectLinkedCalendarEvent(taskId, candidates),
+    evidenceFingerprint: evidenceFingerprint() };
+  const reject = (): never => {
+    logEvent("calendar_deletion_alias_ambiguous", {
+      profile, taskId, candidateCount: candidates.length,
+      candidates: candidates.slice(0, 20).map(event => ({
+        eventId: event.id, masterEventId: event.recurringEventId, status: event.status,
+      })),
+    });
+    throw new AmbiguousCalendarLinkError(taskId, candidates);
+  };
+  // Only admit one explicitly identified parent, not guessed ID prefixes,
+  // matching titles, or arbitrary groups of cancelled events.
+  const masters = new Set(candidates.map(event => event.recurringEventId).filter(Boolean));
+  if (masters.size !== 1 || candidates.length > 40) return reject();
+  const masterId = [...masters][0]!;
+  const correlationMatches = (event: CalendarEvent) => {
+    const shared = event.extendedProperties?.shared;
+    return (!shared?.taskId || shared.taskId === taskId)
+      && (!shared?.syncTaskId || shared.syncTaskId === taskId)
+      && (!shared?.syncProfile || shared.syncProfile === profile)
+      && (!shared?.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+      && (!shared?.syncMasterEventId || shared.syncMasterEventId === masterId)
+      && (!shared?.syncSchemaVersion || shared.syncSchemaVersion === "2");
+  };
+  if (candidates.some(event => event.status !== "cancelled" || !correlationMatches(event)
+    || (event.id === masterId ? Boolean(event.recurringEventId) : event.recurringEventId !== masterId)
+    || event.extendedProperties?.shared?.taskId !== taskId)) return reject();
+  let parent: CalendarEvent | undefined;
+  try { parent = await calendar.getEvent(masterId); }
+  catch (error) {
+    if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
+  }
+  if (parent && (parent.id !== masterId || parent.recurringEventId
+    || parent.status !== "cancelled" || !correlationMatches(parent))) return reject();
+  // Do not invent a lineage if a parent disappeared from the filtered list:
+  // explicit recurringEventId on every child plus exact parent read is proof.
+  const evidence = parent ? [...candidates, parent] : candidates;
+  const uids = [...new Set(evidence.map(event => event.iCalUID).filter((id): id is string => Boolean(id)))];
+  if (uids.length > 1) return reject();
+  const seriesIds = [...new Set([masterId, taskId, ...uids])];
+  if (evidence.some(event => {
+    const sharedSeries = event.extendedProperties?.shared?.syncSeriesId;
+    return sharedSeries && !seriesIds.includes(sharedSeries);
+  })) return reject();
+  return { cancelledSeries: { eventIds: [...new Set([masterId, ...candidates.map(event => event.id)])], seriesIds },
+    evidenceFingerprint: evidenceFingerprint(parent) };
+}
+
 export class GoogleCalendar {
   private accessToken?: string;
 
   constructor(private readonly credentials: GoogleCredentials, private readonly calendarId: string,
     private readonly requestOptions:ProviderRequestOptions={}) {}
 
-  private correlate(event: CalendarEvent, mapping?: Partial<Mapping>): CalendarEvent {
-    const profile = (Object.entries(profiles) as Array<[Profile, (typeof profiles)[Profile]]>)
+  private configuredProfile(): Profile | undefined {
+    return (Object.entries(profiles) as Array<[Profile, (typeof profiles)[Profile]]>)
       .find(([, config]) => config.calendarId === this.calendarId)?.[0];
+  }
+
+  private correlate(event: CalendarEvent, mapping?: Partial<Mapping>): CalendarEvent {
+    const profile = this.configuredProfile();
     if (!profile) return event;
     const originalShared = event.extendedProperties?.shared || {};
     const {
@@ -224,22 +384,42 @@ export class GoogleCalendar {
     const desired = correlated.extendedProperties?.shared;
     if (!desired || (Object.entries(desired).every(([key, value]) =>
       event.extendedProperties?.shared?.[key] === value)
-      && event.extendedProperties?.shared?.syncSource === undefined)) return correlated;
+      && event.extendedProperties?.shared?.syncSource === undefined
+      && event.extendedProperties?.shared?.syncRecurrenceOwner === undefined
+      && event.extendedProperties?.shared?.syncCalendarNative === undefined)) return correlated;
     if (!event.id || !event.etag) throw new Error("Calendar write returned no exact event identity or ETag for correlation readback");
     return this.updateSharedEventPropertiesIfUnchanged(event.id, event.etag,
       { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => event.extendedProperties?.shared?.[key] !== value)),
         ...(event.extendedProperties?.shared?.syncSource !== undefined ? { syncSource: null } : {}),
-        ...(event.extendedProperties?.shared?.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}) });
+        ...(event.extendedProperties?.shared?.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}),
+        ...(event.extendedProperties?.shared?.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}) });
   }
 
   /** Ensure both provider directions can rediscover the exact task/master pair. */
   async ensureTaskCorrelation(eventId: string, taskId: string, expectedTaskId?: string,
     mapping?: Partial<Mapping>): Promise<CalendarEvent> {
-    if (!eventId || !taskId) throw new Error("Calendar correlation requires exact event and task IDs");
+    if (!exactProviderIdentifier(eventId) || !exactProviderIdentifier(taskId)
+      || (expectedTaskId !== undefined && !exactProviderIdentifier(expectedTaskId))) {
+      throw new Error("Calendar correlation requires exact event and task IDs");
+    }
     const current = await this.getEvent(eventId);
+    if (current?.id !== eventId) throw new Error("Calendar correlation readback did not match the exact event ID");
     const shared = current.extendedProperties?.shared || {};
-    if (shared.taskId && shared.taskId !== taskId && shared.taskId !== expectedTaskId) {
-      throw new Error("Calendar event is already correlated to a different Todoist task");
+    const existingTaskId = exactProviderIdentifier(shared.taskId);
+    if (shared.taskId !== undefined && !existingTaskId) {
+      throw new Error("Calendar correlation readback has an invalid shared task ID");
+    }
+    if (existingTaskId && existingTaskId !== taskId && existingTaskId !== expectedTaskId) {
+      throw new CalendarCorrelationConflictError({
+        stage: "ensureTaskCorrelation",
+        profile: mapping?.profile || this.configuredProfile(),
+        eventId,
+        taskId,
+        existingTaskId,
+        ...(expectedTaskId !== undefined ? { expectedTaskId } : {}),
+        calendarEventState: current.status === "cancelled" ? "cancelled" : "present",
+        existingTaskState: "unverified",
+      });
     }
     const candidate: CalendarEvent = {
       ...current,
@@ -252,8 +432,10 @@ export class GoogleCalendar {
     const desired = correlated.extendedProperties?.shared || {};
     const changes = { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => shared[key] !== value)),
       ...(shared.syncSource !== undefined ? { syncSource: null } : {}),
-      ...(shared.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}) };
+      ...(shared.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}),
+      ...(shared.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}) };
     if (!Object.keys(changes).length) return current;
+    if (current.status === "cancelled") throw new Error("Calendar correlation readback shows a cancelled event");
     if (!current.etag) throw new Error("Calendar correlation readback has no ETag");
     return this.updateSharedEventPropertiesIfUnchanged(eventId, current.etag, changes);
   }
@@ -310,8 +492,8 @@ export class GoogleCalendar {
         return await responseJson<T>(await fetchProvider(`${CALENDAR_ROOT}${path}`, { ...init, headers },this.requestOptions));
       } catch (error) {
         const name = (error as { name?: string })?.name;
-        if (name === "AbortError" || name === "TimeoutError") throw error;
         const status = Number((error as { status?: number }).status);
+        if (name === "AbortError" || name === "TimeoutError") throw error;
         const retryLimit = readOnly ? readRetries : status === 429 ? rateLimitRetries : 0;
         const transient = !status || status === 408 || status === 429 || status >= 500;
         if (!transient || attempt >= retryLimit || (!readOnly && status !== 429)) throw error;
@@ -671,15 +853,20 @@ export class GoogleCalendar {
     const currentShared = currentExtended.shared || {};
     const desired = this.correlate({ ...event, id: eventId });
     const incomingShared = desired.extendedProperties?.shared || {};
-    const shared = { ...currentShared, ...incomingShared };
+    const shared: Record<string, string | null> = { ...currentShared, ...incomingShared };
     if (Array.isArray(event.recurrence) && event.recurrence.length === 0 && current.recurrence?.length) {
-      for (const property of recurrenceCorrelationKeys) delete shared[property];
+      for (const property of recurrenceCorrelationKeys) {
+        if (currentShared[property] !== undefined) shared[property] = null;
+        else delete shared[property];
+      }
     }
     // The provider IDs are sufficient correlation. Remove the old static
     // source marker when touching a known managed event.
     if (incomingShared.taskId) {
-      delete shared.syncSource;
-      delete shared.syncRecurrenceOwner;
+      for (const key of ["syncSource", "syncRecurrenceOwner", "syncCalendarNative"]) {
+        if (currentShared[key] !== undefined) shared[key] = null;
+        else delete shared[key];
+      }
     }
     const extendedProperties = {
       ...currentExtended,
@@ -742,8 +929,9 @@ export class GoogleCalendar {
     if (current.etag !== etag) throw Object.assign(new Error("Calendar event changed before correlation metadata update"), { status: 412 });
     const merged = { ...(current.extendedProperties?.shared || {}) } as Record<string, string | null>;
     for (const [key, value] of Object.entries(shared)) {
-      if (value === null) delete merged[key];
-      else merged[key] = value;
+      // Calendar PATCH merges extended properties; omission does not delete.
+      // Send explicit null for a requested removal, as required by Google.
+      merged[key] = value;
     }
     return this.request(
       `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(eventId)}`,
@@ -797,7 +985,7 @@ export class Todoist {
   private readonly pacingKey: string;
 
   constructor(private readonly token: string,private readonly requestOptions:ProviderRequestOptions={}) {
-    this.pacingKey=createHash("sha256").update(token).digest("hex");
+    this.pacingKey=todoistAccountIdentity(token);
     const interval=this.requestOptions.minRequestIntervalMs||0;
     if(!Number.isSafeInteger(interval)||interval<0)throw new Error("Invalid Todoist request interval");
     if(interval>0) {
@@ -807,14 +995,78 @@ export class Todoist {
     }
   }
 
+  private async assertNotCooling(): Promise<void> {
+    const local = todoistCooldownUntil.get(this.pacingKey) || 0;
+    const store = todoistCooldownStore.getStore();
+    const durable = local > Date.now() ? 0 : (await store?.getTodoistCooldown(this.pacingKey)) || 0;
+    const until = Math.max(local, durable, todoistCooldownUntil.get(this.pacingKey) || 0);
+    if (until > Date.now()) {
+      todoistCooldownUntil.set(this.pacingKey, until);
+      throw Object.assign(new Error("Todoist account is in a shared rate-limit cooldown"), {
+        status: 429, retryAfterMs: until - Date.now(), body: '{"error_tag":"LIMITS_REACHED"}',
+        provider: "todoist", todoistAccountIdentity: this.pacingKey, code: "todoist_account_cooldown",
+      });
+    }
+  }
+
+  private async recordRateLimit(error: unknown, requestSent: boolean): Promise<number | undefined> {
+    const rateError = error as { retryAfterMs?: number; provider?: string; todoistAccountIdentity?: string; code?: string };
+    rateError.provider = "todoist";
+    rateError.todoistAccountIdentity = this.pacingKey;
+    const store = todoistCooldownStore.getStore();
+    const hint = Number(rateError.retryAfterMs);
+    const delay = Number.isFinite(hint) && hint > 0 ? Math.ceil(hint) : store && requestSent ? 30_000 : 0;
+    if (requestSent && delay > 0) {
+      const until = Math.max(todoistCooldownUntil.get(this.pacingKey) || 0, Date.now() + delay);
+      todoistCooldownUntil.set(this.pacingKey, until);
+      if (store) {
+        rateError.retryAfterMs = until - Date.now();
+        rateError.code = "todoist_account_cooldown";
+        // Persist at the failing credential's boundary before returning to
+        // the worker. A persistence failure is visible and must not retry HTTP.
+        try { await store.extendTodoistCooldown(this.pacingKey, until); }
+        catch (cause) {
+          logEvent("todoist_shared_cooldown_persist_failed", { accountId: this.pacingKey.slice(0, 16),
+            errorName: cause instanceof Error ? cause.name : "unknown" });
+          // Keep the original rate-limit evidence for FIFO deferral.
+        }
+      }
+    }
+    return todoistCooldownUntil.get(this.pacingKey);
+  }
+
   private async paceRequest(): Promise<void> {
+    await this.assertNotCooling();
     const pacing=todoistRequestPacing.get(this.pacingKey);
     if(!pacing||pacing.intervalMs<=0)return;
     const now = Date.now();
     const startsAt = Math.max(now, pacing.nextAt);
     pacing.nextAt = startsAt + pacing.intervalMs;
     const delay = startsAt - now;
-    if (delay > 0) await abortableDelay(delay,this.requestOptions.signal);
+    if (delay > 0) {
+      await abortableDelay(delay,this.requestOptions.signal);
+      // A different worker can receive 429 while this caller is waiting.
+      await this.assertNotCooling();
+    }
+  }
+
+  private observeRequest(path: string, method: string, retryCount: number, status: number, requestSent: boolean): void {
+    const endpointClass = path === "/sync" ? "sync"
+      : path.startsWith("/tasks") ? "tasks"
+      : path.startsWith("/projects") ? "projects"
+      : path.startsWith("/") && path.includes("comments") || path.startsWith("?") ? "comments"
+      : "other";
+    const profile = profileForTodoistProject(todoistProjectForToken(this.token));
+    logEvent("todoist_provider_request", {
+      profile: profile || "unknown",
+      accountId: this.pacingKey.slice(0, 16),
+      endpointClass,
+      operation: method.toUpperCase() === "GET" ? "read" : "write",
+      retryCount,
+      httpStatus: status,
+      rateLimited: status === 429,
+      requestSent,
+    });
   }
 
   private async request<T>(path: string, init: RequestInit = {}, comments = false): Promise<T> {
@@ -827,13 +1079,34 @@ export class Todoist {
     const rateLimitRetries = this.requestOptions.rateLimitRetries ?? 2;
     const maxRetryDelayMs = this.requestOptions.maxRetryDelayMs ?? 30_000;
     for (let attempt = 0; ; attempt += 1) {
+      let observedCooldown: number | undefined;
+      let requestSent = false;
+      let httpStatus = 0;
       try {
         await this.paceRequest();
-        return await responseJson<T>(await fetchProvider(url, { ...init, headers },this.requestOptions));
+        const response = await fetchProvider(url, { ...init, headers },this.requestOptions);
+        requestSent = true;
+        httpStatus = response.status;
+        this.observeRequest(path, init.method || "GET", attempt, httpStatus, requestSent);
+        const result = await responseJson<T>(response);
+        if (!readOnly && path.startsWith("/tasks")) this.invalidateScopedTaskInventories();
+        return result;
       } catch (error) {
+        if (!requestSent) this.observeRequest(path, init.method || "GET", attempt,
+          Number((error as { status?: number }).status) || httpStatus, false);
         const name=(error as {name?:string})?.name;
-        if(name==="AbortError"||name==="TimeoutError")throw error;
         const status = Number((error as { status?: number }).status);
+        // An absent status (including a lost response or JSON parse failure) is
+        // not a confirmed rejection. Never reuse evidence across uncertain writes.
+        if (!readOnly && (!Number.isFinite(status) || status === 0 || status === 408 || status >= 500)) {
+          if (comments) this.invalidateScopedCommentInventories();
+          else if (path.startsWith("/tasks")) this.invalidateScopedTaskInventories();
+        }
+        if(name==="AbortError"||name==="TimeoutError")throw error;
+        if (status === 429) {
+          observedCooldown = await this.recordRateLimit(error, requestSent);
+          if (todoistCooldownStore.getStore()) throw error;
+        }
         const transient = !status || status === 408 || status === 429 || status >= 500;
         const retryLimit = status === 429 ? rateLimitRetries : readOnly ? readRetries : 0;
         if (!transient || attempt >= retryLimit || (!readOnly && status !== 429)) throw error;
@@ -841,33 +1114,143 @@ export class Todoist {
           this.requestOptions.honorFullRetryAfter===true,this.requestOptions.signal);
         if (!delay) throw error;
         await delay;
+        if (this.requestOptions.honorFullRetryAfter === true && observedCooldown
+          && todoistCooldownUntil.get(this.pacingKey) === observedCooldown)
+          todoistCooldownUntil.delete(this.pacingKey);
+      }
+    }
+  }
+
+  private async syncRequest<T>(body: URLSearchParams, maxResponseBytes?: number): Promise<T> {
+    const headers = new Headers({ authorization: `Bearer ${this.token}` });
+    headers.set("content-type", "application/x-www-form-urlencoded");
+    const requestBody = body.toString();
+    const readOnly = body.has("resource_types") && !body.has("commands");
+    const retryLimit = this.requestOptions.rateLimitRetries ?? 2;
+    for (let attempt = 0; ; attempt++) {
+      let observedCooldown: number | undefined;
+      let requestSent = false;
+      let httpStatus = 0;
+      try {
+        await this.paceRequest();
+        const response = await fetchProvider(`${TODOIST_ROOT}/sync`, {
+          method: "POST", headers, body: requestBody,
+        }, this.requestOptions);
+        requestSent = true;
+        httpStatus = response.status;
+        this.observeRequest("/sync", readOnly ? "GET" : "POST", attempt, httpStatus, requestSent);
+        if (maxResponseBytes === undefined || !response.ok) return await responseJson<T>(response);
+        return await boundedResponseJson<T>(response, maxResponseBytes);
+      } catch (error) {
+        if (!requestSent) this.observeRequest("/sync", readOnly ? "GET" : "POST", attempt,
+          Number((error as { status?: number }).status) || httpStatus, false);
+        if (Number((error as { status?: number }).status) === 429) {
+          observedCooldown = await this.recordRateLimit(error, requestSent);
+          if (todoistCooldownStore.getStore()) throw error;
+        }
+        const name = (error as { name?: string })?.name;
+        const status = Number((error as { status?: number }).status);
+        if (!readOnly && (!Number.isFinite(status) || status === 0 || status === 408 || status >= 500)) {
+          this.invalidateScopedTaskInventories();
+          this.invalidateScopedCommentInventories();
+        }
+        if (name === "AbortError" || name === "TimeoutError") throw error;
+        const transient = !status || status === 408 || status === 429 || status >= 500;
+        const limit = status === 429 ? retryLimit : readOnly ? (this.requestOptions.readRetries ?? 2) : 0;
+        if (!transient || attempt >= limit || (!readOnly && status !== 429)) throw error;
+        const delay = waitForRetry(error, attempt, this.requestOptions.maxRetryDelayMs ?? 30_000,
+          this.requestOptions.honorFullRetryAfter === true, this.requestOptions.signal);
+        if (!delay) throw error;
+        await delay;
+        if (this.requestOptions.honorFullRetryAfter === true && observedCooldown
+          && todoistCooldownUntil.get(this.pacingKey) === observedCooldown)
+          todoistCooldownUntil.delete(this.pacingKey);
+      }
+    }
+  }
+
+  private async updateScopedComment(comment: TodoistCommentRecord, deleted = false): Promise<void> {
+    const scope = todoistInventoryScope.getStore();
+    if (!scope) return;
+    const prefix = `${this.pacingKey}:`;
+    for (const key of scope.mappingIndexes.keys()) if (key.startsWith(prefix)) scope.mappingIndexes.delete(key);
+    for (const [key, pending] of scope.comments) {
+      if (!key.startsWith(prefix)) continue;
+      const comments = await pending;
+      const index = comments.findIndex(entry => entry.id === comment.id);
+      if (deleted) {
+        if (index >= 0) comments.splice(index, 1);
+      } else if (index >= 0) comments[index] = { ...comments[index], ...comment };
+      else if (comment.project_id && key === `${prefix}${comment.project_id}`)
+        comments.push({ ...comment });
+      scope.comments.set(key, Promise.resolve(comments));
+    }
+    const snapshotPending = scope.snapshots.get(this.pacingKey);
+    if (snapshotPending) {
+      const snapshot = await snapshotPending;
+      if (snapshot) {
+        const update = (values: TodoistCommentRecord[]) => {
+          const index = values.findIndex(entry => entry.id === comment.id);
+          if (deleted) { if (index >= 0) values.splice(index, 1); }
+          else if (index >= 0) values[index] = { ...values[index], ...comment };
+          else if (comment.project_id) values.push({ ...comment });
+        };
+        update(snapshot.projectComments);
+        scope.snapshots.set(this.pacingKey, Promise.resolve(snapshot));
       }
     }
   }
 
   private async syncCommand(type: string, args: Record<string, unknown>, commandUuid: string = randomUUID()): Promise<void> {
-    const headers = new Headers({ authorization: `Bearer ${this.token}` });
-    headers.set("content-type", "application/x-www-form-urlencoded");
     const body = new URLSearchParams({
       commands: JSON.stringify([{ type, uuid: commandUuid, args }]),
     });
-    const result = await responseJson<{ sync_status?: Record<string, unknown> }>(
-      await fetchProvider(`${TODOIST_ROOT}/sync`, { method: "POST", headers, body },this.requestOptions),
-    );
+    const result = await this.syncRequest<{ sync_status?: Record<string, unknown> }>(body);
     const status = result.sync_status?.[commandUuid];
     if (status !== "ok") {
+      // Missing/malformed command status cannot establish whether a write applied.
+      this.invalidateScopedTaskInventories();
+      this.invalidateScopedCommentInventories();
       throw new Error(`Todoist sync command ${type} failed: ${JSON.stringify(status)}`);
     }
+    if (type.startsWith("item_")) this.invalidateScopedTaskInventories();
+  }
+
+  private invalidateScopedTaskInventories(): void {
+    const scope = todoistInventoryScope.getStore();
+    if (!scope) return;
+    const prefix = `${this.pacingKey}:`;
+    for (const key of scope.tasks.keys()) if (key.startsWith(prefix)) scope.tasks.delete(key);
+    for (const key of scope.exactTasks.keys()) if (key.startsWith(prefix)) scope.exactTasks.delete(key);
+    scope.snapshots.delete(this.pacingKey);
+  }
+
+  private invalidateScopedCommentInventories(): void {
+    this.projectCommentCache.clear();
+    const scope = todoistInventoryScope.getStore();
+    if (!scope) return;
+    const prefix = `${this.pacingKey}:`;
+    for (const key of scope.comments.keys()) if (key.startsWith(prefix)) scope.comments.delete(key);
+    for (const key of scope.mappingIndexes.keys()) if (key.startsWith(prefix)) scope.mappingIndexes.delete(key);
+    scope.snapshots.delete(this.pacingKey);
   }
 
   /** Read only the configured account timezone. Never retain or log the user resource. */
   async getTimeZone(): Promise<string> {
-    const headers = new Headers({ authorization: `Bearer ${this.token}` });
-    headers.set("content-type", "application/x-www-form-urlencoded");
+    const scope = todoistInventoryScope.getStore();
+    const cached = scope?.timeZones.get(this.pacingKey);
+    if (cached) return cached;
+    const snapshot = scope?.snapshots.get(this.pacingKey);
+    const loading = snapshot
+      ? snapshot.then(value => value?.timeZone || this.readTimeZone())
+      : this.readTimeZone();
+    scope?.timeZones.set(this.pacingKey, loading);
+    return loading;
+  }
+
+  private async readTimeZone(): Promise<string> {
     const body = new URLSearchParams({ sync_token: "*", resource_types: JSON.stringify(["user"]) });
-    const result = await responseJson<{ user?: { timezone?: string; tz_info?: { timezone?: string } } }>(
-      await fetchProvider(`${TODOIST_ROOT}/sync`, { method: "POST", headers, body },this.requestOptions),
-    );
+    const result = await this.syncRequest<{ user?: { timezone?: string; tz_info?: { timezone?: string } } }>(body);
     const timeZone = result?.user?.tz_info?.timezone || result?.user?.timezone;
     if (!timeZone) throw new Error("Todoist account timezone is missing");
     try { new Intl.DateTimeFormat("en-GB", { timeZone }); }
@@ -876,7 +1259,20 @@ export class Todoist {
   }
 
   async listTasks(projectId = todoistProjectForToken(this.token)): Promise<TodoistTask[]> {
-    return this.readTasks(projectId);
+    const scope = todoistInventoryScope.getStore();
+    if (!scope) return this.readTasks(projectId);
+    const scopeKey = `${this.pacingKey}:${projectId || "*"}`;
+    let pending = scope.tasks.get(scopeKey);
+    if (!pending) {
+      pending = (async () => {
+        const snapshot = await this.operationSnapshot();
+        if (snapshot && (!projectId || snapshot.projectIds.includes(projectId)))
+          return snapshot.tasks.filter(task => !projectId || task.project_id === projectId);
+        return this.readTasks(projectId);
+      })();
+      scope.tasks.set(scopeKey, pending);
+    }
+    return (await pending).map(task => structuredClone(task));
   }
 
   async getProject(projectId: string): Promise<{ id: string; name: string }> {
@@ -896,30 +1292,13 @@ export class Todoist {
   /** Complete active-task and comment inventory from one Todoist full Sync snapshot. */
   async listAllTaskCommentsForErasureAudit(): Promise<{
     comments:TodoistCommentRecord[];projectComments:TodoistCommentRecord[];tasks:TodoistTask[];
-    projectIds:string[];fullSyncDateUtc:string;
+    projectIds:string[];fullSyncDateUtc:string;timeZone?:string;
   }> {
-    const headers=new Headers({authorization:`Bearer ${this.token}`});
-    headers.set("content-type","application/x-www-form-urlencoded");
     // The full snapshot contains items, notes and project_notes. Reusing it
     // avoids a second paginated task inventory and per-project comment reads.
-    const body=new URLSearchParams({sync_token:"*",resource_types:JSON.stringify(["items","notes","projects"])});
-    let snapshot: {full_sync?:unknown;notes?:unknown;project_notes?:unknown;projects?:unknown;items?:unknown;
-      sync_token?:unknown;full_sync_date_utc?:unknown};
-    for(let attempt=0;;attempt++) {
-      try {
-        snapshot=await responseJson<{full_sync?:unknown;notes?:unknown;project_notes?:unknown;projects?:unknown;items?:unknown;
-          sync_token?:unknown;full_sync_date_utc?:unknown}>(
-          await fetchProvider(`${TODOIST_ROOT}/sync`,{method:"POST",headers,body},this.requestOptions));
-        break;
-      } catch(error) {
-        const name=(error as {name?:string})?.name;
-        if(name==="AbortError"||name==="TimeoutError")throw error;
-        const status=Number((error as {status?:number}).status);
-        const transient=!status||status===408||status===429||status>=500;
-        if(!transient||attempt>=2)throw error;
-        await new Promise(resolve=>setTimeout(resolve,attempt===0?250:750));
-      }
-    }
+    const body=new URLSearchParams({sync_token:"*",resource_types:JSON.stringify(["items","notes","projects","user"])});
+    const snapshot=await this.syncRequest<{full_sync?:unknown;notes?:unknown;project_notes?:unknown;projects?:unknown;items?:unknown;
+      user?:{timezone?:unknown;tz_info?:{timezone?:unknown}};sync_token?:unknown;full_sync_date_utc?:unknown}>(body,MAX_TODOIST_INVENTORY_RESPONSE_BYTES);
     if(snapshot.full_sync!==true||typeof snapshot.sync_token!=="string"||!snapshot.sync_token
       ||!Array.isArray(snapshot.items)||!Array.isArray(snapshot.notes)||!Array.isArray(snapshot.project_notes)||!Array.isArray(snapshot.projects)
       ||typeof snapshot.full_sync_date_utc!=="string"
@@ -980,8 +1359,18 @@ export class Todoist {
       if(projectIds.size>MAX_ERASURE_AUDIT_PROJECTS)
         throw new Error("Todoist project full sync exceeded the audit project limit");
     }
+    if ([...tasks.values()].some(task => typeof task.project_id !== "string" || !projectIds.has(task.project_id)))
+      throw new Error("Todoist task full sync omitted exact project scope");
+    if ([...projectComments.values()].some(comment => !comment.project_id || !projectIds.has(comment.project_id)))
+      throw new Error("Todoist project-comment full sync omitted exact project scope");
+    const rawTimeZone = snapshot.user?.tz_info?.timezone || snapshot.user?.timezone;
+    let timeZone: string | undefined;
+    if (typeof rawTimeZone === "string") {
+      try { new Intl.DateTimeFormat("en-GB", { timeZone: rawTimeZone }); timeZone = rawTimeZone; }
+      catch { /* A missing/invalid metadata field uses the exact user read path. */ }
+    }
     return {comments:[...comments.values()],projectComments:[...projectComments.values()],tasks:[...tasks.values()],
-      projectIds:[...projectIds],fullSyncDateUtc:snapshot.full_sync_date_utc};
+      projectIds:[...projectIds],fullSyncDateUtc:snapshot.full_sync_date_utc,...(timeZone?{timeZone}:{})};
   }
 
   private async readTasks(projectId?:string): Promise<TodoistTask[]> {
@@ -1013,8 +1402,50 @@ export class Todoist {
     throw new Error("Todoist task inventory exceeded the page limit");
   }
 
-  async getTask(taskId: string): Promise<TodoistTask> {
-    return this.request<TodoistTask>(`/tasks/${encodeURIComponent(taskId)}`);
+  private async operationSnapshot(): Promise<Awaited<ReturnType<Todoist["listAllTaskCommentsForErasureAudit"]>> | undefined> {
+    const scope = todoistInventoryScope.getStore();
+    if (!scope) return undefined;
+    const pending = scope.snapshots.get(this.pacingKey);
+    if (pending) return pending;
+    const loading = this.listAllTaskCommentsForErasureAudit().then(snapshot => {
+      const ageMs = Date.now() - Date.parse(snapshot.fullSyncDateUtc);
+      if (ageMs < -60_000 || ageMs > 5 * 60_000)
+        return undefined;
+      return snapshot;
+    }).catch(error => {
+      // A known quota cooldown must stop this operation immediately. Other
+      // unsupported, inaccessible, incomplete, stale, or oversized snapshots
+      // fall back to the complete paginated REST inventories.
+      if (Number((error as { status?: number }).status) === 429) throw error;
+      return undefined;
+    });
+    scope.snapshots.set(this.pacingKey, loading);
+    return loading;
+  }
+
+  /** Default to an independent exact read for mutation and verification callers.
+   * Opt in to operation-local evidence only for ordinary comparisons. */
+  async getTask(taskId: string, refresh = true): Promise<TodoistTask> {
+    const scope = todoistInventoryScope.getStore();
+    const key = `${this.pacingKey}:${taskId}`;
+    if (!refresh) {
+      const pending = scope?.exactTasks.get(key);
+      if (pending) return structuredClone(await pending);
+    }
+    const loading = this.request<TodoistTask>(`/tasks/${encodeURIComponent(taskId)}`).then(task => {
+      if (!task || task.id !== taskId) throw new Error("Todoist task readback did not match the exact task ID");
+      return task;
+    });
+    if (scope) {
+      scope.exactTasks.set(key, loading);
+      // Only positive evidence and exact HTTP 404 are reusable. Never retain
+      // quota, authorization, timeout or transient failures as absence.
+      void loading.catch(error => {
+        if (Number((error as {status?:number}).status) !== 404
+          && scope.exactTasks.get(key) === loading) scope.exactTasks.delete(key);
+      });
+    }
+    return structuredClone(await loading);
   }
 
   /**
@@ -1147,15 +1578,46 @@ export class Todoist {
   }
 
   async listProjectComments(projectId: string, refresh = false): Promise<TodoistCommentRecord[]> {
+    const scope = todoistInventoryScope.getStore();
+    const scopeKey = `${this.pacingKey}:${projectId}`;
+    const scoped = scope?.comments.get(scopeKey);
+    if (scoped && !refresh) return (await scoped).map(comment => ({ ...comment }));
+    // Never fall back to a previous operation's local cache in a scoped read.
     const cached = this.projectCommentCache.get(projectId);
-    if (cached && !refresh) return cached.slice();
-    const comments=await listTodoistCommentPages(async cursor=>{
-      const query = new URLSearchParams({ project_id: projectId });
-      if (cursor) query.set("cursor", cursor);
-      return this.request<{ results?: TodoistCommentRecord[]; next_cursor?: string }>(`?${query}`, {}, true);
-    },"project");
-    this.projectCommentCache.set(projectId, comments.slice());
-    return comments;
+    if (!scope && cached && !refresh) return cached.slice();
+    if (refresh) scope?.mappingIndexes.delete(scopeKey);
+    const loading = (async () => {
+      const snapshot = scope && !refresh ? await this.operationSnapshot() : undefined;
+      if (snapshot?.projectIds.includes(projectId))
+        return snapshot.projectComments.filter(comment => comment.project_id === projectId);
+      return listTodoistCommentPages(async cursor=>{
+        const query = new URLSearchParams({ project_id: projectId });
+        if (cursor) query.set("cursor", cursor);
+        return this.request<{ results?: TodoistCommentRecord[]; next_cursor?: string }>(`?${query}`, {}, true);
+      },"project");
+    })();
+    if (scope) scope.comments.set(scopeKey, loading);
+    try {
+      const comments = await loading;
+      this.projectCommentCache.set(projectId, comments.slice());
+      return comments.map(comment => ({ ...comment }));
+    } catch (error) {
+      if (scope?.comments.get(scopeKey) === loading) scope.comments.delete(scopeKey);
+      throw error;
+    }
+  }
+
+  async getProjectMappingIndex(projectId: string): Promise<ReturnType<typeof buildProjectMappingIndex>> {
+    const scope = todoistInventoryScope.getStore();
+    const key = `${this.pacingKey}:${projectId}`;
+    const pending = scope?.mappingIndexes.get(key);
+    if (pending) return pending;
+    const loading = this.listProjectComments(projectId).then(buildProjectMappingIndex);
+    scope?.mappingIndexes.set(key, loading);
+    void loading.catch(() => {
+      if (scope?.mappingIndexes.get(key) === loading) scope.mappingIndexes.delete(key);
+    });
+    return loading;
   }
 
   /**
@@ -1282,6 +1744,7 @@ export class Todoist {
     }, true);
     const cached = this.projectCommentCache.get(projectId);
     if (cached) cached.push({ ...comment, project_id: projectId, content });
+    await this.updateScopedComment({ ...comment, project_id: projectId, content });
     return comment;
   }
 
@@ -1294,6 +1757,7 @@ export class Todoist {
       const index = comments.findIndex((entry) => entry.id === commentId);
       if (index >= 0) comments[index] = { ...comments[index], ...comment, content };
     }
+    await this.updateScopedComment({ ...comment, content });
     return comment;
   }
 
@@ -1401,6 +1865,7 @@ export class Todoist {
       const index = comments.findIndex((entry) => entry.id === commentId);
       if (index >= 0) comments.splice(index, 1);
     }
+    await this.updateScopedComment({ id: commentId }, true);
   }
 }
 

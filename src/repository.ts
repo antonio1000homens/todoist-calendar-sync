@@ -182,6 +182,14 @@ function latestOriginalStart(...values: Array<string | undefined>): string | und
   }, undefined);
 }
 
+/** Admission contention is retryable before any provider processing starts. */
+export class CalendarSyncStartContentionError extends Error {
+  constructor() {
+    super("Calendar sync admission raced repeated notifications; retain the source delivery");
+    this.name = "CalendarSyncStartContentionError";
+  }
+}
+
 export class StateRepository {
   constructor(readonly repairOperationId?: string) {}
 
@@ -314,6 +322,36 @@ export class StateRepository {
 
   async deleteSyncToken(profile: Profile): Promise<void> {
     await client.send(new DeleteCommand({ TableName: this.ensureTable(), Key: key(`SYNC#${profile}`) }));
+  }
+
+  /** Operational Todoist account cooldown only; this stores no entity mappings. */
+  async getTodoistCooldown(accountIdentity: string): Promise<number | undefined> {
+    if (!/^[a-f0-9]{64}$/.test(accountIdentity)) throw new Error("Invalid Todoist account identity");
+    const result = await client.send(new GetCommand({
+      TableName: this.ensureTable(), Key: key(`TODOIST_COOLDOWN#${accountIdentity}`), ConsistentRead: true,
+    }));
+    const until = result.Item?.cooldownUntilMs;
+    return typeof until === "number" && Number.isSafeInteger(until) && until > Date.now() ? until : undefined;
+  }
+
+  async extendTodoistCooldown(accountIdentity: string, cooldownUntilMs: number): Promise<void> {
+    if (!/^[a-f0-9]{64}$/.test(accountIdentity) || !Number.isSafeInteger(cooldownUntilMs)
+      || cooldownUntilMs <= Date.now()) throw new Error("Invalid Todoist account cooldown");
+    try {
+      await client.send(new UpdateCommand({
+        TableName: this.ensureTable(), Key: key(`TODOIST_COOLDOWN#${accountIdentity}`),
+        UpdateExpression: "SET cooldownUntilMs = :until, expiresAt = :expires",
+        ConditionExpression: "attribute_not_exists(cooldownUntilMs) OR cooldownUntilMs < :until",
+        ExpressionAttributeValues: {
+          ":until": cooldownUntilMs,
+          ":expires": Math.ceil(cooldownUntilMs / 1000) + 86_400,
+        },
+      }));
+    } catch (error) {
+      // A longer concurrent cooldown already owns the record. Every other
+      // DynamoDB failure must remain visible to the caller.
+      if (!conditionalFailure(error)) throw error;
+    }
   }
 
   async getCalendarWatch(profile: Profile): Promise<import("./types.js").CalendarWatchState | undefined> {
@@ -454,23 +492,40 @@ export class StateRepository {
   /** Worker snapshots the latest dirty generation. A crash leaves it running;
    * the original FIFO record retries and may safely take the same lease. */
   async startCalendarSync(profile: Profile, queuedGeneration: number): Promise<number | undefined> {
-    const watch = await this.getCalendarSyncState(profile);
-    const dirtyGeneration = watch.generation || 0;
-    const completedGeneration = Math.max(watch.completedGeneration || 0, watch.failedGeneration || 0);
-    const pendingNewerWork = watch.state === "pending" && dirtyGeneration > completedGeneration;
-    if ((watch.state === "queued" || watch.state === "dispatching")
-      && (watch.queuedGeneration || 0) > queuedGeneration) return undefined;
-    if (watch.state !== "running" && queuedGeneration <= completedGeneration && !pendingNewerWork) return undefined;
-    if (watch.state === "running" && watch.queuedGeneration === queuedGeneration
-      && Number.isSafeInteger(watch.runningGeneration)) return watch.runningGeneration!;
-    const generation = watch.generation || queuedGeneration;
-    await client.send(new UpdateCommand({
-      TableName: this.ensureTable(), Key: key(`CALSYNC#${profile}`),
-      UpdateExpression: "SET calendarSyncState = :running, calendarSyncRunningGeneration = :generation REMOVE calendarSyncLeaseUntil",
-      ConditionExpression: "calendarSyncGeneration = :current AND ((calendarSyncState IN (:queued, :dispatching) AND calendarSyncQueuedGeneration = :queuedGeneration) OR calendarSyncState = :idle OR calendarSyncState = :pending)",
-      ExpressionAttributeValues: { ":running": "running", ":idle": "idle", ":pending": "pending", ":queued": "queued", ":dispatching": "dispatching", ":generation": generation, ":queuedGeneration": queuedGeneration, ":current": generation },
-    }));
-    return generation;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const watch = await this.getCalendarSyncState(profile);
+      const dirtyGeneration = watch.generation || 0;
+      const completedGeneration = Math.max(watch.completedGeneration || 0, watch.failedGeneration || 0);
+      const pendingNewerWork = watch.state === "pending" && dirtyGeneration > completedGeneration;
+      if (watch.state === "running") {
+        // Only the original queued generation may resume its running pass.
+        if (watch.queuedGeneration === queuedGeneration && Number.isSafeInteger(watch.runningGeneration))
+          return watch.runningGeneration!;
+        if (queuedGeneration <= completedGeneration || (watch.queuedGeneration || 0) > queuedGeneration)
+          return undefined;
+        throw new CalendarSyncStartContentionError();
+      }
+      if ((watch.state === "queued" || watch.state === "dispatching")
+        && (watch.queuedGeneration || 0) > queuedGeneration) return undefined;
+      if (queuedGeneration <= completedGeneration && !pendingNewerWork) return undefined;
+      if (!dirtyGeneration || dirtyGeneration < queuedGeneration
+        || (watch.state !== "queued" && watch.state !== "dispatching" && watch.state !== "idle" && watch.state !== "pending"))
+        throw new CalendarSyncStartContentionError();
+      try {
+        await client.send(new UpdateCommand({
+          TableName: this.ensureTable(), Key: key(`CALSYNC#${profile}`),
+          UpdateExpression: "SET calendarSyncState = :running, calendarSyncRunningGeneration = :generation, calendarSyncQueuedGeneration = :queuedGeneration REMOVE calendarSyncLeaseUntil",
+          ConditionExpression: "calendarSyncGeneration = :current AND (attribute_not_exists(calendarSyncCompletedGeneration) OR calendarSyncCompletedGeneration < :current) AND (attribute_not_exists(calendarSyncFailedGeneration) OR calendarSyncFailedGeneration < :current) AND ((calendarSyncState IN (:queued, :dispatching) AND calendarSyncQueuedGeneration = :queuedGeneration) OR calendarSyncState = :idle OR calendarSyncState = :pending)",
+          ExpressionAttributeValues: { ":running": "running", ":idle": "idle", ":pending": "pending", ":queued": "queued", ":dispatching": "dispatching", ":generation": dirtyGeneration, ":queuedGeneration": queuedGeneration, ":current": dirtyGeneration },
+        }));
+        return dirtyGeneration;
+      } catch (error) {
+        if (!conditionalFailure(error)) throw error;
+        // Ingress can advance the dirty generation between Get and Update.
+        // Re-read all admission predicates instead of retrying a stale CAS.
+      }
+    }
+    throw new CalendarSyncStartContentionError();
   }
 
   /** Complete a pass with a compare-and-swap against the dirty generation. */
@@ -494,10 +549,11 @@ export class StateRepository {
 
   /** A quarantined pass remains dirty, so a later provider retry can dispatch
    * fresh work from the last committed Calendar token. */
-  async failCalendarSync(profile: Profile): Promise<void> {
+  async failCalendarSync(profile: Profile, expectedGeneration?: number): Promise<void> {
     const state = await this.getCalendarSyncState(profile);
     const runningGeneration = state.runningGeneration;
-    if (!Number.isSafeInteger(runningGeneration)) return;
+    if (!Number.isSafeInteger(runningGeneration)
+      || (expectedGeneration !== undefined && runningGeneration !== expectedGeneration)) return;
     try {
       await client.send(new UpdateCommand({
         TableName: this.ensureTable(), Key: key(`CALSYNC#${profile}`),
@@ -1127,10 +1183,11 @@ export class StateRepository {
     return result.Item as Mapping | undefined;
   }
 
-  async getMappingByTaskAnyProfile(taskId: string): Promise<Mapping | undefined> {
+  async getMappingByTaskAnyProfile(taskId: string, alreadyCheckedProfiles: Profile[] = []): Promise<Mapping | undefined> {
     const owner = await client.send(new GetCommand({ TableName: this.ensureTable(), Key: key(`TASKOWNER#${taskId}`, "MAP"), ConsistentRead: true }));
     if (owner.Item) return owner.Item as Mapping;
-    for (const profile of allProfiles) {
+    const checked=new Set(alreadyCheckedProfiles);
+    for (const profile of allProfiles.filter(profile=>!checked.has(profile))) {
       const mapping = await this.getMappingByTask(profile, taskId);
       if (mapping) return mapping;
     }
@@ -1208,6 +1265,16 @@ export class StateRepository {
       client, profile, operation: "future_series_mapping_ownership",
       component: "state-repository",
       queryInput: mappingLookupQueryInput(this.ensureTable(), profile),
+    });
+  }
+
+  /** A bounded fallback for old occurrence-keyed mappings. A partial result
+   * cannot prove that an identity is unowned, so exceeding the cap fails closed. */
+  async listMappingsForOwnership(profile: Profile): Promise<Mapping[]> {
+    return readProfileLookup<Mapping>({
+      client, profile, operation: "calendar_identity_legacy_ownership",
+      component: "state-repository", maxPages: 5,
+      queryInput: { ...mappingLookupQueryInput(this.ensureTable(), profile), Limit: 100 },
     });
   }
 
@@ -1586,6 +1653,102 @@ export class StateRepository {
       // inspection and cleanup. Conditional cancellation means there is
       // nothing safe to delete; leave the newer index untouched.
       if ((error as { name?: string }).name === "TransactionCanceledException") return;
+      throw error;
+    }
+  }
+
+  /**
+   * Retire legacy operational correlation state after the caller has verified
+   * deletion at the provider. Every row is read consistently and deleted with
+   * its observed version/identity so a concurrent successor is preserved.
+   * Audit and delivery records are deliberately retained for deduplication and
+   * diagnostics; they are not mapping sources.
+   */
+  async purgeDeletedPair(input: { profile: Profile; taskId: string; eventIds: string[]; seriesIds?: string[] }): Promise<boolean> {
+    return (await this.purgeDeletedPairWithOutcome(input)).ok;
+  }
+
+  async purgeDeletedPairWithOutcome(input: { profile: Profile; taskId: string; eventIds: string[]; seriesIds?: string[] }): Promise<{ ok: boolean; deletedCount: number }> {
+    const {profile,taskId}=input;
+    const eventIds=[...new Set(input.eventIds.filter(Boolean))];
+    const seriesIds=[...new Set((input.seriesIds||[]).filter(Boolean))];
+    if(!taskId||!eventIds.length) throw new Error("Verified deletion cleanup requires exact task and event identities");
+    await assertReplayAdmissionIfEnabled({profile,taskId,eventIds});
+    const table=this.ensureTable();
+    const keys=[
+      key(`TASK#${profile}#${taskId}`,"MAP"), key(`TASKOWNER#${taskId}`,"MAP"),
+      ...eventIds.map(id=>key(`EVENT#${profile}#${id}`,"MAP")),
+      ...seriesIds.map(id=>key(`RECURRENCE#${profile}#${id}`)),
+      key(`BASELINE#${profile}#TASK#${taskId}`,"RECONCILE"),
+      key(`VERSION#TASK#${taskId}`),
+      key(`ANNUAL_RECOVERY#${profile}#${taskId}`),
+      key(`FUTURE_SPLIT#TASK#${taskId}`),
+      key(`CANONICAL#${profile}#todoist#${taskId}`),
+      ...eventIds.map(id=>key(`CANONICAL#${profile}#calendar#${id}`)),
+    ];
+    const snapshots=await Promise.all(keys.map(Key=>client.send(new GetCommand({
+      TableName:table,Key,ConsistentRead:true,ReturnConsumedCapacity:"TOTAL",
+    }))));
+    const readCapacityUnits=snapshots.reduce((sum,result)=>sum+Number(result.ConsumedCapacity?.CapacityUnits||0),0);
+    const items:Record<string,unknown>[]=[];
+    let identityConflict=false;
+    for(let i=0;i<keys.length;i++) {
+      const row=snapshots[i].Item;
+      if(!row) continue;
+      const pk=keys[i].pk;
+      const isEvent=pk.startsWith(`EVENT#${profile}#`);
+      const isCanonical=pk.startsWith(`CANONICAL#${profile}#`);
+      const isRecurrence=pk.startsWith(`RECURRENCE#${profile}#`);
+      const isAnnualRecovery=pk===`ANNUAL_RECOVERY#${profile}#${taskId}`;
+      const isFutureSplit=pk===`FUTURE_SPLIT#TASK#${taskId}`;
+      if(isEvent&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId||pk.slice(`EVENT#${profile}#`.length))))) {identityConflict=true;continue;}
+      if(pk===`TASK#${profile}#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
+      if(pk===`TASKOWNER#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
+      if(isRecurrence&&(row.profile!==profile||row.taskId!==taskId||!seriesIds.includes(String(row.seriesId)))) {identityConflict=true;continue;}
+      if(isAnnualRecovery&&(row.profile!==profile||row.taskId!==taskId
+        ||!eventIds.includes(String(row.oldEventId)))) {identityConflict=true;continue;}
+      if(isFutureSplit&&(row.profile!==profile||row.taskId!==taskId
+        ||![row.oldMasterId,row.newMasterId,row.previousOccurrence].some(id=>typeof id==="string"&&eventIds.includes(id)))) {identityConflict=true;continue;}
+      if(isCanonical) {
+        const expectedSide=pk.includes("#todoist#")?"todoist":"calendar";
+        const expectedId=expectedSide==="todoist"?taskId:pk.slice(`CANONICAL#${profile}#calendar#`.length);
+        if(row.profile!==profile||row.side!==expectedSide||row.providerId!==expectedId) {identityConflict=true;continue;}
+      }
+      const names:Record<string,string>={"#pk":"pk"};
+      const values:Record<string,unknown>={":pk":pk};
+      const predicates=["#pk = :pk"];
+      let attrIndex=0;
+      for(const field of ["updatedAt","profile","taskId","eventId","seriesId","owner","masterEventId","activeInstanceId","side","providerId","identity","baseline","sourceUpdatedAt","deliveryId","oldEventId","operationId","status","sourceDueDate","sourcePolicy","sourceFingerprint","candidateEventId","oldMasterId","newMasterId","previousOccurrence","startedAt","completedAt","expiresAt"]) {
+        if(!Object.hasOwn(row,field)) continue;
+        const name=`#a${attrIndex}`,value=`:v${attrIndex++}`;
+        names[name]=field;values[value]=row[field];predicates.push(`${name} = ${value}`);
+      }
+      items.push({Delete:{TableName:table,Key:keys[i],ConditionExpression:predicates.join(" AND "),
+        ExpressionAttributeNames:names,ExpressionAttributeValues:values}});
+    }
+    if(identityConflict) {
+      logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
+        candidateDeleteCount:items.length,outcome:"identity_conflict"},"state-repository");
+      return { ok: false, deletedCount: 0 };
+    }
+    if(!items.length) {
+      logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
+        candidateDeleteCount:0,writeCapacityUnits:0,outcome:"already_absent"},"state-repository");
+      return { ok: true, deletedCount: 0 };
+    }
+    try {
+      const result=await client.send(new TransactWriteCommand({TransactItems:items as never,ReturnConsumedCapacity:"TOTAL"}));
+      const writeCapacityUnits=Number(result.ConsumedCapacity?.reduce((sum,item)=>sum+Number(item.CapacityUnits||0),0)||0);
+      logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
+        candidateDeleteCount:items.length,writeCapacityUnits,outcome:"deleted"},"state-repository");
+      return { ok: true, deletedCount: items.length };
+    }
+    catch(error) {
+      if((error as {name?:string}).name==="TransactionCanceledException") {
+        logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
+          candidateDeleteCount:items.length,outcome:"transaction_conflict"},"state-repository");
+        return { ok: false, deletedCount: 0 };
+      }
       throw error;
     }
   }

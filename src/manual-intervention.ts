@@ -13,12 +13,13 @@ import { enqueueDelivery, requestReconciliation, type ReconciliationRequestResul
 import { clearDeadLetterMessagesForProfile } from "./dead-letter-queue.js";
 import { InterventionPolicyStore, type EffectiveInterventionPolicy, type InterventionPolicyScope, type InterventionResponseMode } from "./intervention-policy.js";
 import { StateRepository } from "./repository.js";
-import { ReconciliationItemError } from "./reconciliation-diagnostics.js";
+import { CalendarCorrelationConflictError, ReconciliationItemError } from "./reconciliation-diagnostics.js";
 import { ProjectAwareSynchronizer } from "./project-sync.js";
 import { profiles } from "./config.js";
-import { normalizedText } from "./security.js";
+import { normalizedDescription, normalizedText } from "./security.js";
 import { deleteMappingComments } from "./mapping-comments.js";
 import { todoistRecurrenceToRrule } from "./todoist-recurrence.js";
+import { calendarOwnedRecurringTaskPayload, calendarOwnedRecurringTaskReadback, resolveCalendarTimeZone, verifiedCalendarOwnedRecurrence } from "./calendar-owned-todoist-recurrence.js";
 import { planFutureSeriesSplit, type FutureSeriesSplitPlan } from "./recurrence-split.js";
 import { retainedConflictIdentity } from "./audit-policy.js";
 import {
@@ -73,6 +74,7 @@ export type ManualDecisionType =
   | "todoist_unmapped_conflict"
   | "todoist_cancelled_projection_blocked"
   | "both_sides_changed"
+  | "calendar_recurrence_conflict"
   | "mapping_owner_conflict"
   | "lost_mapping_calendar_only"
   | "lost_mapping_todoist_only"
@@ -206,6 +208,15 @@ export const MANUAL_DECISION_CATALOG: Record<ManualDecisionType, ManualDecisionP
       ["todoist_wins", "Use Todoist version", true],
     ),
   },
+  calendar_recurrence_conflict: {
+    title: "Mapped recurring task and Calendar schedule disagree",
+    severity: "warning",
+    detection: "audit_conflict",
+    actions: actions(
+      ["repair_from_calendar", "Use the verified Calendar schedule"],
+      ["leave_unchanged", "Leave both providers unchanged"],
+    ),
+  },
   mapping_owner_conflict: {
     title: "Todoist task is already owned by another Calendar mapping",
     severity: "destructive",
@@ -238,9 +249,9 @@ export const MANUAL_DECISION_CATALOG: Record<ManualDecisionType, ManualDecisionP
   },
   unsupported_recurrence: {
     title: "Todoist recurrence cannot be represented losslessly in Calendar",
-    severity: "info",
-    detection: "future",
-    actions: actions(["rolling_mirror", "Use rolling mirror"], ["do_not_sync_recurrence", "Do not sync recurrence"]),
+    severity: "warning",
+    detection: "audit_conflict",
+    actions: actions(["keep_todoist_only", "Keep Todoist only"]),
   },
   baseline_recovery_review: {
     title: "Baseline recovery found a large set of candidates",
@@ -758,6 +769,14 @@ function operationalFailureContext(delivery: Delivery, error: unknown): Record<s
       // The failure record remains useful even when a legacy webhook is malformed.
     }
   }
+  if (error instanceof CalendarCorrelationConflictError || error instanceof ReconciliationItemError) {
+    const conflict = error.correlationConflict;
+    if (conflict) {
+      context.correlationConflict = conflict;
+      context.providerTaskId = conflict.taskId;
+      context.providerEventId = conflict.eventId;
+    }
+  }
   if (error instanceof ReconciliationItemError) {
     context.providerTaskId = error.taskId;
     context.providerEventId = error.eventId;
@@ -830,6 +849,12 @@ function changeSummary(decision: ManualDecision): string | undefined {
       return "The previous Calendar projection is cancelled. The sync will not recreate it without an intentional new action.";
     case "both_sides_changed":
       return "Both Calendar and Todoist changed since the last synchronized baseline. Choose which current version should win.";
+    case "calendar_recurrence_conflict":
+      return decision.context.repairEligible === true
+        ? "The exact mapped series was read again. Choose whether to apply the Calendar recurrence and current occurrence to the existing Todoist task, or leave both providers unchanged."
+        : "Provider identities or recurrence evidence are ambiguous. Review the listed IDs and leave both providers unchanged until the mapping is resolved.";
+    case "unsupported_recurrence":
+      return "The recurring task remains in Todoist. Calendar projection was skipped because the recurrence cannot be represented without changing its meaning.";
     default:
       return undefined;
   }
@@ -843,6 +868,8 @@ function actionGuidance(decision: ManualDecision): string | undefined {
       return "*Choose one:* For a changed recurring Calendar master, *Use Todoist for future — keep Calendar history* cuts off only its old future dates and creates a new Todoist-owned recurrence; past Calendar occurrences stay intact. For standalone mismatches, use the original choices. Both require explicit confirmation and fresh ownership/duplicate checks. Existing cards: `/sync resume <decision ID>`.";
     case "todoist_cancelled_projection_blocked":
       return "*Choose one:* Consolidation keeps the recurring Todoist task, preserves past Calendar occurrences, starts its Todoist-owned recurrence on the next due date, then removes the matched one-off Todoist task and cancelled Calendar event. It requires confirmation and fresh ownership checks.";
+    case "unsupported_recurrence":
+      return "*Choose one:* Keep the recurring task in Todoist without a Calendar projection. Edit the Todoist recurrence to a supported rule before retrying sync.";
     case "todoist_owned_recurrence_task_deleted":
       return "*Choose one:* Delete the Calendar series if the Todoist deletion was intentional, keep it and unlink it, or restore the Todoist task. No provider action happens until you choose.";
     case "calendar_owned_recurrence_task_deleted":
@@ -863,6 +890,11 @@ function operationalContextLines(decision: ManualDecision): string[] {
   const status = typeof detail.status === "number" ? detail.status : undefined;
   const providerTaskId = contextString(detail, "providerTaskId");
   const providerEventId = contextString(detail, "providerEventId");
+  const conflict = detail.correlationConflict && typeof detail.correlationConflict === "object"
+    ? detail.correlationConflict as Record<string, unknown> : undefined;
+  const correlationEventId = conflict && contextString(conflict, "eventId");
+  const existingTaskId = conflict && contextString(conflict, "existingTaskId");
+  const expectedTaskId = conflict && contextString(conflict, "expectedTaskId");
   const failure = contextString(detail, "failure");
   const reason = contextString(detail, "reconcileReason");
   const generation = contextString(detail, "reconcileGeneration");
@@ -870,8 +902,13 @@ function operationalContextLines(decision: ManualDecision): string[] {
   return [
     kind ? `*Delivery:* ${escapeSlackMrkdwnText(kind)}` : undefined,
     status ? `*Provider response:* HTTP ${status}` : undefined,
-    providerTaskId ? `*Affected Todoist task:* \`${escapeSlackMrkdwnText(providerTaskId)}\`` : undefined,
+    providerTaskId ? `*${conflict ? "Requested" : "Affected"} Todoist task:* \`${escapeSlackMrkdwnText(providerTaskId)}\`` : undefined,
     providerEventId ? `*Affected Calendar event:* \`${escapeSlackMrkdwnText(providerEventId)}\`` : undefined,
+    correlationEventId && correlationEventId !== providerEventId
+      ? `*Calendar event checked for correlation:* \`${escapeSlackMrkdwnText(correlationEventId)}\`` : undefined,
+    existingTaskId ? `*Task ID stored on the Calendar event:* \`${escapeSlackMrkdwnText(existingTaskId)}\` (task state unverified)` : undefined,
+    expectedTaskId ? `*Expected previous Todoist task:* \`${escapeSlackMrkdwnText(expectedTaskId)}\`` : undefined,
+    conflict?.calendarEventState === "cancelled" ? "*Calendar readback:* Cancelled" : undefined,
     failure ? `*Failure:* ${escapeSlackMrkdwnText(failure)}` : undefined,
     reason ? `*Reconciliation:* ${escapeSlackMrkdwnText(reason)}${generation ? ` (${escapeSlackMrkdwnText(generation)})` : ""}${continuation ? `, ${escapeSlackMrkdwnText(continuation)}` : ""}` : undefined,
   ].filter(Boolean) as string[];
@@ -914,6 +951,14 @@ function contextLines(decision: ManualDecision): string[] {
     ...operationalContextLines(decision),
   ].filter(Boolean) as string[];
   return lines;
+}
+
+function contextSectionBlocks(decision: ManualDecision): unknown[] {
+  const lines = contextLines(decision);
+  const text = lines.join("\n");
+  // Keep long provider IDs intact without exceeding Slack's section text limit.
+  const sections = decision.context.correlationConflict && text.length > 3000 ? lines : [text];
+  return sections.map(section => ({ type: "section", text: { type: "mrkdwn", text: section } }));
 }
 
 function technicalContextText(decision: ManualDecision): string {
@@ -962,7 +1007,7 @@ export function decisionResolutionBlocks(decision: ManualDecision, text: string,
   const policy = MANUAL_DECISION_CATALOG[decision.type];
   return [
     { type: "header", text: { type: "plain_text", text: policy.title.slice(0, 150) } },
-    { type: "section", text: { type: "mrkdwn", text: contextLines(decision).join("\n") || `*Profile:* \`${decision.profile}\`` } },
+    ...contextSectionBlocks(decision),
     { type: "section", text: { type: "mrkdwn", text } },
     ...extra,
     technicalContextBlock(decision),
@@ -973,7 +1018,7 @@ export function decisionBlocks(decision: ManualDecision): unknown[] {
   const policy = MANUAL_DECISION_CATALOG[decision.type];
   const blocks: unknown[] = [
     { type: "header", text: { type: "plain_text", text: policy.title.slice(0, 150) } },
-    { type: "section", text: { type: "mrkdwn", text: contextLines(decision).join("\n") || `*Profile:* \`${decision.profile}\`` } },
+    ...contextSectionBlocks(decision),
   ];
   const savedDefault = decision.defaultAction
     ? decision.permittedActions.find((action) => action.id === decision.defaultAction)
@@ -1032,7 +1077,11 @@ export function decisionBlocks(decision: ManualDecision): unknown[] {
     id: `bind_task:${String(candidate.id)}`,
     label: `Bind ${String(candidate.content || candidate.summary || `candidate ${index + 1}`).slice(0, 45)}`,
   }));
-  const effectiveActions = decision.type === "todoist_unmapped_conflict"
+  const effectiveActions = decision.type === "calendar_recurrence_conflict"
+    ? decision.context.repairEligible === true
+      ? decision.permittedActions
+      : decision.permittedActions.filter((action) => action.id !== "repair_from_calendar")
+    : decision.type === "todoist_unmapped_conflict"
     ? MANUAL_DECISION_CATALOG.todoist_unmapped_conflict.actions
     : decision.type === "todoist_cancelled_projection_blocked"
       ? MANUAL_DECISION_CATALOG.todoist_cancelled_projection_blocked.actions.filter((action) =>
@@ -1058,11 +1107,13 @@ export function decisionBlocks(decision: ManualDecision): unknown[] {
       })),
     });
   }
-  if (decision.type !== "todoist_unmapped_conflict") {
-    blocks.push({ type:"actions", elements:[{
-      type:"button", action_id:"gcp_sync_decision_open_review",
-      text:{type:"plain_text",text:"Open review"},
-      url:"https://calendar-sync.alf-broadcast.co.uk/review/?case=" + encodeURIComponent(decision.decisionId),
+  if (decision.status === "pending") {
+    blocks.push({ type: "section", text: { type: "mrkdwn",
+      text: "Dismiss closes this alert only. It does not change Todoist or Calendar, exclude syncing, clear the DLQ or start reconciliation." } });
+    blocks.push({ type: "actions", block_id: `gcp_sync_dismiss_${decision.decisionId.slice(-24)}`, elements: [{
+      type: "button", action_id: "gcp_sync_decision_dismiss_alert",
+      text: { type: "plain_text", text: "Dismiss alert" },
+      value: actionValue(decision, { id: "dismiss_alert", label: "Dismiss alert" }),
     }] });
   }
   blocks.push(technicalContextBlock(decision));
@@ -1196,6 +1247,7 @@ export class ManualInterventionService {
     private readonly clients: ProviderClientFactory = defaultProviderClientFactory,
     private readonly policies = new InterventionPolicyStore(),
     private readonly enqueue = enqueueDelivery,
+    private readonly review: Pick<ReviewStore, "getCase" | "dismissCase"> = new ReviewStore(),
   ) {}
 
   private executionClientFactory?: ProviderClientFactory;
@@ -1282,7 +1334,7 @@ export class ManualInterventionService {
     return new Synchronizer(state, undefined, async () => pair).persistProviderMapping(mapping, pair.todoist);
   }
 
-  private async retireProviderMapping(state: StateRepository, pair: Awaited<ReturnType<ManualInterventionService["providerClients"]>>, mapping: Mapping): Promise<boolean> {
+  private async retireProviderMapping(state: StateRepository, pair: Awaited<ReturnType<ManualInterventionService["providerClients"]>>, mapping: Mapping, verifiedDeletion=false): Promise<boolean> {
     // Provider comments are the correlation source. Old DynamoDB rows are
     // cleaned up opportunistically and never decide whether a repair worked.
     const current = await this.providerMappingByTask(state, mapping.profile, mapping.taskId);
@@ -1292,6 +1344,9 @@ export class ManualInterventionService {
       return false;
     }
     await deleteMappingComments(pair.todoist, mapping);
+    if(verifiedDeletion && await state.purgeDeletedPair?.({profile:mapping.profile,taskId:mapping.taskId,
+      eventIds:[mapping.eventId,mapping.masterEventId,mapping.activeInstanceId].filter((id):id is string=>Boolean(id)),
+      seriesIds:[mapping.seriesId,mapping.masterEventId].filter((id):id is string=>Boolean(id))})===false) return false;
     return true;
   }
 
@@ -1712,21 +1767,56 @@ export class ManualInterventionService {
     profile: Profile,
     action: string,
     detail: Record<string, unknown>,
+    state: StateRepository = new StateRepository(),
   ): Promise<{ caseId?: string; caseStatus: string }> {
     if (!this.enabled) return { caseStatus: "detector_disabled" };
     if (delivery.kind === "manual") return { caseStatus: "not_applicable" };
     let type: ManualDecisionType | undefined;
+    const recurrenceConflictAudit = action === "calendar_snapshot_recurring_identity_conflict"
+      || action === "calendar_recurrence_rule_edit_identity_unverified"
+      || action === "calendar_recurrence_rule_edit_readback_mismatch"
+      || action === "calendar_recurrence_todoist_readback_mismatch"
+      || action === "calendar_provider_pair_ambiguous"
+      || action === "calendar_owned_metadata_conflict";
+    if (recurrenceConflictAudit) type = "calendar_recurrence_conflict";
+    if (action === "todoist_project_recurrence_unsupported"
+      || action === "todoist_recurrence_unsupported_rule" && detail.nonBlocking !== true)
+      type = "unsupported_recurrence";
     // Provider ambiguity and stale/conflicting snapshots are diagnostics, not
     // human approval requests. Keep the objects untouched and let the next
     // reconciliation take fresh provider reads; unrelated objects continue.
-    if (action === "reconciliation_mutation_budget_exhausted" || action === "calendar_snapshot_reconcile_mutation_budget_exhausted") type = "operational_mutation_budget";
-    else if (action.includes("circuit_open") || action.includes("circuit_deferred")) type = "operational_circuit_open";
+    if (!type && (action === "reconciliation_mutation_budget_exhausted" || action === "calendar_snapshot_reconcile_mutation_budget_exhausted")) type = "operational_mutation_budget";
+    else if (!type && (action.includes("circuit_open") || action.includes("circuit_deferred"))) type = "operational_circuit_open";
     if (!type) return { caseStatus: "not_actionable" };
 
-    const eventId = typeof detail.eventId === "string" ? detail.eventId : undefined;
-    const taskId = typeof detail.taskId === "string" ? detail.taskId : undefined;
+    const candidateTaskIds = Array.isArray(detail.candidateTaskIds)
+      ? [...new Set(detail.candidateTaskIds.filter((id): id is string => typeof id === "string" && id.length > 0))].sort()
+      : [];
+    const candidateEventIds = Array.isArray(detail.candidateEventIds)
+      ? [...new Set(detail.candidateEventIds.filter((id): id is string => typeof id === "string" && id.length > 0))].sort()
+      : [];
+    const providerEventId = typeof detail.eventId === "string" ? detail.eventId : undefined;
+    const masterEventId = typeof detail.masterEventId === "string" ? detail.masterEventId : undefined;
+    const eventId = type === "calendar_recurrence_conflict" ? masterEventId || providerEventId : providerEventId;
+    const taskId = typeof detail.taskId === "string" ? detail.taskId
+      : candidateTaskIds.length === 1 ? candidateTaskIds[0] : undefined;
     const seriesId = typeof detail.seriesId === "string" ? detail.seriesId : undefined;
     const context: Record<string, unknown> = { ...detail };
+    let repairEligible = false;
+    if (type === "calendar_recurrence_conflict") context.repairEligible = false;
+    if (type === "calendar_recurrence_conflict" && taskId && eventId && masterEventId) {
+      try {
+        const mapping = await this.providerMappingByTask(state, profile, taskId);
+        repairEligible = Boolean(mapping && mapping.profile === profile
+          && mapping.projectId === profiles[profile].todoistProjectId
+          && mapping.calendarId === profiles[profile].calendarId
+          && mapping.taskId === taskId && mapping.masterEventId === masterEventId
+          && (mapping.seriesId === seriesId || mapping.seriesId === taskId)
+          && (mapping.activeInstanceId === providerEventId || mapping.eventId === providerEventId
+            || mapping.eventId === masterEventId));
+      } catch { repairEligible = false; }
+      context.repairEligible = repairEligible;
+    }
 
     if ((type === "calendar_snapshot_unmapped_ambiguous" || type === "calendar_snapshot_recurring_ambiguous") && eventId) {
       try {
@@ -1746,18 +1836,16 @@ export class ManualInterventionService {
     const recurringConflict = type === "todoist_unmapped_conflict" || type === "todoist_cancelled_projection_blocked";
     const conflictIdentity = retainedConflictIdentity(action, detail);
     const conflictKey = conflictIdentity ? reviewHash(conflictIdentity) : undefined;
-    const candidateEventIds = Array.isArray(detail.candidateEventIds)
-      ? [...new Set(detail.candidateEventIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
-      : [];
-    const candidateTaskIds = Array.isArray(detail.candidateTaskIds)
-      ? [...new Set(detail.candidateTaskIds.filter((id): id is string => typeof id === "string" && id.length > 0))]
-      : [];
-    const canEnrichConflict = recurringConflict
-      && Boolean(taskId || eventId || candidateEventIds.length || candidateTaskIds.length);
+    const canEnrichConflict = recurringConflict || type === "calendar_recurrence_conflict"
+      && Boolean(taskId || eventId || candidateEventIds.length || candidateTaskIds.length)
+      || type === "unsupported_recurrence" && Boolean(taskId);
     const observed = await this.createDecision(
       profile,
       type,
-      recurringConflict
+      type === "calendar_recurrence_conflict"
+        ? { profile, taskId, eventId, masterEventId, seriesId, candidateTaskIds, candidateEventIds,
+            reason: detail.reason || action }
+        : recurringConflict
         ? { taskId, eventId, seriesId, category: type, candidateEventIds, candidateTaskIds, conflictKey }
         : { action, eventId, taskId, seriesId, detail },
       {
@@ -1766,8 +1854,9 @@ export class ManualInterventionService {
         eventId,
         taskId,
         seriesId,
-        masterEventId: typeof detail.masterEventId === "string" ? detail.masterEventId : undefined,
-        activeInstanceId: typeof detail.activeInstanceId === "string" ? detail.activeInstanceId : undefined,
+        masterEventId,
+        activeInstanceId: typeof detail.activeInstanceId === "string" ? detail.activeInstanceId
+          : type === "calendar_recurrence_conflict" ? providerEventId : undefined,
       },
       { ...context, ...(conflictKey ? { conflictKey } : {}) },
       canEnrichConflict
@@ -1887,10 +1976,19 @@ export class ManualInterventionService {
       }
     }
     const type: ManualDecisionType = [401, 403].includes(status) ? "operational_provider_auth" : "operational_dlq";
+    const context = operationalFailureContext(delivery, error);
     await this.createDecision(
       delivery.profile,
       type,
-      { deliveryId: delivery.id, status, message: error instanceof Error ? error.message : String(error) },
+      {
+        deliveryId: delivery.id,
+        status,
+        message: context.failure,
+        ...(context.correlationConflict ? {
+          eventId: context.providerEventId,
+          correlationConflict: context.correlationConflict,
+        } : {}),
+      },
       {
         sourceDeliveryId: delivery.id,
         ...(delivery.kind === "orphan" && delivery.orphan ? {
@@ -1898,7 +1996,7 @@ export class ManualInterventionService {
           eventId: delivery.orphan.eventId,
         } : {}),
       },
-      operationalFailureContext(delivery, error),
+      context,
     );
   }
 
@@ -2073,6 +2171,12 @@ export class ManualInterventionService {
           await pair.todoist.deleteTask(duplicateId).catch((error: unknown) => {
             if (Number((error as { status?: number }).status) !== 404) throw error;
           });
+          if(!await state.purgeDeletedPair({profile:decision.profile,taskId:duplicateId,
+            eventIds:[alias.cancelledEventId||cancelledId,alias.previousMapping?.eventId,
+              alias.previousMapping?.masterEventId,alias.previousMapping?.activeInstanceId].filter((id):id is string=>Boolean(id)),
+            seriesIds:[alias.previousMapping?.seriesId,alias.previousMapping?.masterEventId]
+              .filter((id):id is string=>Boolean(id))}))
+            throw new Error("Discarded duplicate state changed during cleanup and needs review");
           await state.completeFutureSeriesSplit(decision.profile, decision.taskId, approvedPlan.newMasterId);
           await state.audit(decision.profile, "manual_duplicate_consolidation_completed", {
             decisionId: decision.decisionId, retainedTaskId: decision.taskId,
@@ -2340,7 +2444,7 @@ export class ManualInterventionService {
         }
       }
       await pair.calendar.deleteEvent(mapping.eventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
-      if (!await this.retireProviderMapping(state, pair, mapping)) {
+      if (!await this.retireProviderMapping(state, pair, mapping, true)) {
         return this.markStale(decision, "Calendar deletion finished but provider mapping ownership changed; the newer mapping was preserved for review.", slackUserId);
       }
       return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
@@ -2354,7 +2458,7 @@ export class ManualInterventionService {
           if (!providerNotFound(error)) throw error;
           seriesAlreadyAbsent = true;
         }
-        await this.retireProviderMapping(state, pair, mapping);
+        if(!await this.retireProviderMapping(state, pair, mapping, true)) throw new Error("Calendar series was deleted but its exact state cleanup needs review");
         // Auto-policy decisions that find the exact mapped Calendar series
         // already absent need no Slack alert. Keep the durable decision
         // receipt and exact mapping/link cleanup, but don't post the alert
@@ -2393,13 +2497,13 @@ export class ManualInterventionService {
         await pair.calendar.deleteEvent(mapping.masterEventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
         // A failed post-delete cleanup is retried through the existing
         // quarantined manual delivery, never by creating a new series.
-        await this.retireProviderMapping(state, pair, mapping);
+        if(!await this.retireProviderMapping(state, pair, mapping, true)) throw new Error("Calendar series was deleted but its exact state cleanup needs review");
         return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
       }
 
       if (action === "delete_whole_series" && decision.type === "calendar_owned_recurrence_task_deleted") {
         await pair.calendar.deleteEvent(mapping.masterEventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
-        await this.retireProviderMapping(state, pair, mapping);
+        if(!await this.retireProviderMapping(state, pair, mapping, true)) throw new Error("Calendar series was deleted but its exact state cleanup needs review");
         return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
       }
 
@@ -2538,6 +2642,103 @@ export class ManualInterventionService {
         await this.retireProviderMapping(state, pair, mapping);
       }
     } else throw new Error(`Unsupported conflict action ${action}`);
+    return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
+  }
+
+  private async resolveCalendarRecurrenceConflict(
+    decision: ManualDecision,
+    action: string,
+    state: StateRepository,
+    slackUserId?: string,
+  ): Promise<void> {
+    if (action === "leave_unchanged")
+      return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
+    if (action !== "repair_from_calendar" || decision.context.repairEligible !== true
+      || !decision.taskId || !decision.eventId || !decision.masterEventId || !decision.activeInstanceId)
+      return this.markStale(decision, "This case no longer has a uniquely verified recurring task, master and active occurrence.", slackUserId);
+
+    const mapping = await this.providerMappingByTask(state, decision.profile, decision.taskId);
+    if (!mapping || mapping.profile !== decision.profile
+      || mapping.projectId !== profiles[decision.profile].todoistProjectId
+      || mapping.calendarId !== profiles[decision.profile].calendarId
+      || mapping.taskId !== decision.taskId || mapping.masterEventId !== decision.masterEventId
+      || mapping.eventId !== decision.eventId && mapping.eventId !== decision.masterEventId
+        && mapping.eventId !== decision.activeInstanceId
+      || mapping.activeInstanceId !== decision.activeInstanceId
+      || mapping.seriesId !== decision.seriesId && mapping.seriesId !== decision.taskId)
+      return this.markStale(decision, "The provider mapping changed after this review was created.", slackUserId);
+
+    const pair = await this.providerClients(decision.profile);
+    const [task, master, active] = await Promise.all([
+      pair.todoist.getTask(decision.taskId), pair.calendar.getEvent(decision.masterEventId),
+      pair.calendar.getEvent(decision.activeInstanceId),
+    ]);
+    const shared = master.extendedProperties?.shared || {};
+    const activeShared = active.extendedProperties?.shared || {};
+    const taskIdentityMatches = shared.taskId === task.id && shared.syncTaskId === task.id
+      && shared.syncProfile === decision.profile
+      && shared.syncCalendarId === profiles[decision.profile].calendarId
+      && shared.syncMasterEventId === master.id;
+    const activeIdentityMatches = [activeShared.taskId, activeShared.syncTaskId]
+      .every((id) => id === undefined || id === task.id);
+    if (task.id !== decision.taskId || task.project_id !== profiles[decision.profile].todoistProjectId
+      || task.is_deleted || task.is_completed || task.completed_at || !task.due?.is_recurring
+      || master.id !== decision.masterEventId || master.status !== "confirmed" || !master.etag
+      || active.id !== decision.activeInstanceId || active.status !== "confirmed"
+      || active.recurringEventId !== master.id || !taskIdentityMatches || !activeIdentityMatches
+      || !(await pair.calendar.listInstancesInWindow))
+      return this.markStale(decision, "Fresh provider reads no longer prove the exact active recurring pair.", slackUserId);
+
+    const timeZone = await resolveCalendarTimeZone(master, pair.calendar.getTimeZone?.bind(pair.calendar));
+    const todoistTimeZone = await pair.todoist.getTimeZone();
+    if (!timeZone || timeZone !== todoistTimeZone)
+      return this.markStale(decision, "The two providers no longer confirm the same recurrence timezone.", slackUserId);
+    const activeStart = active.start?.dateTime || active.start?.date;
+    const anchorMs = activeStart ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(activeStart)
+      ? `${activeStart}T00:00:00Z` : activeStart) : Number.NaN;
+    if (!Number.isFinite(anchorMs))
+      return this.markStale(decision, "The active Calendar occurrence has no verified date anchor.", slackUserId);
+    const instances = await pair.calendar.listInstancesInWindow(master.id,
+      new Date(anchorMs - 86_400_000).toISOString(), new Date(anchorMs + 10 * 366 * 86_400_000).toISOString());
+    const recurrence = await verifiedCalendarOwnedRecurrence(master, instances, timeZone,
+      pair.calendar.listExplicitSeriesExceptions?.bind(pair.calendar));
+    // The review intentionally permits the Todoist cadence/date disagreement
+    // it is meant to repair. The Calendar rule and its exception inventory
+    // must still be completely representable.
+    if (!recurrence) return this.markStale(decision, "The Calendar series or its exception inventory is no longer safely representable.", slackUserId);
+    if (await state.syncBlocked(decision.profile, { taskId: task.id, eventId: master.id }))
+      throw new ManualSyncBlockedError();
+
+    const latestTask = await pair.todoist.getTask(task.id);
+    if (latestTask.updated_at !== task.updated_at || latestTask.project_id !== task.project_id
+      || latestTask.due?.date !== task.due?.date || latestTask.due?.datetime !== task.due?.datetime
+      || latestTask.due?.string !== task.due?.string || latestTask.content !== task.content
+      || normalizedDescription(latestTask.description) !== normalizedDescription(task.description))
+      return this.markStale(decision, "Todoist changed while the repair was being prepared; refresh the review first.", slackUserId);
+
+    const repaired = await pair.todoist.upsertTask(
+      calendarOwnedRecurringTaskPayload(active, recurrence!, timeZone), task.id,
+    );
+    if (repaired.id !== task.id || repaired.project_id !== task.project_id
+      || normalizedText(repaired.content) !== normalizedText(active.summary)
+      || !calendarOwnedRecurringTaskReadback(repaired, active, recurrence!, timeZone).matches) {
+      await pair.todoist.upsertTask(task, task.id);
+      throw new Error("Todoist did not verify the approved recurrence repair; the original task payload was restored");
+    }
+
+    const nextMapping: Mapping = {
+      ...mapping, eventId: mapping.eventId, masterEventId: master.id,
+      activeInstanceId: active.id,
+      originalStart: active.originalStartTime?.dateTime || active.originalStartTime?.date
+        || active.start?.dateTime || active.start?.date,
+      activeEffectiveStart: active.start?.dateTime || active.start?.date,
+      syncedTitle: normalizedText(active.summary), syncedDescription: normalizedText(active.description),
+      updatedAt: isoNow(),
+    };
+    await this.persistProviderMapping(state, nextMapping, pair);
+    await state.audit(decision.profile, "calendar_recurrence_review_repaired_todoist", {
+      taskId: task.id, masterEventId: master.id, eventId: active.id, seriesId: mapping.seriesId,
+    });
     return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
   }
 
@@ -2802,6 +3003,41 @@ export class ManualInterventionService {
     if (!manual.decisionId || !manual.action) throw new Error("Manual decision delivery requires decisionId and action");
     const decision = await this.store.get(manual.decisionId);
     if (!decision) throw new Error(`Manual decision ${manual.decisionId} was not found`);
+    if (manual.action === "dismiss_alert") {
+      // This is alert acknowledgement, not a catalog action or sync policy.
+      // Ingress authenticates Slack and the worker checks its allowlist.
+      if (delivery.profile !== decision.profile || !manual.slackUserId || manual.slackUserId === "AUTO_POLICY"
+        || !manual.slackChannelId || !manual.slackMessageTs
+        || manual.slackChannelId !== decision.slackChannelId || manual.slackMessageTs !== decision.slackMessageTs) {
+        await this.notifier.postText("This dismissal is not from the current authorised alert. No changes made.", manual.slackChannelId);
+        return;
+      }
+      if (decision.status !== "pending") {
+        if (decision.resolution?.startsWith("dismissed: slack alert")) {
+          await this.notifier.updateResolution(decision, "Dismissed. Providers, sync settings and quarantined deliveries remain unchanged.");
+        } else {
+          await this.notifier.postText(`Decision \`${decision.decisionId}\` is already ${decision.status}.`, manual.slackChannelId);
+        }
+        return;
+      }
+      const current = await this.review.getCase(decision.decisionId);
+      if (!current || current.profile !== delivery.profile || current.status !== "open") {
+        await this.notifier.postText("Alert is no longer open or could not be verified. Use /sync conflicts to inspect pending alerts.", manual.slackChannelId);
+        return;
+      }
+      try {
+        await this.review.dismissCase(decision.decisionId, "dismissed: slack alert acknowledged; no provider repair", {
+          profile: decision.profile, updatedAt: current.updatedAt,
+          channel: manual.slackChannelId, messageTs: manual.slackMessageTs, userId: manual.slackUserId,
+        });
+      } catch (error) {
+        if (![404, 409].includes(Number((error as { status?: number }).status))) throw error;
+        await this.notifier.postText("Alert or repair changed. No dismissal was made; use /sync conflicts or /sync inspect decision with the decision ID.", manual.slackChannelId);
+        return;
+      }
+      await this.notifier.updateResolution(decision, "Dismissed. Providers, sync settings and quarantined deliveries remain unchanged. No reconciliation was requested.");
+      return;
+    }
     if (decision.status !== "pending") {
       await this.notifier.postText(`Decision \`${decision.decisionId}\` is already ${decision.status}.`, manual.slackChannelId);
       return;
@@ -2878,6 +3114,14 @@ export class ManualInterventionService {
       }
       if (decision.type === "both_sides_changed") {
         await this.resolveBothSidesChanged(decision, manual.action, state, manual.slackUserId);
+        return;
+      }
+      if (decision.type === "calendar_recurrence_conflict") {
+        await this.resolveCalendarRecurrenceConflict(decision, manual.action, state, manual.slackUserId);
+        return;
+      }
+      if (decision.type === "unsupported_recurrence" && manual.action === "keep_todoist_only") {
+        await this.finishResolutionWithoutReconciliation(decision, state, manual.action, manual.slackUserId);
         return;
       }
       throw new Error(`Decision type ${decision.type} does not yet have an execution handler`);

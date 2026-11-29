@@ -15,11 +15,12 @@ import { ProjectAwareSynchronizer } from "./project-sync.js";
 import { CalendarSyncAdmissionError, enqueueCalendarSync, enqueueDelivery, queuePendingRefresh, requestReconciliation } from "./queue.js";
 import { SnapshotReconciler } from "./reconciliation.js";
 import { ReconciliationItemError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
-import { StateRepository } from "./repository.js";
-import { profiles } from "./config.js";
+import { CalendarSyncStartContentionError, StateRepository } from "./repository.js";
+import { profiles, todoistToken } from "./config.js";
 import { deliverPendingReconciliationOutcome } from "./reconciliation-outcomes.js";
 import { processStatusInbox } from "./status-inbox.js";
 import { Synchronizer } from "./sync.js";
+import { todoistAccountIdentity, withTodoistInventoryScope, withTodoistCooldownStore } from "./providers.js";
 import { logEvent } from "./observability.js";
 import {
   MAX_SYNC_RECEIVES, failedDeliveryDisposition,
@@ -163,6 +164,14 @@ export async function processReconciliation(
   delivery: ReconcileDelivery,
   state: StateRepository,
   clientFactory: ProviderClientFactory = defaultProviderClientFactory,
+): Promise<ReconciliationProcessingResult> {
+  return withTodoistInventoryScope(() => processReconciliationInScope(delivery, state, clientFactory));
+}
+
+async function processReconciliationInScope(
+  delivery: ReconcileDelivery,
+  state: StateRepository,
+  clientFactory: ProviderClientFactory,
 ): Promise<ReconciliationProcessingResult> {
   delivery = ensureReconciliationGeneration(delivery);
   const mutationBudget = new ReconciliationMutationBudget();
@@ -342,7 +351,27 @@ async function deliverReconciliationOutcome(state: StateRepository, manual: Manu
   }
 }
 
-export const handler: SQSHandler = async (event, context: Context) => {
+export async function assertTodoistAccountNotCooling(
+  profile: Profile,
+  state: Pick<StateRepository, "getTodoistCooldown">,
+  readToken: (profile: Profile) => Promise<string> = todoistToken,
+): Promise<string> {
+  const accountIdentity = todoistAccountIdentity(await readToken(profile));
+  const cooldownUntil = await state.getTodoistCooldown(accountIdentity);
+  if (cooldownUntil && cooldownUntil > Date.now()) {
+    const error = new Error("Todoist account is in a shared rate-limit cooldown") as Error & {
+      status: number; retryAfterMs: number; body: string; code: string;
+    };
+    error.status = 429;
+    error.retryAfterMs = cooldownUntil - Date.now();
+    error.body = '{"error_tag":"LIMITS_REACHED"}';
+    error.code = "todoist_account_cooldown";
+    throw error;
+  }
+  return accountIdentity;
+}
+
+const handleDeliveries = async (event: Parameters<SQSHandler>[0], context: Context) => {
   const failures: { itemIdentifier: string }[] = [];
   for (const record of event.Records) {
     const startedAt = Date.now();
@@ -350,8 +379,13 @@ export const handler: SQSHandler = async (event, context: Context) => {
     let state: StateRepository | undefined;
     let manual: ManualInterventionService | undefined;
     let meaningfulMutation = false;
+    // Separate delivery-wide diagnostics from an in-flight Calendar item.
+    let calendarItemMutationObserved: boolean | undefined;
+    let earlierCalendarMutationUnverified = false;
+    let earlierCalendarMutationObserved = false;
     let calendarMutationBlocked = false;
     let suppressCompletionReceipt = false;
+    let calendarSyncGeneration: number | undefined;
     try {
       delivery = ensureReconciliationGeneration(JSON.parse(record.body) as Delivery);
       state = new StateRepository();
@@ -394,6 +428,7 @@ export const handler: SQSHandler = async (event, context: Context) => {
         // invoked. If this DynamoDB accounting write throttles, the result is
         // ambiguous and must NOT be automatically replayed.
         meaningfulMutation = true;
+        if (calendarItemMutationObserved !== undefined) calendarItemMutationObserved = true;
         await recordMutation(profile);
       };
 
@@ -415,7 +450,7 @@ export const handler: SQSHandler = async (event, context: Context) => {
         if (delivery && action !== "todoist_erased_item_replay_suppressed"
           && action !== "erasure_project_comment_replay_suppressed"
           && action !== "erasure_replay_admission_suppressed") {
-          const observedCase = await manual?.observeAudit(delivery, profile, action, detail);
+          const observedCase = await manual?.observeAudit(delivery, profile, action, detail, state!);
           if (delivery.kind === "reconcile" && delivery.reconcile?.generation) {
             try {
               let linkedCase = observedCase;
@@ -478,7 +513,6 @@ export const handler: SQSHandler = async (event, context: Context) => {
         continue;
       }
 
-      let calendarSyncGeneration: number | undefined;
       if (delivery.kind === "calendar" && delivery.calendarSync) {
         calendarSyncGeneration = await state.startCalendarSync(delivery.profile, delivery.calendarSync.generation);
         if (calendarSyncGeneration === undefined) {
@@ -624,10 +658,19 @@ export const handler: SQSHandler = async (event, context: Context) => {
       // Project/orphan/sync paths may persist mappings or recurrence state
       // before calling recordMutation, so that signal alone is too late to
       // decide that SQS replay is safe after a DynamoDB throttle.
+      if (delivery.kind === "calendar") calendarItemMutationObserved = false;
       const observedClientFactory = createObservedProviderClientFactory(() => {
         meaningfulMutation = true;
+        if (calendarItemMutationObserved !== undefined) calendarItemMutationObserved = true;
       });
-      await new OrphanRecoveringSynchronizer(state, scheduleOrphan, observedClientFactory).process(delivery);
+      await withTodoistInventoryScope(() =>
+        new OrphanRecoveringSynchronizer(state, scheduleOrphan, observedClientFactory, replayVerified => {
+          if (calendarItemMutationObserved !== undefined) {
+            if (calendarItemMutationObserved) earlierCalendarMutationObserved = true;
+            if (calendarItemMutationObserved && !replayVerified) earlierCalendarMutationUnverified = true;
+            calendarItemMutationObserved = false;
+          }
+        }).process(delivery!));
 
       if (calendarSyncGeneration !== undefined) {
         const followUpNeeded = await state.completeCalendarSync(delivery.profile, calendarSyncGeneration);
@@ -667,6 +710,18 @@ export const handler: SQSHandler = async (event, context: Context) => {
         failures.push({ itemIdentifier: record.messageId });
         continue;
       }
+      if (delivery?.kind === "calendar" && delivery.calendarSync && error instanceof CalendarSyncStartContentionError) {
+        // No running claim or provider cursor was acquired. Retain this FIFO
+        // delivery for retry; never fail somebody else's running generation.
+        // If SQS eventually redrives it, the existing dispatch lease expires
+        // and scheduled admission can recover the still-dirty generation.
+        log("calendar_sync_start_contention_retry", {
+          profile: delivery.profile, generation: delivery.calendarSync.generation,
+          error: serializeError(error),
+        });
+        failures.push({ itemIdentifier: record.messageId });
+        continue;
+      }
       if (delivery?.kind === "calendar" && delivery.calendarSync && error instanceof CalendarSyncAdmissionError) {
         // Provider processing and its cursor commit already succeeded. Keep
         // the original FIFO request retryable so it can re-admit the durable
@@ -679,9 +734,13 @@ export const handler: SQSHandler = async (event, context: Context) => {
         continue;
       }
       const receiveCount = Math.max(1, Number(record.attributes?.ApproximateReceiveCount || "1") || 1);
-      const disposition = failedDeliveryDisposition(error, delivery, meaningfulMutation, receiveCount);
+      const retryAfterMs = providerRetryAfterMs(error);
+      // The actual Todoist request boundary persists credential-specific
+      // cooldowns. Calendar Retry-After hints only affect FIFO visibility.
+      const disposition = failedDeliveryDisposition(error, delivery, meaningfulMutation, receiveCount,
+        earlierCalendarMutationUnverified ? true : calendarItemMutationObserved,
+        earlierCalendarMutationObserved);
       if (disposition.kind === "retry_fifo") {
-        const retryAfterMs = providerRetryAfterMs(error);
         // SQS retains the same payload at the head of the original profile
         // group; no new message is enqueued and no completion receipt is
         // written. A short visibility backoff is optional: an API outage
@@ -761,8 +820,8 @@ export const handler: SQSHandler = async (event, context: Context) => {
       // durably in the DLQ, or when SQS is applying its configured native
       // redrive. If DLQ handoff fails, keep the source generation resumable.
       if (delivery?.kind === "calendar" && delivery.calendarSync && state
-        && (quarantined || disposition.reason === "retries_exhausted")) {
-        await state.failCalendarSync(delivery.profile).catch((stateError: unknown) => {
+        && calendarSyncGeneration !== undefined && (quarantined || disposition.reason === "retries_exhausted")) {
+        await state.failCalendarSync(delivery.profile, calendarSyncGeneration).catch((stateError: unknown) => {
           log("calendar_sync_failure_state_write_failed", {
             profile: delivery?.profile, generation: delivery?.calendarSync?.generation,
             error: serializeError(stateError),
@@ -790,3 +849,7 @@ export const handler: SQSHandler = async (event, context: Context) => {
   }
   return { batchItemFailures: failures };
 };
+
+export const handler: SQSHandler = async (event, context) =>
+  process.env.NODE_ENV === "test" ? handleDeliveries(event, context)
+    : withTodoistCooldownStore(new StateRepository(), () => handleDeliveries(event, context));
