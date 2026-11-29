@@ -103,9 +103,17 @@ The Slack bot token is shared infrastructure and currently remains at:
 
 Normal deployments pass **parameter names**, not plaintext secret values. Secret rotation is a separate operator action.
 
-The review page at `https://calendar-sync.alf-broadcast.co.uk/review` is protected by the Cloudflare Zero Trust application configured in `windsor-app`. The review API independently verifies the Cloudflare Access JWT signature, issuer, audience, expiry, and operator email before serving data or accepting writes. Repairs require same-origin POSTs, an idempotency key tied to the approved preview, and execute through the existing FIFO worker; provider credentials remain in AWS. The deployment workflow reads `CF_ACCESS_ISSUER`, `CF_ACCESS_AUDIENCE`, and `REVIEW_OPERATOR_EMAILS` from repository variables. To seed existing active conflicts and retained manual decisions into the indexed inbox, set `STATE_TABLE_NAME` and `AWS_REGION`, inspect the preview, then run `npm run seed:review-inbox -- --apply`. The seeder is idempotent and leaves audit and decision history intact.
+### Operator controls
 
-The reconciliation panel also lists per-item conflict, blocked, and recurrence-deferred diagnostics for the current generation. The authenticated endpoint is `GET /review/api/reconciliation/diagnostics?profile=<profile>&generation=<generation>`; omit `generation` to use the profile's current run. Results are paginated with the returned `next` value as the `after` query parameter. Each row includes task/event/series IDs when known, the blocking reason, recurrence owner when available, and the current state of its linked review case. Rows expire after 90 days and repeated observations of the same item and state within a generation are coalesced.
+The web review dashboard and its API were retired by PR #517 as part of the provider-native sync cutover. Use the authenticated Slack `/sync` controls instead:
+
+- `/sync status <profile>` — inspect synchronization health.
+- `/sync conflicts <profile>` — inspect pending conflicts.
+- `/sync inspect decision <decisionId>` — inspect recorded evidence.
+- `/sync resume <decisionId>` — request a current decision card where the decision remains actionable.
+- **Dismiss alert** on a pending decision card — close that review without changing providers, sync policy, quarantined deliveries or triggering reconciliation. Older cards are not bulk rewritten. Use the current card, not an obsolete message.
+
+Profile names are `antonio`, `home` and `work`. Only use `/sync reconcile <profile>` when an actual reconciliation is needed. The retired dashboard URL is not an alternative operator interface.
 
 Calendar watch subscriptions use `https://calendar-sync.alf-broadcast.co.uk/calendar` by default. The deploy script passes this through the `CalendarWatchCallbackUrl` parameter (or `CALENDAR_WATCH_CALLBACK_URL` override), and the Cloudflare relay must forward it to the Lambda ingress using the matching proxy shared secret.
 
