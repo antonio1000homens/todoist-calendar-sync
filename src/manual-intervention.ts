@@ -1107,13 +1107,6 @@ export function decisionBlocks(decision: ManualDecision): unknown[] {
       })),
     });
   }
-  if (decision.type !== "todoist_unmapped_conflict") {
-    blocks.push({ type:"actions", elements:[{
-      type:"button", action_id:"gcp_sync_decision_open_review",
-      text:{type:"plain_text",text:"Open review"},
-      url:"https://calendar-sync.alf-broadcast.co.uk/review/?case=" + encodeURIComponent(decision.decisionId),
-    }] });
-  }
   if (decision.status === "pending") {
     blocks.push({ type: "section", text: { type: "mrkdwn",
       text: "Dismiss closes this alert only. It does not change Todoist or Calendar, exclude syncing, clear the DLQ or start reconciliation." } });
@@ -3029,7 +3022,7 @@ export class ManualInterventionService {
       }
       const current = await this.review.getCase(decision.decisionId);
       if (!current || current.profile !== delivery.profile || current.status !== "open") {
-        await this.notifier.postText("Alert is no longer open or could not be verified. Open the review portal to refresh it.", manual.slackChannelId);
+        await this.notifier.postText("Alert is no longer open or could not be verified. Use /sync conflicts to inspect pending alerts.", manual.slackChannelId);
         return;
       }
       try {
@@ -3039,7 +3032,7 @@ export class ManualInterventionService {
         });
       } catch (error) {
         if (![404, 409].includes(Number((error as { status?: number }).status))) throw error;
-        await this.notifier.postText("Alert or repair changed. No dismissal was made; refresh the review portal.", manual.slackChannelId);
+        await this.notifier.postText("Alert or repair changed. No dismissal was made; use /sync conflicts or /sync inspect decision with the decision ID.", manual.slackChannelId);
         return;
       }
       await this.notifier.updateResolution(decision, "Dismissed. Providers, sync settings and quarantined deliveries remain unchanged. No reconciliation was requested.");
