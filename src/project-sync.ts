@@ -387,10 +387,12 @@ export class ProjectAwareSynchronizer {
       // A missing mapping does not prove that another calendar has no native
       // correlation. Resolve every managed calendar before choosing an owner.
       const aliases: Mapping[] = [];
+      const aliasEvidence = new Map<Profile, string | undefined>();
       const cancelledSeries: Array<{ profile: Profile; eventIds: string[]; seriesIds: string[] }> = [];
       for (const profile of Object.keys(profiles) as Profile[]) {
         const clients=profile===delivery.profile&&localClients?localClients:await this.clients(profile);
         const inspected = await inspectCalendarDeletionAliases(clients.calendar, profile, eventTask.id);
+        aliasEvidence.set(profile, inspected.evidenceFingerprint);
         const alias = inspected.alias;
         if (inspected.cancelledSeries) cancelledSeries.push({ profile, ...inspected.cancelledSeries });
         if (alias && alias.status !== "cancelled"
@@ -426,6 +428,29 @@ export class ProjectAwareSynchronizer {
             if (await this.delegate.providerMappingByTask(cancelled.profile, eventTask.id)
               || (await this.completedProjectionsByTaskAnyProfile(eventTask.id)).length)
               throw new Error("Cancelled series correlation changed before cleanup; retry or review");
+            // The lease fences worker writers, not external provider edits.
+            // Refresh Todoist absence and every exact-task Calendar inventory
+            // (including the direct recurring master read) immediately before
+            // the conditional purge. Any changed or incomplete evidence fails
+            // closed, including a new alias in a different managed calendar.
+            if (await this.state.getMappingByTaskAnyProfile?.(eventTask.id)
+              || !await this.state.mutationAllowed(cancelled.profile)
+              || await this.state.syncBlocked(cancelled.profile, { taskId: eventTask.id }))
+              throw new Error("Cancelled series cleanup admission changed; retry or review");
+            try {
+              const current = await (localClients || await this.clients(delivery.profile)).todoist.getTask(eventTask.id);
+              if (current.id !== eventTask.id || !current.is_deleted)
+                throw new Error("Todoist task no longer verified deleted; retry or review");
+            } catch (error) {
+              if (Number((error as { status?: number }).status) !== 404) throw error;
+            }
+            for (const profile of Object.keys(profiles) as Profile[]) {
+              const clients = profile === delivery.profile && localClients ? localClients : await this.clients(profile);
+              const fresh = await inspectCalendarDeletionAliases(clients.calendar, profile, eventTask.id);
+              const expected = aliasEvidence.get(profile);
+              if (!expected || !fresh.evidenceFingerprint || fresh.evidenceFingerprint !== expected)
+                throw new Error("Calendar deletion alias evidence changed before cleanup; retry or review");
+            }
             const outcome = await this.state.purgeDeletedPairWithOutcome({
               ...cancelled, taskId: eventTask.id,
             });
