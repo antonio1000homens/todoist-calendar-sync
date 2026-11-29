@@ -311,9 +311,13 @@ export async function inspectCalendarDeletionAliases(
   // Do not invent a lineage if a parent disappeared from the filtered list:
   // explicit recurringEventId on every child plus exact parent read is proof.
   const evidence = parent ? [...candidates, parent] : candidates;
-  const seriesIds = [...new Set([masterId, taskId, ...evidence.flatMap(event =>
-    [event.iCalUID, event.extendedProperties?.shared?.syncSeriesId].filter((id): id is string => Boolean(id)))])];
-  if (seriesIds.length > 8) return reject();
+  const uids = [...new Set(evidence.map(event => event.iCalUID).filter((id): id is string => Boolean(id)))];
+  if (uids.length > 1) return reject();
+  const seriesIds = [...new Set([masterId, taskId, ...uids])];
+  if (evidence.some(event => {
+    const sharedSeries = event.extendedProperties?.shared?.syncSeriesId;
+    return sharedSeries && !seriesIds.includes(sharedSeries);
+  })) return reject();
   return { cancelledSeries: { eventIds: [...new Set([masterId, ...candidates.map(event => event.id)])], seriesIds } };
 }
 
