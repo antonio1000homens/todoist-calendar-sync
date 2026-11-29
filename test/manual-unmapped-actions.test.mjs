@@ -27,7 +27,9 @@ test("unmapped recurrence conflicts expose no owner choice, conversion, or candi
   const item = decision();
   assert.deepEqual(MANUAL_DECISION_CATALOG.todoist_unmapped_conflict.actions, []);
   const blocks = decisionBlocks(item);
-  assert.equal(blocks.some(block => block.type === "actions"), false);
+  const actionIds = blocks.filter(block => block.type === "actions")
+    .flatMap(block => block.elements.map(element => element.action_id));
+  assert.deepEqual(actionIds, ["gcp_sync_decision_dismiss_alert"]);
 });
 
 test("stale manual recurrence decisions cannot mutate providers", async () => {

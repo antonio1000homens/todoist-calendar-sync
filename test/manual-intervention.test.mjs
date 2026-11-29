@@ -879,3 +879,66 @@ test('manual provider writes recheck a barrier established after initial decisio
     manual:{decisionId:decision.decisionId,action:'calendar_wins'}},state);
   assert.ok(barrier);assert.equal(writes,0);assert.equal(decision.status,'pending');
 });
+
+
+test("pending Slack alerts offer a separate non-policy Dismiss alert button", () => {
+  for (const type of ["calendar_recurrence_conflict", "operational_dlq", "operational_reconciliation_stuck"]) {
+    const decision = decisionFor(type);
+    const blocks = decisionBlocks(decision);
+    assert.doesNotMatch(JSON.stringify(blocks), /gcp_sync_decision_open_review|calendar-sync\.alf-broadcast\.co\.uk\/review/);
+    const buttons = blocks.flatMap(block => block.elements || [])
+      .filter(button => button.action_id === "gcp_sync_decision_dismiss_alert");
+    assert.equal(buttons.length, 1);
+    assert.equal(buttons[0].text.text, "Dismiss alert");
+    assert.equal(buttons[0].style, undefined);
+    assert.deepEqual(JSON.parse(buttons[0].value), {
+      realm: "gcp-sync", profile: decision.profile, decisionId: decision.decisionId,
+      action: "dismiss_alert", confirmRequired: false,
+    });
+    assert.equal(MANUAL_DECISION_CATALOG[type].actions.some(a => a.id === "dismiss_alert"), false);
+    assert.equal(decisionBlocks({ ...decision, status: "resolved" }).flatMap(b => b.elements || [])
+      .some(b => b.action_id === "gcp_sync_decision_dismiss_alert"), false);
+  }
+});
+
+test("Slack dismissal closes only the exact review using its current message and revision", async () => {
+  for (const scenario of ["success", "repeat", "wrong-profile", "old-message", "missing-user",
+    "auto-policy", "not-open", "repair-raced"]) {
+    const store = new FakeDecisionStore(), notifier = new FakeNotifier();
+    const decision = decisionFor("operational_dlq", { slackChannelId: "C123", slackMessageTs: "123.456" });
+    store.decisions.set(decision.decisionId, decision);
+    let calls = 0;
+    const review = {
+      async getCase(id) {
+        assert.equal(id, decision.decisionId);
+        return { id, profile: decision.profile, updatedAt: "revision-1",
+          status: scenario === "not-open" ? "repairing" : "open" };
+      },
+      async dismissCase(id, result, guard) {
+        calls++;
+        assert.equal(id, decision.decisionId);
+        assert.deepEqual(guard, { profile: "antonio", updatedAt: "revision-1", channel: "C123", messageTs: "123.456", userId: "U123" });
+        if (scenario === "repair-raced") throw Object.assign(new Error("changed"), { status: 409 });
+        await store.finish(id, "resolved", result, guard.userId);
+        return { id, status: "dismissed" };
+      },
+    };
+    const forbidden = () => { throw new Error("dismissal must not perform sync work"); };
+    const service = new ManualInterventionService(store, notifier, forbidden,
+      new Proxy({}, { get: () => forbidden }), forbidden, review);
+    const state = new Proxy({}, { get: () => forbidden });
+    const delivery = {
+      ...todoistDeleteDelivery(), kind: "manual", profile: scenario === "wrong-profile" ? "home" : "antonio",
+      manual: { decisionId: decision.decisionId, action: "dismiss_alert",
+        slackUserId: scenario === "missing-user" ? undefined : scenario === "auto-policy" ? "AUTO_POLICY" : "U123",
+        slackChannelId: "C123", slackMessageTs: scenario === "old-message" ? "old" : "123.456" },
+    };
+    await service.processManualDelivery(delivery, state);
+    if (scenario === "repeat") await service.processManualDelivery(delivery, state);
+    const successful = scenario === "success" || scenario === "repeat";
+    assert.equal(calls, successful || scenario === "repair-raced" ? 1 : 0, scenario);
+    assert.equal(decision.status, successful ? "resolved" : "pending", scenario);
+    assert.equal(notifier.updated.length, successful ? scenario === "repeat" ? 2 : 1 : 0, scenario);
+    if (successful) assert.match(notifier.updated[0].text, /Dismissed.*remain unchanged/);
+  }
+});
