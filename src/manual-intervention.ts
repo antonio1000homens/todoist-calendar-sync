@@ -1114,6 +1114,15 @@ export function decisionBlocks(decision: ManualDecision): unknown[] {
       url:"https://calendar-sync.alf-broadcast.co.uk/review/?case=" + encodeURIComponent(decision.decisionId),
     }] });
   }
+  if (decision.status === "pending") {
+    blocks.push({ type: "section", text: { type: "mrkdwn",
+      text: "Dismiss closes this alert only. It does not change Todoist or Calendar, exclude syncing, clear the DLQ or start reconciliation." } });
+    blocks.push({ type: "actions", block_id: `gcp_sync_dismiss_${decision.decisionId.slice(-24)}`, elements: [{
+      type: "button", action_id: "gcp_sync_decision_dismiss_alert",
+      text: { type: "plain_text", text: "Dismiss alert" },
+      value: actionValue(decision, { id: "dismiss_alert", label: "Dismiss alert" }),
+    }] });
+  }
   blocks.push(technicalContextBlock(decision));
   return blocks;
 }
@@ -1245,6 +1254,7 @@ export class ManualInterventionService {
     private readonly clients: ProviderClientFactory = defaultProviderClientFactory,
     private readonly policies = new InterventionPolicyStore(),
     private readonly enqueue = enqueueDelivery,
+    private readonly review: Pick<ReviewStore, "getCase" | "dismissCase"> = new ReviewStore(),
   ) {}
 
   private executionClientFactory?: ProviderClientFactory;
@@ -3000,6 +3010,41 @@ export class ManualInterventionService {
     if (!manual.decisionId || !manual.action) throw new Error("Manual decision delivery requires decisionId and action");
     const decision = await this.store.get(manual.decisionId);
     if (!decision) throw new Error(`Manual decision ${manual.decisionId} was not found`);
+    if (manual.action === "dismiss_alert") {
+      // This is alert acknowledgement, not a catalog action or sync policy.
+      // Ingress authenticates Slack and the worker checks its allowlist.
+      if (delivery.profile !== decision.profile || !manual.slackUserId || manual.slackUserId === "AUTO_POLICY"
+        || !manual.slackChannelId || !manual.slackMessageTs
+        || manual.slackChannelId !== decision.slackChannelId || manual.slackMessageTs !== decision.slackMessageTs) {
+        await this.notifier.postText("This dismissal is not from the current authorised alert. No changes made.", manual.slackChannelId);
+        return;
+      }
+      if (decision.status !== "pending") {
+        if (decision.resolution?.startsWith("dismissed: slack alert")) {
+          await this.notifier.updateResolution(decision, "Dismissed. Providers, sync settings and quarantined deliveries remain unchanged.");
+        } else {
+          await this.notifier.postText(`Decision \`${decision.decisionId}\` is already ${decision.status}.`, manual.slackChannelId);
+        }
+        return;
+      }
+      const current = await this.review.getCase(decision.decisionId);
+      if (!current || current.profile !== delivery.profile || current.status !== "open") {
+        await this.notifier.postText("Alert is no longer open or could not be verified. Open the review portal to refresh it.", manual.slackChannelId);
+        return;
+      }
+      try {
+        await this.review.dismissCase(decision.decisionId, "dismissed: slack alert acknowledged; no provider repair", {
+          profile: decision.profile, updatedAt: current.updatedAt,
+          channel: manual.slackChannelId, messageTs: manual.slackMessageTs, userId: manual.slackUserId,
+        });
+      } catch (error) {
+        if (![404, 409].includes(Number((error as { status?: number }).status))) throw error;
+        await this.notifier.postText("Alert or repair changed. No dismissal was made; refresh the review portal.", manual.slackChannelId);
+        return;
+      }
+      await this.notifier.updateResolution(decision, "Dismissed. Providers, sync settings and quarantined deliveries remain unchanged. No reconciliation was requested.");
+      return;
+    }
     if (decision.status !== "pending") {
       await this.notifier.postText(`Decision \`${decision.decisionId}\` is already ${decision.status}.`, manual.slackChannelId);
       return;
