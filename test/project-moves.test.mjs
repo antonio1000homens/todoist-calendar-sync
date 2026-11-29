@@ -793,3 +793,84 @@ test("native-only cross-profile deletion reaches the real owner and leaves other
   assert.deepEqual(calendars.home.deleted, []);
   assert.ok(calendars.home.events.has("unrelated-event"));
 });
+
+
+// #564: production returns a cancelled master AND multiple cancelled instances
+// carrying the same exact shared taskId, including a previously moved instance.
+test("verified cancelled series deletion echo is a noop or exact metadata cleanup, not ambiguous", async () => {
+  for (const deletedCount of [0, 3]) {
+    const task = { id: "deleted-series-echo", project_id: HOME, is_deleted: true };
+    const master = { id: "series-master", status: "cancelled", iCalUID: "series-uid",
+      extendedProperties: { shared: { taskId: task.id, syncSeriesId: task.id } } };
+    const instances = ["instance-1", "instance-2", "moved-instance"].map(id => ({
+      ...master, id, recurringEventId: master.id,
+    }));
+    const state = new FakeState();
+    const purges = [];
+    state.purgeDeletedPairWithOutcome = async input => {
+      purges.push(input); return { ok: true, deletedCount };
+    };
+    const calendars = calendarSet();
+    const base = fakeClients({ value: task }, calendars, {});
+    const factory = async profile => {
+      const pair = await base(profile);
+      pair.todoist.getTask = async () => { throw Object.assign(new Error("gone"), { status: 404 }); };
+      pair.calendar.listLinkedEventsByTodoistTaskId = async () => profile === "home" ? [master, ...instances] : [];
+      pair.calendar.getEvent = async id => {
+        assert.equal(id, master.id);
+        return master;
+      };
+      pair.calendar.findByTodoistTaskId = async () => { throw new Error("strict lookup should not be used for this deletion"); };
+      return pair;
+    };
+    const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+    await sync.process({ ...delivery("series-echo", task, task),
+      body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) });
+    assert.equal(purges.length, 1);
+    assert.deepEqual(new Set(purges[0].eventIds), new Set([master.id, ...instances.map(e => e.id)]));
+    assert.deepEqual(new Set(purges[0].seriesIds), new Set([master.id, task.id, "series-uid"]));
+    assert.equal(purges[0].profile, "home");
+    assert.deepEqual(calendars.home.deleted, []);
+    assert.deepEqual(calendars.work.deleted, []);
+    assert.deepEqual(calendars.antonio.deleted, []);
+    assert.equal(state.audits.at(-1).action, deletedCount ? "todoist_deleted_series_state_cleaned" : "todoist_deleted_echo_noop");
+    assert.equal(state.audits.at(-1).detail.meaningfulMutation, Boolean(deletedCount));
+    assert.equal(state.operations.filter(value => value.startsWith("mutation:")).length, deletedCount ? 1 : 0);
+  }
+});
+
+test("cancelled series exception fails closed on independent, live or unverifiable aliases", async () => {
+  const task = { id: "conflicting-series-echo", project_id: HOME, is_deleted: true };
+  const master = { id: "master", status: "cancelled", extendedProperties: { shared: { taskId: task.id } } };
+  const child = { ...master, id: "child", recurringEventId: master.id };
+  for (const [candidates, directMaster, status] of [
+    [[master, { ...child, recurringEventId: "other-master" }], master, undefined],
+    [[master, { ...child, status: "confirmed" }], master, undefined],
+    [[master, { ...master, id: "unrelated-standalone" }], master, undefined],
+    [[master, child], { ...master, status: "confirmed" }, undefined],
+    [[master, child], master, 403],
+    [[master, child], master, 429],
+    [[master, child], master, 503],
+    [[master, { ...child, extendedProperties: { shared: { taskId: task.id, syncTaskId: "other" } } }], master, undefined],
+  ]) {
+    const state = new FakeState();
+    state.purgeDeletedPairWithOutcome = async () => { throw new Error("unsafe cleanup"); };
+    const calendars = calendarSet();
+    const base = fakeClients({ value: task }, calendars, {});
+    const factory = async profile => {
+      const pair = await base(profile);
+      pair.calendar.listLinkedEventsByTodoistTaskId = async () => profile === "home" ? candidates : [];
+      pair.calendar.getEvent = async () => {
+        if (status) throw Object.assign(new Error("provider failure"), { status });
+        return directMaster;
+      };
+      return pair;
+    };
+    const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+    await assert.rejects(sync.process({ ...delivery("conflicting-echo", task, task),
+      body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) }),
+      status ? error => error.status === status : AmbiguousCalendarLinkError);
+    assert.deepEqual(calendars.home.deleted, []);
+    assert.equal(state.operations.length, 0);
+  }
+});
