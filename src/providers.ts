@@ -264,17 +264,31 @@ export function selectLinkedCalendarEvent(taskId: string, candidates: CalendarEv
 /** Deletion-only exception to strict alias selection. A cancelled occurrence
  * is not an independent projection if its provider-native parent is proven
  * cancelled too. Never use this exception for ordinary upserts. */
+// Compare only identity/status/version and recurrence evidence, not display
+// text. Sorting makes provider pagination order irrelevant; version changes
+// are intentionally conservative even when the resulting lineage is identical.
+function deletionAliasEvidence(event: CalendarEvent): unknown {
+  return [event.id, event.status, event.recurringEventId, event.iCalUID,
+    event.etag, event.updated, event.recurrence, event.originalStartTime?.date,
+    event.originalStartTime?.dateTime, event.originalStartTime?.timeZone,
+    Object.entries(event.extendedProperties?.shared || {}).sort(([a], [b]) => a.localeCompare(b))];
+}
+
 export async function inspectCalendarDeletionAliases(
   calendar: Pick<GoogleCalendar, "listLinkedEventsByTodoistTaskId" | "getEvent" | "findByTodoistTaskId">,
   profile: Profile, taskId: string,
-): Promise<{ alias?: CalendarEvent; cancelledSeries?: { eventIds: string[]; seriesIds: string[] } }> {
+): Promise<{ alias?: CalendarEvent; cancelledSeries?: { eventIds: string[]; seriesIds: string[] }; evidenceFingerprint?: string }> {
   // Compatibility for older test adapters; production always has the bounded
   // paginated exact-task inventory method.
   if (typeof calendar.listLinkedEventsByTodoistTaskId !== "function") {
     return { alias: await calendar.findByTodoistTaskId?.(taskId) };
   }
   const candidates = await calendar.listLinkedEventsByTodoistTaskId(taskId);
-  if (candidates.length < 2) return { alias: selectLinkedCalendarEvent(taskId, candidates) };
+  const inventoryEvidence = [...candidates].sort((a, b) => a.id.localeCompare(b.id)).map(deletionAliasEvidence);
+  const evidenceFingerprint = (parent?: CalendarEvent) => createHash("sha256")
+    .update(JSON.stringify([inventoryEvidence, parent ? deletionAliasEvidence(parent) : null])).digest("hex");
+  if (candidates.length < 2) return { alias: selectLinkedCalendarEvent(taskId, candidates),
+    evidenceFingerprint: evidenceFingerprint() };
   const reject = (): never => {
     logEvent("calendar_deletion_alias_ambiguous", {
       profile, taskId, candidateCount: candidates.length,
@@ -318,7 +332,8 @@ export async function inspectCalendarDeletionAliases(
     const sharedSeries = event.extendedProperties?.shared?.syncSeriesId;
     return sharedSeries && !seriesIds.includes(sharedSeries);
   })) return reject();
-  return { cancelledSeries: { eventIds: [...new Set([masterId, ...candidates.map(event => event.id)])], seriesIds } };
+  return { cancelledSeries: { eventIds: [...new Set([masterId, ...candidates.map(event => event.id)])], seriesIds },
+    evidenceFingerprint: evidenceFingerprint(parent) };
 }
 
 export class GoogleCalendar {
