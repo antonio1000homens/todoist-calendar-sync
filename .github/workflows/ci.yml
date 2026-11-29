@@ -16,8 +16,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  reuse-check:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      reusable: ${{ steps.verify.outputs.reusable }}
+      reason: ${{ steps.verify.outputs.reason }}
+      candidate: ${{ steps.verify.outputs.candidate }}
+      tested_tree: ${{ steps.verify.outputs.tested_tree }}
+    steps:
+      - name: Verify exact-source PR CI evidence
+        id: verify
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        with:
+          script: |
+            const out = (name, value) => core.setOutput(name, String(value ?? ''));
+            const refuse = (reason) => { out('reusable', 'false'); out('reason', reason); };
+            const { owner, repo } = context.repo;
+            const currentSha = context.sha;
+            const before = context.payload.before;
+            try {
+              if (!before || /^0+$/.test(before)) return refuse('push has no usable prior master revision');
+              const current = await github.rest.repos.getCommit({ owner, repo, ref: currentSha });
+              const prs = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, { owner, repo, commit_sha: currentSha, per_page: 100 });
+              const eligible = prs.filter(pr => pr.merged_at && pr.base?.sha === before && pr.base?.repo?.full_name === `${owner}/${repo}` && pr.head?.repo?.full_name === `${owner}/${repo}`);
+              if (eligible.length !== 1) return refuse(`expected one same-repository merged PR based on ${before}; found ${eligible.length}`);
+              const pr = eligible[0];
+              const { data } = await github.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: 'ci.yml', event: 'pull_request', status: 'completed', head_sha: currentSha, per_page: 100 });
+              const candidates = data.workflow_runs.filter(run => run.head_sha === currentSha && run.event === 'pull_request' && run.conclusion === 'success' && run.path === '.github/workflows/ci.yml' && run.pull_requests?.some(link => link.number === pr.number));
+              if (!candidates.length) return refuse('no successful CI run for this exact PR merge commit');
+              const run = candidates.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))[0];
+              const tested = await github.rest.repos.getCommit({ owner, repo, ref: run.head_sha });
+              if (tested.data.commit.tree.sha !== current.data.commit.tree.sha) return refuse('tested tree differs from current master tree');
+              if (run.head_sha !== currentSha) return refuse('candidate run source SHA differs from master SHA');
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, { owner, repo, run_id: run.id, per_page: 100 });
+              const testJobs = jobs.filter(job => job.name === 'test');
+              if (testJobs.length !== 1 || testJobs[0].conclusion !== 'success') return refuse('candidate run does not have exactly one successful test job');
+              out('reusable', 'true'); out('reason', 'exact tree and SHA, same base, same-repository PR, and successful CI test job verified');
+              out('candidate', run.id); out('tested_tree', tested.data.commit.tree.sha);
+            } catch (error) {
+              core.warning(`CI reuse proof unavailable; running normal checks: ${error.message}`);
+              refuse('GitHub evidence lookup failed; normal checks required');
+            }
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  test:
+    needs: reuse-check
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       full: ${{ steps.select.outputs.full }}
       unit: ${{ steps.select.outputs.unit }}
@@ -28,11 +81,13 @@ jobs:
       e2eSyntax: ${{ steps.select.outputs.e2eSyntax }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.reuse-check.outputs.reusable != 'true'
         with:
           fetch-depth: 0
 
       - name: Select checks for changed files
         id: select
+        if: needs.reuse-check.outputs.reusable != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -49,25 +104,25 @@ jobs:
           node scripts/select-ci-checks.mjs "${files[@]}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        if: steps.select.outputs.unit == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && (steps.select.outputs.unit == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true')
         with:
           node-version: '22'
           cache: npm
 
       - name: Install dependencies
-        if: steps.select.outputs.unit == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && (steps.select.outputs.unit == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true')
         run: npm ci
 
       - name: Validate production E2E harness syntax
-        if: steps.select.outputs.e2eSyntax == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.e2eSyntax == 'true'
         run: node --check scripts/production-e2e.mjs
 
       - name: Build and test
-        if: steps.select.outputs.full == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.full == 'true'
         run: npm test
 
       - name: Build and run changed tests
-        if: steps.select.outputs.unit == 'true' && steps.select.outputs.full != 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.unit == 'true' && steps.select.outputs.full != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -80,23 +135,47 @@ jobs:
           fi
 
       - name: Test Calendar Cloudflare Worker
-        if: steps.select.outputs.worker == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.worker == 'true'
         run: node --test cloudflare/calendar-sync/worker.test.mjs
 
       - name: Check public-source boundary
-        if: steps.select.outputs.public == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.public == 'true'
         run: bash scripts/check-public-source.sh
 
       - uses: aws-actions/setup-sam@341eee193f458fa5aae5d52c94b0c5cf3a1c5a52 # v3
-        if: steps.select.outputs.sam == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.sam == 'true'
 
       - name: Validate SAM template
-        if: steps.select.outputs.sam == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.sam == 'true'
         run: sam validate --lint
 
       - name: Build SAM application
-        if: steps.select.outputs.sam == 'true'
+        if: needs.reuse-check.outputs.reusable != 'true' && steps.select.outputs.sam == 'true'
         run: PATH="$PWD/node_modules/.bin:$PATH" sam build
+
+      - name: Report CI evidence decision
+        if: always()
+        env:
+          REUSABLE: ${{ needs['reuse-check'].outputs.reusable }}
+          REASON: ${{ needs['reuse-check'].outputs.reason }}
+          CANDIDATE: ${{ needs['reuse-check'].outputs.candidate }}
+          TESTED_TREE: ${{ needs['reuse-check'].outputs.tested_tree }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          {
+            echo '### CI evidence'
+            echo "- Revision: `${GITHUB_SHA}`"
+            echo "- Event: `${EVENT}`"
+            if [[ "$REUSABLE" == true ]]; then
+              echo '- Decision: reused successful exact-source PR CI'
+              echo "- Candidate run: `${CANDIDATE}`"
+              echo "- Verified tree: `${TESTED_TREE}`"
+              echo "- Proof: ${REASON}"
+            else
+              echo '- Decision: ran normal checks'
+              echo "- Reason: ${REASON:-reuse proof not applicable}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stable CI result
         if: always()
