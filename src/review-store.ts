@@ -493,16 +493,24 @@ export class ReviewStore {
     return count;
   }
   /** Dismissal acknowledges an alert; it never claims provider repair verification. */
-  async dismissCase(id: string, result: string): Promise<ReviewCase> {
+  async dismissCase(id: string, result: string, expectedSlack?: {
+    profile: Profile; updatedAt: string; channel: string; messageTs: string; userId: string;
+  }): Promise<ReviewCase> {
     const conflict = () => Object.assign(new Error("Alert or repair changed; refresh the case before dismissing"), { status:409 });
     const current = await this.getCase(id);
     if (!current) throw Object.assign(new Error("Conflict no longer exists"), {status:404});
+    if (expectedSlack && (current.profile !== expectedSlack.profile || current.updatedAt !== expectedSlack.updatedAt))
+      throw conflict();
     if (current.status === "dismissed") return current;
     await admitNestedReviewIdentities(current,current.profile);
     if (current.status !== "open") throw conflict();
     const operation = current.operationId ? await this.getOperation(current.operationId) : undefined;
     if (current.operationId && (!operation || operation.status !== "failed" || operationHasWriteEvidence(operation))) throw conflict();
     const manual = await this.get<ManualDecision>(`MANUAL#${id}`);
+    if (expectedSlack && (!manual || manual.status !== "pending" || manual.profile !== current.profile
+      || manual.decisionId !== id || typeof manual.createdAt !== "string"
+      || manual.slackChannelId !== expectedSlack.channel || manual.slackMessageTs !== expectedSlack.messageTs))
+      throw conflict();
     const now = new Date().toISOString();
     const values: Record<string, unknown> = {":open":"open", ":dismissed":"dismissed", ":result":result, ":now":now,
       ":lookup":`REVIEW#CLOSED#${current.createdAt}#${id}`, ":version":current.updatedAt};
@@ -526,6 +534,17 @@ export class ReviewStore {
           ":createdAt":manual.createdAt, ":result":result, ":now":now,
         },
       }});
+    }
+    if (expectedSlack) {
+      // Fence message identity in the same case+manual transaction, not only
+      // in the Slack handler's initial read. Record the authenticated actor.
+      const update = items[1]?.Update;
+      if (!update) throw conflict();
+      update.ConditionExpression += " AND slackChannelId = :channel AND slackMessageTs = :messageTs";
+      update.UpdateExpression = update.UpdateExpression!.replace(" REMOVE ", ", resolvedBySlackUserId = :actor REMOVE ");
+      Object.assign(update.ExpressionAttributeValues!, {
+        ":channel": expectedSlack.channel, ":messageTs": expectedSlack.messageTs, ":actor": expectedSlack.userId,
+      });
     }
     // Dismissing an alert never establishes provider deletion, but a future
     // deletion must be able to recheck this exact case. The expiring pointer
