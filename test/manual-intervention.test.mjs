@@ -884,7 +884,9 @@ test('manual provider writes recheck a barrier established after initial decisio
 test("pending Slack alerts offer a separate non-policy Dismiss alert button", () => {
   for (const type of ["calendar_recurrence_conflict", "operational_dlq", "operational_reconciliation_stuck"]) {
     const decision = decisionFor(type);
-    const buttons = decisionBlocks(decision).flatMap(block => block.elements || [])
+    const blocks = decisionBlocks(decision);
+    assert.doesNotMatch(JSON.stringify(blocks), /gcp_sync_decision_open_review|calendar-sync\.alf-broadcast\.co\.uk\/review/);
+    const buttons = blocks.flatMap(block => block.elements || [])
       .filter(button => button.action_id === "gcp_sync_decision_dismiss_alert");
     assert.equal(buttons.length, 1);
     assert.equal(buttons[0].text.text, "Dismiss alert");
