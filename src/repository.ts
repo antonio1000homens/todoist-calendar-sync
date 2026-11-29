@@ -1665,6 +1665,10 @@ export class StateRepository {
    * diagnostics; they are not mapping sources.
    */
   async purgeDeletedPair(input: { profile: Profile; taskId: string; eventIds: string[]; seriesIds?: string[] }): Promise<boolean> {
+    return (await this.purgeDeletedPairWithOutcome(input)).ok;
+  }
+
+  async purgeDeletedPairWithOutcome(input: { profile: Profile; taskId: string; eventIds: string[]; seriesIds?: string[] }): Promise<{ ok: boolean; deletedCount: number }> {
     const {profile,taskId}=input;
     const eventIds=[...new Set(input.eventIds.filter(Boolean))];
     const seriesIds=[...new Set((input.seriesIds||[]).filter(Boolean))];
@@ -1725,25 +1729,25 @@ export class StateRepository {
     if(identityConflict) {
       logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
         candidateDeleteCount:items.length,outcome:"identity_conflict"},"state-repository");
-      return false;
+      return { ok: false, deletedCount: 0 };
     }
     if(!items.length) {
       logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
         candidateDeleteCount:0,writeCapacityUnits:0,outcome:"already_absent"},"state-repository");
-      return true;
+      return { ok: true, deletedCount: 0 };
     }
     try {
       const result=await client.send(new TransactWriteCommand({TransactItems:items as never,ReturnConsumedCapacity:"TOTAL"}));
       const writeCapacityUnits=Number(result.ConsumedCapacity?.reduce((sum,item)=>sum+Number(item.CapacityUnits||0),0)||0);
       logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
         candidateDeleteCount:items.length,writeCapacityUnits,outcome:"deleted"},"state-repository");
-      return true;
+      return { ok: true, deletedCount: items.length };
     }
     catch(error) {
       if((error as {name?:string}).name==="TransactionCanceledException") {
         logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
           candidateDeleteCount:items.length,outcome:"transaction_conflict"},"state-repository");
-        return false;
+        return { ok: false, deletedCount: 0 };
       }
       throw error;
     }
