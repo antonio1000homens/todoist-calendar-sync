@@ -261,6 +261,81 @@ export function selectLinkedCalendarEvent(taskId: string, candidates: CalendarEv
   return distinct[0];
 }
 
+/** Deletion-only exception to strict alias selection. A cancelled occurrence
+ * is not an independent projection if its provider-native parent is proven
+ * cancelled too. Never use this exception for ordinary upserts. */
+// Compare only identity/status/version and recurrence evidence, not display
+// text. Sorting makes provider pagination order irrelevant; version changes
+// are intentionally conservative even when the resulting lineage is identical.
+function deletionAliasEvidence(event: CalendarEvent): unknown {
+  return [event.id, event.status, event.recurringEventId, event.iCalUID,
+    event.etag, event.updated, event.recurrence, event.originalStartTime?.date,
+    event.originalStartTime?.dateTime, event.originalStartTime?.timeZone,
+    Object.entries(event.extendedProperties?.shared || {}).sort(([a], [b]) => a.localeCompare(b))];
+}
+
+export async function inspectCalendarDeletionAliases(
+  calendar: Pick<GoogleCalendar, "listLinkedEventsByTodoistTaskId" | "getEvent" | "findByTodoistTaskId">,
+  profile: Profile, taskId: string,
+): Promise<{ alias?: CalendarEvent; cancelledSeries?: { eventIds: string[]; seriesIds: string[] }; evidenceFingerprint?: string }> {
+  // Compatibility for older test adapters; production always has the bounded
+  // paginated exact-task inventory method.
+  if (typeof calendar.listLinkedEventsByTodoistTaskId !== "function") {
+    return { alias: await calendar.findByTodoistTaskId?.(taskId) };
+  }
+  const candidates = await calendar.listLinkedEventsByTodoistTaskId(taskId);
+  const inventoryEvidence = [...candidates].sort((a, b) => a.id.localeCompare(b.id)).map(deletionAliasEvidence);
+  const evidenceFingerprint = (parent?: CalendarEvent) => createHash("sha256")
+    .update(JSON.stringify([inventoryEvidence, parent ? deletionAliasEvidence(parent) : null])).digest("hex");
+  if (candidates.length < 2) return { alias: selectLinkedCalendarEvent(taskId, candidates),
+    evidenceFingerprint: evidenceFingerprint() };
+  const reject = (): never => {
+    logEvent("calendar_deletion_alias_ambiguous", {
+      profile, taskId, candidateCount: candidates.length,
+      candidates: candidates.slice(0, 20).map(event => ({
+        eventId: event.id, masterEventId: event.recurringEventId, status: event.status,
+      })),
+    });
+    throw new AmbiguousCalendarLinkError(taskId, candidates);
+  };
+  // Only admit one explicitly identified parent, not guessed ID prefixes,
+  // matching titles, or arbitrary groups of cancelled events.
+  const masters = new Set(candidates.map(event => event.recurringEventId).filter(Boolean));
+  if (masters.size !== 1 || candidates.length > 40) return reject();
+  const masterId = [...masters][0]!;
+  const correlationMatches = (event: CalendarEvent) => {
+    const shared = event.extendedProperties?.shared;
+    return (!shared?.taskId || shared.taskId === taskId)
+      && (!shared?.syncTaskId || shared.syncTaskId === taskId)
+      && (!shared?.syncProfile || shared.syncProfile === profile)
+      && (!shared?.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+      && (!shared?.syncMasterEventId || shared.syncMasterEventId === masterId)
+      && (!shared?.syncSchemaVersion || shared.syncSchemaVersion === "2");
+  };
+  if (candidates.some(event => event.status !== "cancelled" || !correlationMatches(event)
+    || (event.id === masterId ? Boolean(event.recurringEventId) : event.recurringEventId !== masterId)
+    || event.extendedProperties?.shared?.taskId !== taskId)) return reject();
+  let parent: CalendarEvent | undefined;
+  try { parent = await calendar.getEvent(masterId); }
+  catch (error) {
+    if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
+  }
+  if (parent && (parent.id !== masterId || parent.recurringEventId
+    || parent.status !== "cancelled" || !correlationMatches(parent))) return reject();
+  // Do not invent a lineage if a parent disappeared from the filtered list:
+  // explicit recurringEventId on every child plus exact parent read is proof.
+  const evidence = parent ? [...candidates, parent] : candidates;
+  const uids = [...new Set(evidence.map(event => event.iCalUID).filter((id): id is string => Boolean(id)))];
+  if (uids.length > 1) return reject();
+  const seriesIds = [...new Set([masterId, taskId, ...uids])];
+  if (evidence.some(event => {
+    const sharedSeries = event.extendedProperties?.shared?.syncSeriesId;
+    return sharedSeries && !seriesIds.includes(sharedSeries);
+  })) return reject();
+  return { cancelledSeries: { eventIds: [...new Set([masterId, ...candidates.map(event => event.id)])], seriesIds },
+    evidenceFingerprint: evidenceFingerprint(parent) };
+}
+
 export class GoogleCalendar {
   private accessToken?: string;
 
