@@ -43,6 +43,36 @@ test('progress and terminal results persist with reserved attributes aliased', a
   assert.deepEqual(db.get('RECONCILE_OUTCOME#home', 'old').result, { repaired: 3, scanned: 5 });
 });
 
+for (const initialRevision of [undefined, 0, 3]) {
+  test(`progress updates supply only referenced DynamoDB values (initial revision: ${initialRevision})`, async (t) => {
+    const db = reconciliationDatabase(t, [run(initialRevision === undefined ? {} : { progressRevision: initialRevision })]);
+    const state = new StateRepository();
+    for (let sequence = 0; sequence < 2; sequence++) {
+      await state.addReconciliationProgress('home', 'old', { scanned: 20 }, {
+        phase: 'mapped', sequence, deliveryId: `chunk-${sequence}`, observedAt: old,
+      });
+    }
+    const updates = db.calls.filter(command => command.constructor.name === 'UpdateCommand');
+    assert.equal(updates.length, 2);
+    for (const [index, command] of updates.entries()) {
+      const input = command.input;
+      // DynamoDB rejects unused expression values, even when the condition succeeds.
+      const referenced = new Set(`${input.UpdateExpression} ${input.ConditionExpression}`.match(/:\\w+/g));
+      assert.deepEqual(new Set(Object.keys(input.ExpressionAttributeValues)), referenced);
+      const expectedRevision = index === 0 ? initialRevision : (initialRevision ?? 0) + 1;
+      if (expectedRevision === undefined) {
+        assert.match(input.ConditionExpression, /attribute_not_exists\(progressRevision\)/);
+        assert.equal(Object.hasOwn(input.ExpressionAttributeValues, ':revision'), false);
+      } else {
+        assert.match(input.ConditionExpression, /progressRevision = :revision/);
+        assert.equal(input.ExpressionAttributeValues[':revision'], expectedRevision);
+      }
+    }
+    assert.equal(db.get('RECONCILE#home').progressRevision, (initialRevision ?? 0) + 2);
+    assert.deepEqual(db.get('RECONCILE#home').result, { scanned: 40 });
+  });
+}
+
 test('reconciliation progress checkpoint replay and concurrent redelivery count each phase once', async (t) => {
   const db = reconciliationDatabase(t, [run()]);
   const state = new StateRepository();

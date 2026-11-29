@@ -911,7 +911,8 @@ export class StateRepository {
             + (current.progressRevision === undefined ? "attribute_not_exists(progressRevision)" : "progressRevision = :revision"),
           ExpressionAttributeNames: { "#pending": "pending", "#result": "result" },
           ExpressionAttributeValues: { ":result": aggregate, ":now": writtenAt, ":expiresAt": ttl(30), ":true": true, ":generation": generation,
-            ":revision": revision, ":nextRevision": revision + 1,
+            ...(current.progressRevision !== undefined ? { ":revision": revision } : {}),
+            ":nextRevision": revision + 1,
             ...(checkpoint ? { ":checkpoint": { ...checkpoint, observedAt: writtenAt } } : {}) },
         }));
         return;
