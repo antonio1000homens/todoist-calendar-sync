@@ -147,3 +147,13 @@ test("empty /sync command text preserves legacy help behaviour after gateway cut
   assert.equal(decoded.manual?.command, "help");
   assert.match(decoded.manual?.message || "", /\/sync policies/);
 });
+
+
+test("dismiss alert requires exact button, route and original Slack message metadata", () => {
+  const value = { profile: "home", decisionId: "home-operational_dlq-abc", action: "dismiss_alert", confirmRequired: false };
+  const input = { type: "block_action", actionId: "gcp_sync_decision_dismiss_alert", value, channelId: "C123", messageTs: "123.456" };
+  assert.equal(decodeSlackInteractionDelivery(envelope(input)).manual.action, "dismiss_alert");
+  for (const overrides of [{ channelId: undefined }, { messageTs: undefined }, { actionId: "gcp_sync_decision_0" }, { value: {...value, profile: "work"} }, { value: {...value, confirmRequired: true} }, { value: {...value, action: "reconcile_now"} }]) {
+    assert.equal(decodeSlackInteractionDelivery(envelope({...input, ...overrides})).manual.command, "invalid_request");
+  }
+});
