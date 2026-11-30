@@ -4,7 +4,7 @@ const { execFileSync } = require('node:child_process');
 const SHA = /^[a-f0-9]{40}$/;
 const proofPattern = /^CI proof v1 pr=(\d+) base=([a-f0-9]{40}) head=([a-f0-9]{40}) commit=([a-f0-9]{40}) tree=([a-f0-9]{40}) attempt=(\d+)$/;
 const refuse = reason => ({ reusable: false, reason });
-const policyPath = /^(\.github\/|scripts\/select-ci-checks\.mjs$|scripts\/verify-ci-reuse\.cjs$|package(-lock)?\.json$|\.npmrc$|\.nvmrc$|\.node-version$|tsconfig.*\.json$|template\.yaml$|samconfig\.toml$|infrastructure\/)/;
+const policyPath = /^(\.github\/|scripts\/select-ci-checks\.mjs$|scripts\/verify-ci-reuse\.cjs$|scripts\/check-public-source\.sh$|package(-lock)?\.json$|\.npmrc$|\.nvmrc$|\.node-version$|tsconfig.*\.json$|template\.yaml$|samconfig\.toml$|infrastructure\/)/;
 
 function requiredSteps(selection) {
   const { full, unit, worker, sam, public: publicCheck, e2e } = selection;
@@ -31,7 +31,7 @@ function verifyJob({ jobs, run, pr, before, masterTree, selection }) {
     const matching = steps.filter(step => step.name === name);
     return matching.length !== 1 || matching[0].conclusion !== 'success' || matching[0].status !== 'completed';
   })) return refuse('candidate did not execute every selected check');
-  const checkout = steps.filter(step => /^Run actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1$/.test(step.name));
+  const checkout = steps.filter(step => step.name === 'Check out source');
   if (checkout.length !== 1 || checkout[0].conclusion !== 'success') return refuse('missing trusted checkout step');
   const markers = steps.filter(step => step.name.startsWith('CI proof v1 '));
   if (markers.length !== 1 || markers[0].conclusion !== 'success' || markers[0].status !== 'completed') return refuse('missing unique source evidence');
@@ -73,7 +73,7 @@ async function verifyReuse({ github, context, env, git = (...args) => execFileSy
   if (context.eventName !== 'push' || context.ref !== 'refs/heads/master' || context.payload.forced !== false ||
       !Number.isSafeInteger(repositoryId) || !SHA.test(before || '') || /^0+$/.test(before) || !SHA.test(current || '') || !SHA.test(masterTree || '')) return refuse('not an eligible master push');
   if (git('rev-parse', 'HEAD') !== current || git('rev-parse', 'HEAD^{tree}') !== masterTree) return refuse('master checkout mismatch');
-  const changed = git('diff', '--name-only', '-z', before, current).split('\0').filter(Boolean);
+  const changed = git('diff', '--no-renames', '--name-only', '-z', before, current).split('\0').filter(Boolean);
   if (changed.some(path => policyPath.test(path))) return refuse('CI policy, build inputs or lockfile changed');
   const flags = [env.CI_FULL, env.CI_UNIT, env.CI_WORKER, env.CI_SAM, env.CI_PUBLIC, env.CI_E2E];
   if (flags.some(flag => flag !== 'true' && flag !== 'false')) return refuse('missing master check selection');
