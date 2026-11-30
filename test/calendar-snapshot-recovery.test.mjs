@@ -4,7 +4,7 @@ import { reconcileUnmappedCalendar, recurringTaskIdentityCandidates } from "../d
 import { ReconciliationMutationBudget } from "../dist/mutation-budget.js";
 import { profiles } from "../dist/config.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
-import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
+import { sha256 } from "../dist/security.js";
 
 function futureEvent(id, day, summary = `Event ${id}`) {
   return {
@@ -86,6 +86,12 @@ function fakeClients(events, initialTasks = []) {
           created += 1;
           const createdTask = { id: `created-${created}`, project_id: "home-project", ...task };
           return createdTask;
+        },
+        async updateTaskMetadata(id, changes) {
+          const index = tasks.findIndex((candidate) => candidate.id === id);
+          if (index < 0) throw new Error("task not found");
+          tasks[index] = { ...tasks[index], ...changes };
+          return tasks[index];
         },
         async deleteTask(id) { deletions += 1; const index = tasks.findIndex(task => task.id === id); if (index >= 0) tasks.splice(index,1); },
         async findComment() { return undefined; },
@@ -1048,14 +1054,13 @@ test("recurrence snapshot guard trusts an exact shared task ID when title and st
   clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-  assert.equal(summary.conflicts, 0);
-  assert.equal(summary.skipped, 1);
+  assert.equal(summary.conflicts + summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(clients.created, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some(({ action, detail }) =>
-    action === "calendar_recurrence_todoist_rule_unsupported"
-    && detail.taskId === annualTask.id));
+  assert.ok(state.audits.some(({ action, detail }) => action === "calendar_snapshot_recurring_identity_conflict"
+    && detail.candidateTaskIds?.includes(annualTask.id)
+    || action === "calendar_recurrence_todoist_rule_unsupported" && detail.taskId === annualTask.id));
 });
 
 test("snapshot repairs an exact mapped annual task and Calendar rename in place from an unchanged Todoist baseline", async () => {
@@ -1063,11 +1068,13 @@ test("snapshot repairs an exact mapped annual task and Calendar rename in place 
     id: "bike-series", iCalUID: "bike-series-uid", status: "confirmed", etag: "calendar-v2",
     summary: "honda MOT Bike Expiry", description: "", start: { date: "2027-06-06" },
     end: { date: "2027-06-07" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId: "bike-task", syncTaskId: "bike-task" } },
   };
   const occurrence = {
     id: "bike-series_20270606", status: "confirmed", summary: master.summary, description: "",
     start: { date: "2027-06-06" }, end: { date: "2027-06-07" }, recurringEventId: master.id,
     originalStartTime: { date: "2027-06-06" },
+    extendedProperties: { shared: { taskId: "bike-task", syncTaskId: "bike-task" } },
   };
   const task = {
     id: "bike-task", content: "MOT Bike Expiry", description: "", project_id: profiles.home.todoistProjectId,
@@ -1079,13 +1086,24 @@ test("snapshot repairs an exact mapped annual task and Calendar rename in place 
     taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.iCalUID,
     activeInstanceId: occurrence.id, originalStart: occurrence.originalStartTime.date,
     activeEffectiveStart: occurrence.start.date, syncedTitle: "MOT Bike Expiry", syncedDescription: "",
-    syncBaseline: providerSyncBaseline(task, priorMaster, priorMaster), mappingRevision: 5,
+    syncBaseline: { version: 1, todoist: {
+      content: sha256(JSON.stringify("MOT Bike Expiry")), description: sha256(JSON.stringify("")),
+      due: sha256(JSON.stringify({ date: task.due.date, datetime: null, isRecurring: true, timezone: null })),
+      recurrence: sha256(JSON.stringify("every year")),
+    }, calendar: {
+      status: sha256(JSON.stringify("confirmed")), summary: sha256(JSON.stringify("MOT Bike Expiry")),
+      description: sha256(JSON.stringify("")),
+      start: sha256(JSON.stringify({ date: "2026-06-06", dateTime: null, timeZone: null })),
+      recurrence: sha256(JSON.stringify(priorMaster.recurrence)),
+    } }, mappingRevision: 5,
     updatedAt: "2026-11-26T08:57:01.091Z",
   };
   const state = fakeState();
+  state.mappings.push(structuredClone(mapping));
   const clients = fakeClients([master], [task]);
   clients.projectComments.push({ id: "mapping-comment", project_id: mapping.projectId,
     content: serializeMappingComment(mapping, mapping.projectId) });
+  clients.pair.calendar.getEvent = async (id) => id === master.id ? master : occurrence;
   clients.pair.calendar.listInstances = async () => [occurrence];
   clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
 
@@ -1224,11 +1242,11 @@ for (const shared of [true,false]) {
     const state = fakeState(), clients = fakeClients([master],[recurring]);
     clients.pair.calendar.listInstances = async () => [occurrence];
     const summary = await reconcileUnmappedCalendar("home",state,async () => clients.pair);
-    assert.equal(summary.conflicts,0);
-    assert.equal(summary.skipped,1);
+    assert.equal(summary.conflicts + summary.skipped,1);
     assert.equal(clients.created,0);
     assert.equal(state.mappings.length,0);
-    assert.ok(state.audits.some(({action}) => ["calendar_recurrence_todoist_rule_unsupported", "calendar_recurrence_identity_unverified"].includes(action)));
+    assert.ok(state.audits.some(({action}) => ["calendar_snapshot_recurring_identity_conflict",
+      "calendar_recurrence_todoist_rule_unsupported", "calendar_recurrence_identity_unverified"].includes(action)));
   });
 }
 

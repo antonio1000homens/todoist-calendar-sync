@@ -22,6 +22,7 @@ import { todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { calendarOwnedRecurringTaskPayload, calendarOwnedRecurringTaskReadback, resolveCalendarTimeZone, verifiedCalendarOwnedRecurrence } from "./calendar-owned-todoist-recurrence.js";
 import { planFutureSeriesSplit, type FutureSeriesSplitPlan } from "./recurrence-split.js";
 import { retainedConflictIdentity } from "./audit-policy.js";
+import { providerSyncBaseline } from "./provider-sync-baseline.js";
 import {
   MANUAL_PENDING_LOOKUP_PREFIX,
   manualPendingLookupAttributes,
@@ -2721,9 +2722,32 @@ export class ManualInterventionService {
     );
     if (repaired.id !== task.id || repaired.project_id !== task.project_id
       || normalizedText(repaired.content) !== normalizedText(active.summary)
+      || normalizedDescription(repaired.description) !== normalizedDescription(active.description)
+      || JSON.stringify(repaired.labels || []) !== JSON.stringify(task.labels || [])
       || !calendarOwnedRecurringTaskReadback(repaired, active, recurrence!, timeZone).matches) {
       await pair.todoist.upsertTask(task, task.id);
       throw new Error("Todoist did not verify the approved recurrence repair; the original task payload was restored");
+    }
+
+    const [verifiedTask, verifiedMaster, verifiedActive] = await Promise.all([
+      pair.todoist.getTask(task.id), pair.calendar.getEvent(master.id), pair.calendar.getEvent(active.id),
+    ]);
+    if (verifiedMaster.etag !== master.etag || verifiedMaster.id !== master.id
+      || verifiedActive.id !== active.id || verifiedActive.status !== "confirmed"
+      || verifiedActive.recurringEventId !== verifiedMaster.id
+      || (verifiedActive.originalStartTime?.dateTime || verifiedActive.originalStartTime?.date)
+        !== (active.originalStartTime?.dateTime || active.originalStartTime?.date)
+      || (verifiedActive.start?.dateTime || verifiedActive.start?.date) !== (active.start?.dateTime || active.start?.date)
+      || normalizedText(verifiedActive.summary) !== normalizedText(active.summary)
+      || normalizedDescription(verifiedActive.description) !== normalizedDescription(active.description)
+      || verifiedTask.id !== task.id
+      || verifiedTask.updated_at !== repaired.updated_at
+      || JSON.stringify(verifiedTask.labels || []) !== JSON.stringify(task.labels || [])
+      || normalizedText(verifiedTask.content) !== normalizedText(verifiedActive.summary)
+      || normalizedDescription(verifiedTask.description) !== normalizedDescription(verifiedActive.description)
+      || !calendarOwnedRecurringTaskReadback(verifiedTask, verifiedActive, recurrence!, timeZone).matches) {
+      await pair.todoist.upsertTask(task, task.id);
+      throw new Error("Provider state changed during the approved repair; the original Todoist payload was restored");
     }
 
     const nextMapping: Mapping = {
@@ -2732,7 +2756,8 @@ export class ManualInterventionService {
       originalStart: active.originalStartTime?.dateTime || active.originalStartTime?.date
         || active.start?.dateTime || active.start?.date,
       activeEffectiveStart: active.start?.dateTime || active.start?.date,
-      syncedTitle: normalizedText(active.summary), syncedDescription: normalizedText(active.description),
+      syncedTitle: normalizedText(verifiedActive.summary), syncedDescription: normalizedText(verifiedActive.description),
+      syncBaseline: providerSyncBaseline(verifiedTask, verifiedActive, verifiedMaster),
       updatedAt: isoNow(),
     };
     await this.persistProviderMapping(state, nextMapping, pair);
