@@ -6,6 +6,7 @@ import {
   shortenTransientRetryVisibility, syncFailureQueueClient,
   transientRetryVisibilitySeconds,
 } from "../dist/sqs-failure-policy.js";
+import { CalendarCorrelationConflictError, ReconciliationItemError } from "../dist/reconciliation-diagnostics.js";
 import { handler } from "../dist/worker.js";
 import { StateRepository } from "../dist/repository.js";
 import { ManualInterventionService } from "../dist/manual-intervention.js";
@@ -13,6 +14,7 @@ import { OrphanRecoveringSynchronizer } from "../dist/orphan-recovery.js";
 import { syncMessageGroupId } from "../dist/types.js";
 import { createObservedProviderClientFactory } from "../dist/mutation-budget.js";
 import { SafeProviderReplayError } from "../dist/safe-provider-replay.js";
+import { SafeCalendarDeletionReplayError } from "../dist/safe-provider-replay.js";
 
 function namedError(name, fields = {}) {
   const e = new Error(name);
@@ -73,6 +75,33 @@ test("provider throttling and temporary outages retry only before a provider wri
   assert.equal(isTransientProviderFailure(namedError("Error", {status:503,body:"not a provider response"})), false);
 });
 
+test("a durable Todoist account cooldown re-defers every delivery kind beyond the normal retry ceiling", () => {
+  const cooldown = Object.assign(new Error("account cooldown"), {
+    status:429, code:"todoist_account_cooldown", retryAfterMs:1_280_000,
+    body:'{"error_tag":"LIMITS_REACHED"}',
+  });
+  for (const kind of ["calendar", "todoist", "orphan", "reconcile", "manual", "repair"]) {
+    assert.deepEqual(failedDeliveryDisposition(cooldown, {kind}, false, MAX_SYNC_RECEIVES), {
+      kind:"retry_fifo", reason:"transient_provider", receiveCount:MAX_SYNC_RECEIVES,
+    });
+  }
+});
+
+test("Calendar cooldown and edit races retry only at a proven completed-item boundary", () => {
+  const cooldown = namedError("Error", {status:429, code:"todoist_account_cooldown", retryAfterMs:1280000});
+  const changed = namedError("Error", {code:"calendar_delta_task_changed"});
+  for (const cause of [cooldown, changed]) {
+    const wrapped = new Error("Calendar item failed", {cause});
+    assert.equal(failedDeliveryDisposition(wrapped,{kind:"calendar"},true,1,false).kind,"retry_fifo");
+    assert.equal(failedDeliveryDisposition(wrapped,{kind:"calendar"},true,1,true).reason,"partial_provider_mutation");
+    assert.equal(failedDeliveryDisposition(wrapped,{kind:"calendar"},true,1).reason,"partial_provider_mutation");
+  }
+  assert.equal(failedDeliveryDisposition(cooldown,{kind:"calendar"},true,MAX_SYNC_RECEIVES,false).kind,"retry_fifo");
+  assert.equal(failedDeliveryDisposition(changed,{kind:"calendar"},true,MAX_SYNC_RECEIVES,false).reason,"retries_exhausted");
+  assert.equal(failedDeliveryDisposition(cooldown,{kind:"todoist"},true,1,false).reason,"partial_provider_mutation");
+  assert.equal(failedDeliveryDisposition(throttle(),{kind:"calendar"},true,1,false).reason,"partial_provider_mutation");
+});
+
 test("only explicitly deterministic provider replays may retry after a write", () => {
   const replay = new SafeProviderReplayError("Calendar master already exists; readback still pending");
   assert.deepEqual(failedDeliveryDisposition(replay, {kind:"todoist"}, true, 1), {
@@ -85,6 +114,18 @@ test("only explicitly deterministic provider replays may retry after a write", (
   assert.equal(failedDeliveryDisposition(replay, {kind:"reconcile"}, true, 1).reason,
     "unverified_delivery_type");
   assert.equal(failedDeliveryDisposition({cause:replay}, {kind:"todoist"}, true, 1).kind, "retry_fifo");
+});
+
+test("verified Calendar master deletion cleanup retries after writes only without earlier delta mutations",()=>{
+  const replay=new SafeCalendarDeletionReplayError("exact cancelled master cleanup can resume");
+  assert.deepEqual(failedDeliveryDisposition(replay,{kind:"calendar"},true,1,true,false),{
+    kind:"retry_fifo",reason:"transient_provider",receiveCount:1,
+  });
+  assert.equal(failedDeliveryDisposition(replay,{kind:"calendar"},true,1,true,true).reason,"partial_provider_mutation");
+  assert.equal(failedDeliveryDisposition(replay,{kind:"todoist"},true,1).reason,"non_transient");
+  assert.equal(failedDeliveryDisposition(replay,{kind:"calendar"},true,MAX_SYNC_RECEIVES,true,false).reason,"retries_exhausted");
+  const throttled=new SafeCalendarDeletionReplayError("exact cleanup transaction throttled",{cause:throttle()});
+  assert.equal(failedDeliveryDisposition(throttled,{kind:"calendar"},true,1,true,false).kind,"retry_fifo");
 });
 
 test("the earliest provider write boundary prevents retry of a later DynamoDB mapping throttle", async () => {
@@ -264,6 +305,31 @@ test("ambiguous provider mutation plus DynamoDB throttle is quarantined directly
   assert.deepEqual(f.sent.map(c=>c.constructor.name),["SendMessageCommand"]);
   assert.equal(f.write.mock.callCount(),1);
   assert.equal(f.mark.mock.callCount(),0);
+});
+
+test("Calendar conflict quarantine logs the failing delta and structured IDs without provider payloads", async t => {
+  const correlationConflict = {
+    stage: "ensureTaskCorrelation", profile: "home", eventId: "series-master",
+    taskId: "requested-task", existingTaskId: "foreign-task", expectedTaskId: "expected-task",
+    calendarEventState: "present", existingTaskState: "unverified",
+  };
+  const failure = new ReconciliationItemError(new CalendarCorrelationConflictError(correlationConflict), {
+    stage: "calendar", eventId: "delta-occurrence", taskId: "stale-delta-task",
+  });
+  const fixture = setupHandler(t, { failure, failureAt: "provider" });
+  const logs = t.mock.method(console, "error", () => {});
+  const result = await handler({ Records: [fixture.record] }, { awsRequestId: "req-conflict" });
+  assert.deepEqual(result, { batchItemFailures: [] });
+  assert.equal(fixture.alerts.mock.calls[0].arguments[1], failure);
+  assert.equal(fixture.sent[0].input.MessageBody, fixture.record.body);
+  const incident = logs.mock.calls.map(call => JSON.parse(call.arguments[0]))
+    .find(entry => entry.event === "delivery_failed_for_dlq");
+  assert.equal(incident.awsRequestId, "req-conflict");
+  assert.equal(incident.error.eventId, "delta-occurrence");
+  assert.equal(incident.error.taskId, "requested-task");
+  assert.equal(incident.error.stage, "calendar");
+  assert.deepEqual(incident.error.correlationConflict, correlationConflict);
+  assert.equal(incident.error.providerBody, undefined);
 });
 
 test("nonretryable conditional failure is not blindly retried",async t=>{
