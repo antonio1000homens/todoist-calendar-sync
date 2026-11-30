@@ -1,3 +1,4 @@
+import type { DeletionCleanupConflict } from "./repository.js";
 import type { Profile } from "./types.js";
 
 /**
@@ -41,6 +42,18 @@ export class CalendarCorrelationConflictError extends Error {
   }
 }
 
+const deletionCleanupMessages: Record<DeletionCleanupConflict, string> = {
+  identity_conflict: "verified deletion cleanup found conflicting stored identities; review the current mapping",
+  transaction_conflict: "verified deletion cleanup hit a transaction conflict; retry with fresh evidence",
+};
+
+export class VerifiedDeletionCleanupError extends Error {
+  constructor(readonly cleanupConflict: DeletionCleanupConflict) {
+    super(deletionCleanupMessages[cleanupConflict]);
+    this.name = "VerifiedDeletionCleanupError";
+  }
+}
+
 function providerReason(body: unknown): string | undefined {
   if (typeof body !== "string") return undefined;
   try {
@@ -66,6 +79,7 @@ export class ReconciliationItemError extends Error {
   readonly providerReason?: string;
   readonly body?: string;
   readonly correlationConflict?: CalendarCorrelationConflict;
+  readonly cleanupConflict?: DeletionCleanupConflict;
 
   constructor(error: unknown, context: ReconciliationFailureContext) {
     const original = error as { status?: unknown; body?: unknown } | null;
@@ -79,9 +93,11 @@ export class ReconciliationItemError extends Error {
     const seriesId = safeIdentifier(context.seriesId);
     const subject = [taskId ? `task ${taskId}` : undefined, eventId ? `event ${eventId}` : undefined,
       seriesId ? `series ${seriesId}` : undefined].filter(Boolean).join(", ") || "candidate";
+    const cleanupConflict = error instanceof VerifiedDeletionCleanupError || error instanceof ReconciliationItemError
+      ? error.cleanupConflict : undefined;
     const causeName = error instanceof Error && /^[A-Za-z][A-Za-z0-9]*Error$/.test(error.name) ? error.name : "provider error";
     super(conflict ? calendarCorrelationConflictMessage
-      : `Reconciliation ${context.stage} failed for ${subject}: ${providerStatus ? `HTTP ${providerStatus}` : causeName}${reason ? ` (${reason})` : ""}`,
+      : `Reconciliation ${context.stage} failed for ${subject}: ${cleanupConflict ? deletionCleanupMessages[cleanupConflict] : providerStatus ? `HTTP ${providerStatus}` : causeName}${reason ? ` (${reason})` : ""}`,
     { cause: error });
     this.name = "ReconciliationItemError";
     this.stage = context.stage;
@@ -91,6 +107,7 @@ export class ReconciliationItemError extends Error {
     this.status = providerStatus;
     this.providerReason = reason;
     this.correlationConflict = conflict;
+    this.cleanupConflict = cleanupConflict;
     // Preserve the original response for the existing CloudWatch-only worker
     // diagnostic. Never add it to the message or to retained audit details.
     this.body = typeof original?.body === "string" ? original.body : undefined;
@@ -107,6 +124,7 @@ export function reconciliationFailureDetails(error: unknown): Record<string, unk
     seriesId: error.seriesId,
     providerStatus: error.status,
     providerReason: error.providerReason,
+    ...(error.cleanupConflict ? { cleanupConflict: error.cleanupConflict } : {}),
     ...(error.correlationConflict ? { correlationConflict: error.correlationConflict } : {}),
   };
 }

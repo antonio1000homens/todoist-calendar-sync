@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { GetCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { documentClient } from "../dist/dynamodb-capacity.js";
 import { StateRepository } from "../dist/repository.js";
@@ -73,7 +74,7 @@ test("verified pair purge refuses newer or unrelated references and reports tran
       if(pk==="TASK#home#task-1")return {Item:{...base,eventId:"successor-event",pk}};
       return {};
     }
-    if(command instanceof TransactWriteCommand){writes++;throw Object.assign(new Error("conditional race"),{name:"TransactionCanceledException"});}
+    if(command instanceof TransactWriteCommand){writes++;throw Object.assign(new Error("conditional race"),{name:"TransactionCanceledException",CancellationReasons:[{Code:"ConditionalCheckFailed"}]});}
     throw new Error("unexpected DynamoDB command");
   };
   try {
@@ -85,10 +86,109 @@ test("verified pair purge refuses newer or unrelated references and reports tran
         const pk=command.input.Key.pk;
         return pk==="EVENT#home#event-1"?{Item:{...base,pk}}:{};
       }
-      if(command instanceof TransactWriteCommand){writes++;throw Object.assign(new Error("conditional race"),{name:"TransactionCanceledException"});}
+      if(command instanceof TransactWriteCommand){writes++;throw Object.assign(new Error("conditional race"),{name:"TransactionCanceledException",CancellationReasons:[{Code:"ConditionalCheckFailed"}]});}
       throw new Error("unexpected DynamoDB command");
     };
     assert.equal(await state.purgeDeletedPair({profile:"home",taskId:"task-1",eventIds:["event-1"]}),false);
     assert.equal(writes,1,"a concurrent update must surface as incomplete cleanup");
   } finally {documentClient.send=old;}
+});
+
+const legacyKey = "RECURRENCE#home#event-1";
+const legacy = { pk: legacyKey, sk: "STATE", recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TH"], updatedAt: base.updatedAt };
+const versionKey = "VERSION#TASK#task-1";
+const verifiedInput = { profile: "home", taskId: "task-1", eventIds: ["event-1"], verifiedLegacyRecurrenceEventId: "event-1" };
+
+test("verified deletion purges exact legacy recurrence and version with atomic rebind guards", async t => {
+  for (const [scenario, changedKey, replacement] of [
+    ["unchanged"],
+    ["unchanged with matching series alias"],
+    ["recurrence edit", legacyKey, { ...legacy, recurrence: ["RRULE:FREQ=DAILY"] }],
+    ["new identity on legacy row", legacyKey, { ...legacy, taskId: "new-task" }],
+    ["new recurrence link", legacyKey, { ...legacy, ...base, seriesId: "event-1" }],
+    ["task rebind", "TASK#home#task-1", { ...base, eventId: "new-event" }],
+    ["owner rebind", "TASKOWNER#task-1", { ...base, profile: "work" }],
+    ["event rebind", "EVENT#home#event-1", { ...base, taskId: "new-task" }],
+  ]) {
+    await t.test(scenario, async t => {
+      const version = { pk: versionKey, sk: "STATE", sourceUpdatedAt: base.updatedAt };
+      const rows = new Map([[legacyKey, legacy], [versionKey, version]]);
+      t.mock.method(documentClient, "send", async command => {
+        if (command instanceof GetCommand) {
+          assert.equal(command.input.ConsistentRead, true);
+          return { Item: rows.get(command.input.Key.pk) };
+        }
+        assert.ok(command instanceof TransactWriteCommand);
+        const actions = command.input.TransactItems;
+        assert.deepEqual(actions.filter(item => item.Delete).map(item => item.Delete.Key.pk), [legacyKey, versionKey]);
+        for (const pk of ["TASK#home#task-1", "TASKOWNER#task-1", "EVENT#home#event-1"]) {
+          assert.ok(actions.some(item => item.ConditionCheck?.Key.pk === pk));
+        }
+        if (changedKey) rows.set(changedKey, { ...replacement, pk: changedKey });
+        const reasons = actions.map(item => {
+          const action = item.Delete || item.ConditionCheck;
+          const row = rows.get(action.Key.pk);
+          const matches = action.ConditionExpression.split(" AND ").every(predicate => {
+            const missing = predicate.match(/^attribute_not_exists\((.+)\)$/);
+            if (missing) return !Object.hasOwn(row || {}, action.ExpressionAttributeNames?.[missing[1]] || missing[1]);
+            const [name, value] = predicate.split(" = ");
+            return isDeepStrictEqual(row?.[action.ExpressionAttributeNames[name]], action.ExpressionAttributeValues[value]);
+          });
+          return { Code: matches ? "None" : "ConditionalCheckFailed" };
+        });
+        if (reasons.some(({ Code }) => Code === "ConditionalCheckFailed")) {
+          throw Object.assign(new Error("conditional race"), { name: "TransactionCanceledException", CancellationReasons: reasons });
+        }
+        for (const { Delete } of actions) if (Delete) rows.delete(Delete.Key.pk);
+        return {};
+      });
+      const state = new StateRepository();
+      const result = await state.purgeDeletedPairWithOutcome(scenario === "unchanged with matching series alias"
+        ? { ...verifiedInput, seriesIds: ["task-1", "event-1"] } : verifiedInput);
+      if (changedKey) {
+        assert.deepEqual(result, { ok: false, deletedCount: 0, outcome: "transaction_conflict" });
+        assert.deepEqual(rows.get(changedKey), { ...replacement, pk: changedKey });
+        assert.equal(rows.get(versionKey), version);
+      } else {
+        assert.deepEqual(result, { ok: true, deletedCount: 2, outcome: "deleted" });
+        assert.equal(rows.size, 0);
+        assert.deepEqual(await state.purgeDeletedPairWithOutcome(verifiedInput),
+          { ok: true, deletedCount: 0, outcome: "already_absent" });
+      }
+    });
+  }
+});
+
+test("legacy recurrence admission requires an exact verified event key and the historical row shape", async t => {
+  for (const [scenario, row, input] of [
+    ["no verification", legacy, { ...verifiedInput, verifiedLegacyRecurrenceEventId: undefined }],
+    ["unverified alias", legacy, { ...verifiedInput, eventIds: ["event-2"] }],
+    ["partial identity", { ...legacy, profile: "home" }, verifiedInput],
+    ["explicit foreign task", { ...legacy, taskId: "new-task" }, verifiedInput],
+    ["explicit foreign event", { ...legacy, ...base, eventId: "new-event", seriesId: "event-1" }, verifiedInput],
+    ["wrong stored series", { ...legacy, ...base, seriesId: "series-2" }, verifiedInput],
+    ["invalid payload", { ...legacy, recurrence: "RRULE:FREQ=WEEKLY" }, verifiedInput],
+  ]) {
+    await t.test(scenario, async t => {
+      t.mock.method(documentClient, "send", async command => {
+        assert.ok(command instanceof GetCommand, "conflicting identities must stop before the transaction");
+        return command.input.Key.pk === legacyKey ? { Item: row } : {};
+      });
+      assert.deepEqual(await new StateRepository().purgeDeletedPairWithOutcome({
+        ...input, seriesIds: ["event-1", "series-2"],
+      }), { ok: false, deletedCount: 0, outcome: "identity_conflict" });
+    });
+  }
+});
+
+test("a transaction validation failure is propagated as a DynamoDB error", async t => {
+  const error = Object.assign(new Error("invalid transaction"), {
+    name: "TransactionCanceledException",
+    CancellationReasons: [{ Code: "ValidationError" }],
+  });
+  t.mock.method(documentClient, "send", async command => {
+    if (command instanceof GetCommand) return command.input.Key.pk === legacyKey ? { Item: legacy } : {};
+    throw error;
+  });
+  await assert.rejects(new StateRepository().purgeDeletedPairWithOutcome(verifiedInput), caught => caught === error);
 });
