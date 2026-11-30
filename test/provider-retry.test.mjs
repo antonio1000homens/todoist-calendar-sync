@@ -80,15 +80,11 @@ test("Todoist project inventories coalesce across client instances for one sync 
   let calls = 0;
   globalThis.fetch = async (url) => {
     calls++;
-    assert.ok(String(url).endsWith("/sync"));
-    return Response.json({
-      full_sync: true, sync_token: "snapshot-token", full_sync_date_utc: new Date().toISOString(),
-      items: [], notes: [], projects: [{ id: "project-1" }, { id: "project-2" }],
-      project_notes: [
-        { id: "comment-1", project_id: "project-1", content: "mapping" },
-        { id: "comment-2", project_id: "project-2", content: "other profile mapping" },
-      ],
-    });
+    const parsed=new URL(String(url));
+    assert.ok(parsed.searchParams.has("project_id"));
+    assert.ok(!parsed.searchParams.has("task_id"));
+    const projectId=parsed.searchParams.get("project_id");
+    return Response.json({results:[{id:projectId==="project-1"?"comment-1":"comment-2",project_id:projectId,content:"mapping"}],next_cursor:null});
   };
   await withTodoistInventoryScope(async () => {
     const first = new Todoist("inventory-scope-token");
@@ -97,12 +93,12 @@ test("Todoist project inventories coalesce across client instances for one sync 
       (index % 2 ? first : second).listProjectComments(index % 5 ? "project-1" : "project-2")));
     assert.ok(results.flat().some(comment => comment.id === "comment-1"));
     assert.ok(results.flat().some(comment => comment.id === "comment-2"));
-    assert.equal(calls, 1);
+    assert.equal(calls, 2);
   });
   await withTodoistInventoryScope(async () => {
     await new Todoist("inventory-scope-token").listProjectComments("project-1");
   });
-  assert.equal(calls, 2, "a fresh operation must fetch fresh provider evidence");
+  assert.equal(calls, 3, "a fresh operation must fetch fresh provider evidence");
 });
 
 test("Todoist Sync timezone reads enter account pacing and share long 429 cooldowns", async t => {
@@ -161,7 +157,7 @@ test("task inventories and account timezone are reused per operation and task wr
   });
 });
 
-test("an incomplete or stale Sync snapshot falls back to complete paginated REST comments", async t => {
+test("project-only comment inventory reads every REST page without requesting Sync notes", async t => {
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
   let calls = 0;
@@ -184,5 +180,5 @@ test("an incomplete or stale Sync snapshot falls back to complete paginated REST
   const comments = await withTodoistInventoryScope(() =>
     new Todoist("snapshot-fallback-token").listProjectComments("project-1"));
   assert.deepEqual(comments.map(comment => comment.id), ["comment-1", "comment-2"]);
-  assert.equal(calls, 3, "one rejected snapshot is followed by the complete two-page REST traversal");
+  assert.equal(calls, 2, "only the two project-comment pages are requested");
 });

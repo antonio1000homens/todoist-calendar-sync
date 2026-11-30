@@ -164,7 +164,7 @@ function fixture({ duplicateTask = false, duplicateCalendar = false, modifiedFut
       if(!comment)throw Object.assign(new Error("Not found"),{status:404});
       comment.content=content;calls.push("project-comment-update");return structuredClone(comment);
     },
-    async listTaskComments() { return []; },
+    async listTaskComments() { assert.fail("future split must not inspect task comments"); },
     async listTasks() { return duplicateTask ? [task, { ...task, id: "other-smoke-task" }] : [task]; },
     async getTask() { return task; },
     async findComment() { return undefined; },

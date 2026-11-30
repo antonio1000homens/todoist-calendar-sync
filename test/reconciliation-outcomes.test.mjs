@@ -5,7 +5,7 @@ process.env.STATE_TABLE_NAME ||= 'test-reconciliation-state';
 const { StateRepository, reconciliationRunStatus } = await import('../dist/repository.js');
 const { ManualInterventionService, SlackManualNotifier, MANUAL_DECISION_CATALOG } = await import('../dist/manual-intervention.js');
 const { checkReconciliationHealth } = await import('../dist/reconcile.js');
-const { deliverPendingReconciliationOutcome } = await import('../dist/reconciliation-outcomes.js');
+const { deliverPendingReconciliationOutcome, formatReconciliationOutcome } = await import('../dist/reconciliation-outcomes.js');
 const { ReviewStore } = await import('../dist/review-store.js');
 const { reconciliationDatabase } = await import('./support/reconciliation-state.mjs');
 
@@ -62,6 +62,53 @@ function fakeSlack(t, respond) {
   });
   return calls;
 }
+
+test('successful Slack outcome is concise, run-scoped and does not expose technical counters', async (t) => {
+  const calls = fakeSlack(t);
+  const state = new StateRepository();
+  const counts = { baseline: 6, blocked: 0, calendar_blocked: 0, calendar_conflicts: 0,
+    calendar_imported: 1, calendar_scanned: 302, calendar_skipped: 301, completed_retained: 7,
+    conflict: 0, noop: 51, provider_mutations: 15, recurrence_converged: 9, recurrence_total: 9,
+    recurrence_reported: 1, recurrence_repaired: 0 };
+  const db = reconciliationDatabase(t, [run({ slackDecisionId: undefined })]);
+  await state.completeReconciliation('home', 'old', 0, counts);
+  const service = new ManualInterventionService(new Store(), new SlackManualNotifier(new Store()));
+  await deliverPendingReconciliationOutcome(state, service, await state.getReconciliationOutcome('home', 'old'));
+  const message = calls.find(({ method }) => method === 'chat.postMessage').payload.text;
+  assert.equal(message, [
+    '*Home — Reconciliation Successful*', 'Items already in sync: 51', 'Calendar items imported: 1',
+    'Recurring tasks verified: 9', 'Conflicts: 0', 'Unresolved issues: 0',
+    '*No action required for this run.*',
+  ].join('\n'));
+  assert.deepEqual(db.get('RECONCILE_OUTCOME#home', 'old').result, counts);
+});
+
+test('review outcome combines phase conflicts, shows changes and requires action', () => {
+  const message = formatReconciliationOutcome(run({ pending: false, status: 'needs_review', unresolved: 7,
+    result: { conflict: 2, calendar_conflicts: 3, blocked: 1, calendar_blocked: 1,
+      calendar_rebound: 1, recurrence_repaired: 2, recurrence_unverified: 1, created: 1 } }));
+  for (const value of ['Reconciliation Needs review', 'Conflicts: 5', 'Blocked items: 2',
+    'Unresolved issues: 7', 'Calendar links restored: 1', 'Recurring tasks repaired: 2',
+    'Unverified recurrences: 1', 'Items created: 1', 'Action required']) {
+    assert.ok(message.includes(value), value);
+  }
+  assert.ok(!message.includes('No action required'));
+});
+
+test('failed and empty summaries do not imply global inbox clearance or successful failure recovery', () => {
+  for (const profile of ['antonio', 'home', 'work']) {
+    const failed = formatReconciliationOutcome(run({ profile, status: 'failed', lastError: 'provider unavailable' }));
+    assert.ok(failed.includes('Reconciliation Failed'));
+    assert.ok(failed.includes('Reason: provider unavailable'));
+    assert.ok(failed.includes('Action required'));
+    assert.ok(!failed.includes('No action required'));
+    const empty = formatReconciliationOutcome(run({ profile, pending: false, status: 'succeeded' }));
+    assert.ok(empty.includes('Conflicts: 0'));
+    assert.ok(empty.includes('Unresolved issues: 0'));
+    assert.ok(empty.includes('No action required for this run.'));
+    assert.ok(!empty.includes('Items already in sync: 0'));
+  }
+});
 
 for (const status of ['failed', 'needs_review']) {
   test(`${status} outcomes keep the incident's retry buttons`, async (t) => {
