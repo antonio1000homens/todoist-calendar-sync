@@ -830,7 +830,7 @@ test("stale Calendar cancellation after Calendar-owned rollover cannot advance t
     id: link.taskId,
     content: day1.summary,
     description: "",
-    project_id: "home-project",
+    project_id: profiles[PROFILE].todoistProjectId,
     due: { date: day1.start.date, string: "every day", is_recurring: true },
   };
   const tasks = new Map([[task.id, task]]);

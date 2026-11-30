@@ -1231,3 +1231,37 @@ for (const shared of [true,false]) {
     assert.ok(state.audits.some(({action}) => ["calendar_recurrence_todoist_rule_unsupported", "calendar_recurrence_identity_unverified"].includes(action)));
   });
 }
+
+
+test("missing Calendar-native recurring mirror retires stale correlation, then fresh snapshot creates exactly one recurring task",async()=>{
+  const master={...futureEvent("stale-series",15,"Birthday"),etag:"master-1",iCalUID:"stale-series@example.test",recurrence:["RRULE:FREQ=YEARLY"],extendedProperties:{shared:{taskId:"missing-task",syncTaskId:"missing-task",syncProfile:"home",humanKey:"keep"}}};
+  const active={...futureEvent("stale-series_20990115",15,"Birthday"),etag:"instance-1",recurringEventId:master.id,originalStartTime:{date:master.start.date},extendedProperties:{shared:{taskId:"missing-task",humanKey:"keep"}}};
+  const state=fakeState(),clients=fakeClients([master]);
+  const deleted=[];const writes=[];const deletedComments=[];
+  const projectId=profiles.home.todoistProjectId;
+  const oldMapping={profile:"home",projectId,taskId:"missing-task",eventId:master.id,seriesId:master.iCalUID,masterEventId:master.id,activeInstanceId:active.id,updatedAt:"2026-11-01T12:00:00Z"};
+  const comment={id:"obsolete-project-comment",project_id:projectId,content:serializeMappingComment(oldMapping,projectId)};
+  const human={id:"human-comment",project_id:projectId,content:"A normal project note"};
+  clients.projectComments.push(comment,human);
+  clients.pair.todoist.listProjectComments=async id=>id===projectId?clients.projectComments.filter(c=>!c.is_deleted):[];
+  clients.pair.todoist.getComment=async id=>{const c=clients.projectComments.find(c=>c.id===id);assert.ok(c);return structuredClone(c);};
+  clients.pair.todoist.deleteComment=async id=>{assert.equal(id,comment.id);comment.is_deleted=true;deletedComments.push(id);};
+  state.purgeDeletedPair=async input=>{deleted.push(input);return true;};
+  clients.pair.calendar.listInstances=async()=>[structuredClone(active)];
+  clients.pair.calendar.getEvent=async id=>structuredClone(id===master.id?master:active);
+  clients.pair.calendar.updateSharedEventPropertiesIfUnchanged=async(id,etag,patch)=>{
+    const event=id===master.id?master:active;assert.equal(event.etag,etag);
+    for(const key of Object.keys(patch))delete event.extendedProperties.shared[key];
+    writes.push(id);event.etag+="x";return structuredClone(event);
+  };
+  // The original project comment is independently read back as soft-deleted.
+  const first=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
+  assert.equal(first.conflicts,0);assert.equal(clients.created,0);assert.equal(deleted.length,1);
+  assert.deepEqual(deleted[0].eventIds,[master.id,active.id]);assert.deepEqual(deletedComments,[comment.id]);assert.equal(human.is_deleted,undefined);assert.deepEqual(writes,[master.id,active.id]);
+  assert.deepEqual(master.extendedProperties.shared,{humanKey:"keep"});assert.deepEqual(active.extendedProperties.shared,{humanKey:"keep"});
+  assert.deepEqual(master.recurrence,["RRULE:FREQ=YEARLY"]);assert.equal(clients.deletedEvents,0);
+  const second=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
+  assert.equal(second.imported,1);assert.equal(clients.created,1);assert.equal(state.mappings.length,1);
+  await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
+  assert.equal(clients.created,1);
+});

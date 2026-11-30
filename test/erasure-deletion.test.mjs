@@ -349,3 +349,12 @@ test("postflight requires absence of mapping comments and retained tombstones",a
   assert.equal(erasureProjectCommentsAbsent(operation,[unrelated,{...unrelated,id:"other",content:"task-1"}]),false,
     "malformed notes that still mention the deleted identity are unacceptable");
 });
+
+
+test("legacy task comment in a persisted erasure plan is skipped without reading or deleting", async () => {
+  const operation={...baseOperation,actionPlan:{...baseOperation.actionPlan,
+    comments:[{id:"legacy-task-comment",kind:"task",digest:fingerprint("legacy") }]}};
+  const result=await executeErasureDeletionStep(operation,{stage:"comments",commentIndex:0,stateIndex:0,startedAt:1},
+    {db:{send:async()=>({})},clients:{todoist:{getComment:async()=>assert.fail("task comment read"),deleteComment:async()=>assert.fail("task comment delete")},calendar:{}},inspectFence:async()=>({leases:[]})});
+  assert.equal(result.progress.commentIndex,1);
+});

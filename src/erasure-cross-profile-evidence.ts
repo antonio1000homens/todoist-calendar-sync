@@ -4,7 +4,7 @@
  * Calendar's taskId index can omit legacy aliases, and DynamoDB scans are not
  * transaction snapshots. No raw task/event/comment content is returned.
  */
-import {buildProjectMappingIndex,LEGACY_TASK_COMMENT_MARKERS,type TodoistCommentRecord} from "./mapping-comments.js";
+import {buildProjectMappingIndex,type TodoistCommentRecord} from "./mapping-comments.js";
 import type {CalendarEvent,Profile,TodoistTask} from "./types.js";
 import {fingerprint} from "../scripts/item-purge-policy.mjs";
 import {calendarProvenanceIsFresh,type VerifiedCalendarProvenance} from "./erasure-calendar-provenance.js";
@@ -19,15 +19,11 @@ type ProviderPair={
   };
   todoist:{
     getTask(taskId:string):Promise<TodoistTask>;
-    listAllProjectCommentsForErasureAudit(snapshotPromise?:Promise<{
-      projectComments?:TodoistCommentRecord[];projectIds?:string[];
-    }|undefined>):Promise<{
+    listAllProjectCommentsForErasureAudit():Promise<{
       projects:Array<{id:string;workspaceId?:number}>;comments:TodoistCommentRecord[];
       complete?:boolean;unavailableProjectCommentCount?:number;
     }>;
-    listAllTaskCommentsForErasureAudit?():Promise<{comments:TodoistCommentRecord[];
-      projectComments?:TodoistCommentRecord[];tasks?:TodoistTask[];projectIds?:string[];fullSyncDateUtc:string}>;
-    listTaskComments(taskId:string):Promise<TodoistCommentRecord[]>;
+    listTodoistInventorySnapshot?():Promise<{tasks?:TodoistTask[];projectIds?:string[];fullSyncDateUtc:string}>;
   };
 };
 type CalendarAuditEvent={calendarId:string;event:CalendarEvent};
@@ -71,11 +67,9 @@ export interface CrossProfileErasureEvidence {
     eventReadConflicts:number;eventsMissingEtag:number;
     projectInventoryCount:number;projectInventoryFingerprint:string;
     projectCommentInventoryComplete:boolean;unavailableProjectCommentCount:number;
-    projectCommentsRead:number;relatedProjectComments:number;taskCommentsRead:number;relatedLegacyComments:number;
-    taskCommentReadFailures:number;
-    taskCommentInventoryCount:number;taskCommentInventoryMatches:number;taskCommentInventoryFingerprint:string;
-    taskCommentInventoryComplete:boolean;taskCommentInventoryFresh:boolean;
-    taskCommentInventorySnapshotAt:string|null;taskCommentReadConflicts:number;
+    projectCommentsRead:number;relatedProjectComments:number;
+    taskInventoryComplete:boolean;taskInventoryFresh:boolean;
+    taskInventorySnapshotAt:string|null;
     calendarInventoryFingerprint:string;commentInventoryFingerprint:string;
     taskInventoryFingerprint:string;
     evidenceFingerprint:string;
@@ -157,16 +151,9 @@ function boundIds(set:Set<string>,overflow:{count:number}):void {
   overflow.count+=set.size-retained.length;
   set.clear();for(const id of retained)set.add(id);
 }
-function commentEventIds(comment:TodoistCommentRecord):string[] {
-  const content=String(comment.content||"");
-  const line=content.split(/\r?\n/).find(item=>item.startsWith("calendarEventId="));
-  const value=line?.slice("calendarEventId=".length);
-  return validId(value)?[value]:[];
-}
-
 /**
  * Follow exact task/event identity references across a completed strong scan,
- * all profile project/task comments and direct provider reads. Every profile
+ * all profile project comments and direct provider reads. Every profile
  * reader must use that profile's own credentials and calendar/project IDs.
  */
 export async function observeCrossProfileErasureEvidence(input:{
@@ -201,9 +188,8 @@ export async function observeCrossProfileErasureEvidence(input:{
   const projectCommentInventoryComplete={} as Record<Profile,boolean>;
   const unavailableProjectCommentCounts={} as Record<Profile,number>;
   const taskInventories={} as Record<Profile,Map<string,TodoistTask>>;
-  const taskCommentInventories={} as Record<Profile,Map<string,TodoistCommentRecord>>;
-  const taskCommentInventoryComplete={} as Record<Profile,boolean>;
-  const taskCommentInventorySnapshotAt={} as Record<Profile,string|null>;
+  const taskInventoryComplete={} as Record<Profile,boolean>;
+  const taskInventorySnapshotAt={} as Record<Profile,string|null>;
   const calendarById={} as Record<Profile,Map<string,CalendarAuditEvent>>;
   const calendarByProviderId={} as Record<Profile,Map<string,CalendarAuditEvent[]>>;
   const calendarByTask={} as Record<Profile,Map<string,CalendarAuditEvent[]>>;
@@ -225,14 +211,11 @@ export async function observeCrossProfileErasureEvidence(input:{
   const matchedComments=new Map<string,Set<string>>();
   const commentInventoryDigests={} as Record<Profile,Set<string>>;
   const matchedState=new Map<string,Record<string,unknown>>();
-  const unparsedTaskComments=new Set<string>();
-  const processedTaskReads=new Set<string>(),processedTags=new Set<string>(),processedTaskComments=new Set<string>();
+  const processedTaskReads=new Set<string>(),processedTags=new Set<string>();
   const processedEventReads=new Set<string>(),processedInstances=new Set<string>();
   let provider404s=0,provider410s=0,passes=0;
   const malformedComments=new Set<string>();
   const taskReadConflicts=new Set<string>(),eventReadConflicts=new Set<string>(),missingEtags=new Set<string>();
-  const taskCommentReadConflicts=new Set<string>();
-  const taskCommentReadFailures=new Set<string>();
   const recordCalendarEvent=(profile:Profile,item:CalendarAuditEvent)=>{
     const {calendarId,event}=item;
     if(!validCalendarId(calendarId)||!event||!validId(event.id))
@@ -258,15 +241,14 @@ export async function observeCrossProfileErasureEvidence(input:{
   // available. This audit needs all three inventories, but serially fetching
   // them can consume the guarded-inspection deadline before the last profile
   // is read. The evidence requirements remain unchanged and fail closed.
-  const taskCommentSnapshots=new Map<Profile,Promise<{
-    comments:TodoistCommentRecord[];projectComments?:TodoistCommentRecord[];tasks?:TodoistTask[];
-    projectIds?:string[];fullSyncDateUtc:string;
+  const taskSnapshots=new Map<Profile,Promise<{
+    tasks?:TodoistTask[];projectIds?:string[];fullSyncDateUtc:string;
   }|undefined>>();
   await Promise.all(PROFILES.map(async profile=>{
     const reader=await input.readerForProfile(profile);
     profileReaders[profile]=reader;
-    const audit=reader.todoist.listAllTaskCommentsForErasureAudit;
-    taskCommentSnapshots.set(profile,audit?audit.call(reader.todoist):Promise.resolve(undefined));
+    const audit=reader.todoist.listTodoistInventorySnapshot;
+    taskSnapshots.set(profile,audit?audit.call(reader.todoist):Promise.resolve(undefined));
   }));
   for(const profile of PROFILES) {
     const calendarReader=profileReaders[profile].calendar;
@@ -335,11 +317,11 @@ export async function observeCrossProfileErasureEvidence(input:{
         directIdCount:all.filter(calendar=>!listed.some(item=>item.id===calendar.id)).length,
         unregisteredListedCount,inaccessibleCount,accessRoleConflicts};
     })();
-    const taskCommentsPromise=taskCommentSnapshots.get(profile)!;
-    const [projectAudit,calendarAudit,taskComments]=await Promise.all([
-      profileReaders[profile].todoist.listAllProjectCommentsForErasureAudit(taskCommentsPromise),
+    const taskSnapshotPromise=taskSnapshots.get(profile)!;
+    const [projectAudit,calendarAudit,taskSnapshot]=await Promise.all([
+      profileReaders[profile].todoist.listAllProjectCommentsForErasureAudit(),
       calendarInventoryPromise,
-      taskCommentsPromise,
+      taskSnapshotPromise,
     ]);
     if(!projectAudit||!Array.isArray(projectAudit.projects)||!Array.isArray(projectAudit.comments))
       throw new Error("Todoist project/comment audit returned an invalid inventory");
@@ -354,34 +336,24 @@ export async function observeCrossProfileErasureEvidence(input:{
     const projectIds=projectAudit.projects.map(project=>project.id);
     if(new Set(projectIds).size!==projectIds.length)
       throw new Error("Todoist project inventory contains duplicate project identities");
-    projects[profile]=projectAudit.comments;
+    projects[profile]=projectAudit.comments.filter(comment=>!comment.task_id&&!comment.is_deleted);
     projectInventoryCounts[profile]=projectIds.length;
     projectInventoryFingerprints[profile]=fingerprint(projectAudit.projects);
     projectCommentInventoryComplete[profile]=projectAudit.complete!==false;
     unavailableProjectCommentCounts[profile]=projectAudit.unavailableProjectCommentCount||0;
-    if(!Array.isArray(taskComments?.tasks))
+    if(!Array.isArray(taskSnapshot?.tasks))
       throw new Error("Todoist full sync task inventory is unavailable");
     taskInventories[profile]=new Map();
-    for(const task of taskComments.tasks) {
+    for(const task of taskSnapshot.tasks) {
       if(!task||!validId(task.id))throw new Error("Todoist audit inventory contains an invalid task");
       const previous=taskInventories[profile].get(task.id);
       if(previous&&JSON.stringify(previous)!==JSON.stringify(task))
         throw new Error("Todoist task changed during audit inventory");
       taskInventories[profile].set(task.id,task);
     }
-    taskCommentInventories[profile]=new Map();
-    const taskCommentRows=taskComments?.comments;
-    taskCommentInventorySnapshotAt[profile]=typeof taskComments?.fullSyncDateUtc==="string"
-      &&Number.isFinite(Date.parse(taskComments.fullSyncDateUtc))?taskComments.fullSyncDateUtc:null;
-    taskCommentInventoryComplete[profile]=Array.isArray(taskCommentRows)&&taskCommentInventorySnapshotAt[profile]!==null;
-    for(const comment of taskCommentRows||[]) {
-      if(!comment||!validId(comment.id)||!validId(comment.task_id)||typeof comment.content!=="string")
-        throw new Error("Todoist full task-comment inventory contains an invalid note");
-      const previous=taskCommentInventories[profile].get(comment.id);
-      if(previous&&JSON.stringify(previous)!==JSON.stringify(comment))
-        throw new Error("Todoist task comment changed during full inventory");
-      taskCommentInventories[profile].set(comment.id,comment);
-    }
+    taskInventorySnapshotAt[profile]=typeof taskSnapshot?.fullSyncDateUtc==="string"
+      &&Number.isFinite(Date.parse(taskSnapshot.fullSyncDateUtc))?taskSnapshot.fullSyncDateUtc:null;
+    taskInventoryComplete[profile]=taskInventorySnapshotAt[profile]!==null;
     calendarById[profile]=new Map();calendarByProviderId[profile]=new Map();calendarByTask[profile]=new Map();
     calendarByParent[profile]=new Map();calendarByHistoryMaster[profile]=new Map();calendarBySeries[profile]=new Map();
     calendarIdsByProfile[profile]=new Set(calendarAudit.descriptors.map(calendar=>calendar.id));
@@ -401,8 +373,6 @@ export async function observeCrossProfileErasureEvidence(input:{
     projectIndexes[profile]=buildProjectMappingIndex(projects[profile]);
     commentInventoryDigests[profile]=new Set(projects[profile].map(comment=>
       "project:"+fingerprint([comment.id,comment.content||""])));
-    for(const comment of taskCommentInventories[profile].values())commentInventoryDigests[profile].add(
-      "task:"+fingerprint([comment.id,comment.task_id,comment.content||"",comment.is_deleted===true]));
     stats[profile]={taskReadsFound:0,task404Responses:0,tagQueries:0,taggedEvents:0,
       todoistTaskInventoryCount:taskInventories[profile].size,taskInventoryMatches:0,taskReadConflicts:0,
       directEventReadsFound:0,cancelledDirectEventReads:0,event404Responses:0,
@@ -427,15 +397,10 @@ export async function observeCrossProfileErasureEvidence(input:{
       projectCommentInventoryComplete:projectCommentInventoryComplete[profile],
       unavailableProjectCommentCount:unavailableProjectCommentCounts[profile],
       projectCommentsRead:projects[profile].length,relatedProjectComments:0,
-      taskCommentsRead:0,relatedLegacyComments:0,calendarInventoryFingerprint:"",
-      taskCommentReadFailures:0,
-      taskCommentInventoryCount:taskCommentInventories[profile].size,taskCommentInventoryMatches:0,
-      taskCommentInventoryComplete:taskCommentInventoryComplete[profile],
-      taskCommentInventoryFresh:false,
-      taskCommentInventorySnapshotAt:taskCommentInventorySnapshotAt[profile],
-      taskCommentInventoryFingerprint:fingerprint([...taskCommentInventories[profile].values()]
-        .map(comment=>[comment.id,comment.task_id,fingerprint([comment.content||"",comment.is_deleted===true])])
-        .sort(([left],[right])=>String(left).localeCompare(String(right)))),taskCommentReadConflicts:0,
+      calendarInventoryFingerprint:"",
+      taskInventoryComplete:taskInventoryComplete[profile],
+      taskInventoryFresh:false,
+      taskInventorySnapshotAt:taskInventorySnapshotAt[profile],
       commentInventoryFingerprint:"",taskInventoryFingerprint:"",evidenceFingerprint:""};
     matchedComments.set(profile,new Set<string>());
   }
@@ -480,20 +445,6 @@ export async function observeCrossProfileErasureEvidence(input:{
         const marker="malformed:"+item.comment.id+":"+fingerprint(item.comment.content||"");
         malformedComments.add(profile+"/"+marker);
         matched.add(marker);
-      }
-      for(const comment of taskCommentInventories[profile].values()) {
-        const content=String(comment.content||"");
-        if(!taskIds.has(comment.task_id||"")&&!([...taskIds,...eventIds].some(id=>content.includes(id))))continue;
-        const marker="task:"+comment.id+":"+fingerprint(content);
-        matched.add(marker);
-        if(add(taskIds,comment.task_id))changed=true;
-        if(LEGACY_TASK_COMMENT_MARKERS.has(content.split(/\r?\n/)[0]||"")) {
-          const ids=commentEventIds(comment);
-          if(ids.length===0)malformedComments.add(profile+"/task-malformed/"+marker);
-          for(const eventId of ids)if(addEventId(eventId,"task-comment"))changed=true;
-        } else if([...taskIds,...eventIds].some(id=>content.includes(id))) {
-          unparsedTaskComments.add(profile+"/task-unparsed/"+marker);
-        }
       }
     }
     for(const profile of PROFILES)for(const taskId of taskIds) {
@@ -557,39 +508,6 @@ export async function observeCrossProfileErasureEvidence(input:{
               if(statusOf(error)!==404)throw error;
               stats[profile].task404Responses++;provider404s++;
             }
-          }
-        }
-        if(!processedTaskComments.has(taskKey)) {
-          processedTaskComments.add(taskKey);
-          let comments:TodoistCommentRecord[];
-          try {comments=await profileReaders[profile].todoist.listTaskComments(taskId);}
-          catch(error) {
-            if(statusOf(error)!==404)throw error;
-            taskCommentReadFailures.add(taskKey);stats[profile].taskCommentReadFailures++;provider404s++;
-            continue;
-          }
-          stats[profile].taskCommentsRead+=comments.length;
-          for(const comment of comments)commentInventoryDigests[profile].add(
-            "task:"+fingerprint([taskId,comment.id,comment.content||""]));
-          const matched=matchedComments.get(profile)!;
-          for(const comment of comments) {
-            const content=String(comment.content||"");
-            if(LEGACY_TASK_COMMENT_MARKERS.has(content.split(/\r?\n/)[0]||"")) {
-              for(const eventId of commentEventIds(comment))if(addEventId(eventId,"task-comment-read"))changed=true;
-              matched.add("task:"+comment.id+":"+fingerprint(content));
-            } else if([...taskIds,...eventIds].some(id=>content.includes(id))) {
-              const marker="task-unparsed:"+comment.id+":"+fingerprint(content);
-              matched.add(marker);unparsedTaskComments.add(profile+"/"+marker);
-            }
-          }
-          if(taskCommentInventoryComplete[profile]) {
-            const snapshot=[...taskCommentInventories[profile].values()].filter(comment=>comment.task_id===taskId&&!comment.is_deleted);
-            const direct=new Map(comments.map(comment=>[comment.id,comment]));
-            if(snapshot.some(comment=>direct.get(comment.id)?.content!==comment.content)
-              ||comments.some(comment=>taskCommentInventories[profile].get(comment.id)?.task_id!==taskId
-                ||taskCommentInventories[profile].get(comment.id)?.content!==comment.content))
-              taskCommentReadConflicts.add(taskKey);
-            stats[profile].taskCommentInventoryMatches+=snapshot.length;
           }
         }
         const tagKey=profile+"/"+taskId;
@@ -753,13 +671,11 @@ export async function observeCrossProfileErasureEvidence(input:{
   for(const profile of PROFILES) {
     const comments=[...matchedComments.get(profile)!].sort();
     stats[profile].relatedProjectComments=comments.filter(value=>value.startsWith("project:")||value.startsWith("malformed:")).length;
-    stats[profile].relatedLegacyComments=comments.filter(value=>value.startsWith("task:")).length;
     stats[profile].taskInventoryMatches=taskInventoryMatchIds[profile].size;
     stats[profile].taskReadConflicts=[...taskReadConflicts].filter(key=>key.startsWith(profile+"/")).length;
-    stats[profile].taskCommentReadConflicts=[...taskCommentReadConflicts].filter(key=>key.startsWith(profile+"/")).length;
-    const snapshotAt=taskCommentInventorySnapshotAt[profile];
+    const snapshotAt=taskInventorySnapshotAt[profile];
     const snapshotAge=snapshotAt===null?Infinity:now-Date.parse(snapshotAt);
-    stats[profile].taskCommentInventoryFresh=taskCommentInventoryComplete[profile]
+    stats[profile].taskInventoryFresh=taskInventoryComplete[profile]
       &&snapshotAge<=5*60_000&&snapshotAge>=-60_000;
     stats[profile].eventReadConflicts=[...eventReadConflicts].filter(key=>key.startsWith(profile+"/")).length;
     stats[profile].eventsMissingEtag=[...missingEtags].filter(key=>key.startsWith(profile+"/")).length;
@@ -775,8 +691,7 @@ export async function observeCrossProfileErasureEvidence(input:{
         String(leftCalendar).localeCompare(String(rightCalendar))||String(leftEvent).localeCompare(String(rightEvent))));
     stats[profile].commentInventoryFingerprint=fingerprint([...commentInventoryDigests[profile]].sort());
     stats[profile].evidenceFingerprint=fingerprint({
-      comments,taskCommentsRead:stats[profile].taskCommentsRead,
-      taskCommentReadFailures:stats[profile].taskCommentReadFailures,
+      comments,
       projectInventoryCount:stats[profile].projectInventoryCount,
       projectInventoryFingerprint:stats[profile].projectInventoryFingerprint,
       projectCommentInventoryComplete:stats[profile].projectCommentInventoryComplete,
@@ -807,19 +722,14 @@ export async function observeCrossProfileErasureEvidence(input:{
       todoistTaskInventoryCount:stats[profile].todoistTaskInventoryCount,
       taskInventoryMatches:stats[profile].taskInventoryMatches,
       taskInventoryFingerprint:stats[profile].taskInventoryFingerprint,
-      taskCommentInventoryCount:stats[profile].taskCommentInventoryCount,
-      taskCommentInventoryMatches:stats[profile].taskCommentInventoryMatches,
-      taskCommentInventoryFingerprint:stats[profile].taskCommentInventoryFingerprint,
-      taskCommentInventoryComplete:stats[profile].taskCommentInventoryComplete,
-      taskCommentInventoryFresh:stats[profile].taskCommentInventoryFresh,
-      taskCommentReadConflicts:stats[profile].taskCommentReadConflicts,
+      taskInventoryComplete:stats[profile].taskInventoryComplete,
+      taskInventoryFresh:stats[profile].taskInventoryFresh,
     });
   }
   const closureComplete=!changed&&passes<=MAX_PASSES&&overflow.count===0
     &&taskReadConflicts.size===0&&eventReadConflicts.size===0&&missingEtags.size===0
-    &&taskCommentReadConflicts.size===0&&taskCommentReadFailures.size===0
     &&PROFILES.every(profile=>projectCommentInventoryComplete[profile]);
-  const fullTaskCommentInventoryComplete=PROFILES.every(profile=>stats[profile].taskCommentInventoryFresh);
+  const fullTaskInventoryComplete=PROFILES.every(profile=>stats[profile].taskInventoryFresh);
   const fullCalendarInventoryComplete=PROFILES.every(profile=>calendarInventoryCompleteByProfile[profile]);
   const allProfilesQueried=PROFILES.every(profile=>Boolean(profileReaders[profile]));
   // Signed, independently reviewed ACL registry + fresh provider inventory are
@@ -828,7 +738,7 @@ export async function observeCrossProfileErasureEvidence(input:{
     &&eventReadConflicts.size===0&&missingEtags.size===0&&provider410s===0
     &&PROFILES.every(profile=>calendarProvenanceCompleteByProfile[profile]);
   const knownIdentitiesAbsentFromCurrentProviders=allAccessibleCalendarCoverageProven
-    &&closureComplete&&allProfilesQueried&&fullTaskCommentInventoryComplete
+    &&closureComplete&&allProfilesQueried&&fullTaskInventoryComplete
     &&fullCalendarInventoryComplete&&PROFILES.every(profile=>projectCommentInventoryComplete[profile])
     &&provider410s===0&&PROFILES.every(profile=>
     stats[profile].taskReadsFound===0&&stats[profile].taskInventoryMatches===0
@@ -849,20 +759,17 @@ export async function observeCrossProfileErasureEvidence(input:{
     ...(PROFILES.some(profile=>stats[profile].calendarRoleConflictCount>0)
       ?["Calendar ACL roles conflict between signed provenance and CalendarList"]:[]),
     "Unlinked or untagged Calendar events still require explicit identity provenance; title or date matching is not accepted",
-    ...(!fullTaskCommentInventoryComplete?["Todoist full Sync task-comment inventory is missing, incomplete, or older than five minutes for one or more profiles"]:[]),
+    ...(!fullTaskInventoryComplete?["Todoist full Sync task inventory is missing, incomplete, or older than five minutes for one or more profiles"]:[]),
     ...(!PROFILES.every(profile=>projectCommentInventoryComplete[profile])
       ?["One or more Todoist project comment inventories were unavailable during the audit"]:[]),
     "Provider 404/410 responses are observations, not proof of identity absence",
-    "Project/task comment results and provider reads can change; direct ETag and action-time rechecks remain required",
+    "Project comment results and provider reads can change; direct ETag and action-time rechecks remain required",
     "A strongly consistent paginated table scan is not a transactionally consistent table snapshot",
     "Writer fence, lease drain, historical Lambda versions and cross-account invoke paths need independent action-time verification",
     "Cross-profile observations never constitute a complete atomic release manifest or operator authorization",
     ...(malformedComments.size?["Malformed mapping comments mention one or more candidate identities"]:[]),
-    ...(unparsedTaskComments.size?["Unparsed task comments mention one or more candidate identities"]:[]),
     ...(taskReadConflicts.size?["Todoist direct reads disagreed with the complete active-task inventories"]:[]),
     ...(eventReadConflicts.size?["Calendar direct reads disagreed with the complete unfiltered inventories"]:[]),
-    ...(taskCommentReadConflicts.size?["Todoist direct task-comment reads disagreed with the full Sync task-comment inventories"]:[]),
-    ...(taskCommentReadFailures.size?["One or more exact Todoist task-comment reads returned 404; comment provenance remains incomplete"]:[]),
     ...(missingEtags.size?["One or more direct Calendar events have no ETag for independent version checks"]:[]),
     ...(provider404s?["Provider 404/410 results alone never establish absence; require complete current inventories"]:[]),
     ...(provider410s?["One or more Calendar direct reads returned 410 and remain inconclusive"]:[]),
@@ -870,12 +777,12 @@ export async function observeCrossProfileErasureEvidence(input:{
     ...(!closureComplete?["Identity reference closure did not converge within its bounded passes"]:[]),
   ];
   const profileEvidence=Object.fromEntries(PROFILES.map(profile=>[profile,stats[profile]])) as CrossProfileErasureEvidence["profiles"];
-  // The snapshot timestamp proves that the task-comment inventory is fresh,
+  // The snapshot timestamp proves that the task inventory is fresh,
   // but each read naturally gets a different timestamp. Keep it in the
   // operator-facing report while excluding it from identity/content hashes so
   // an unchanged inspection remains confirmable on its immediate re-read.
   const fingerprintProfileEvidence=Object.fromEntries(PROFILES.map(profile=>{
-    const {taskCommentInventorySnapshotAt:_snapshotAt,...stableEvidence}=profileEvidence[profile];
+    const {taskInventorySnapshotAt:_snapshotAt,...stableEvidence}=profileEvidence[profile];
     return [profile,stableEvidence];
   }));
   return {
