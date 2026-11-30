@@ -2850,7 +2850,7 @@ export class Synchronizer {
       await verifyCalendarDeltaTaskUnchanged(todoist, task);
     }
     const nextTask = await todoist.upsertTask(toTodoistTask(event), task?.id, calendarReplaySourceIds(event));
-    const knownCommentId = mapping?.projectCommentId || mapping?.commentId;
+    const knownCommentId = mapping?.projectCommentId;
     const existingComment = knownCommentId ? { id: knownCommentId } : await todoist.findComment(nextTask.id, event.id);
     const projectId = nextTask.project_id || mapping?.projectId || profiles[delivery.profile].todoistProjectId;
     const draftMapping: Mapping = {
@@ -2865,10 +2865,7 @@ export class Synchronizer {
       updatedAt: new Date().toISOString(),
     };
     const comment = await todoist.upsertComment(nextTask.id, taskComment(event), existingComment?.id, draftMapping);
-    const referenceMapping = existingComment?.id && !draftMapping.projectCommentId && !draftMapping.commentId
-      ? { ...draftMapping, commentId: existingComment.id }
-      : draftMapping;
-    const nextMapping = attachProjectCommentReference(referenceMapping, projectId, comment.id);
+    const nextMapping = attachProjectCommentReference(draftMapping, projectId, comment.id);
     await this.persistProviderMapping(nextMapping);
     await this.state.recordMutation(delivery.profile);
     await this.state.audit(delivery.profile, task ? "calendar_updated_task" : "calendar_created_task", { eventId: event.id, taskId: nextTask.id });
@@ -5507,8 +5504,6 @@ export class Synchronizer {
         taskId: task.id,
         projectId: task.project_id || mapping?.projectId,
         projectCommentId: mapping?.projectCommentId,
-        taskCommentId: mapping?.taskCommentId,
-        commentId: mapping?.commentId,
         mappingRevision: mapping?.mappingRevision,
         recurrenceId: existingEvent.recurringEventId,
         seriesId: preservedCalendarMapping ? preservedCalendarMapping.seriesId : todoistRecurring ? task.id : undefined,
@@ -5732,8 +5727,6 @@ export class Synchronizer {
       taskId: task.id,
       projectId: task.project_id || mapping?.projectId,
       projectCommentId: mapping?.projectCommentId,
-      taskCommentId: mapping?.taskCommentId,
-      commentId: mapping?.commentId,
       mappingRevision: mapping?.mappingRevision,
       recurrenceId: verifiedStored.recurringEventId,
       seriesId: todoistRecurring ? task.id : undefined,

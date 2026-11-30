@@ -1,7 +1,7 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileForTodoistProject, profiles, todoistProjectForToken } from "./config.js";
-import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, LEGACY_TASK_COMMENT_MARKERS, type TodoistCommentRecord } from "./mapping-comments.js";
+import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
 import { CalendarCorrelationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import type { CalendarEvent, GoogleCredentials, Mapping, Profile, TodoistTask } from "./types.js";
@@ -1773,16 +1773,6 @@ export class Todoist {
     return this.createProjectComment(projectId, content);
   }
 
-  async findLegacyTaskComment(taskId: string, eventId: string): Promise<TodoistCommentRecord | undefined> {
-    const comments = await this.listTaskComments(taskId);
-    return comments.find((comment) => {
-      const lines = String(comment.content || "").split(/\r?\n/);
-      return LEGACY_TASK_COMMENT_MARKERS.has(lines[0])
-        && lines.includes(`calendarEventId=${eventId}`)
-        && (!comment.task_id || comment.task_id === taskId);
-    });
-  }
-
   private legacyCommentFields(content: string): { eventId: string; calendarUrl?: string } {
     const eventId = content.match(/(?:^|\n)calendarEventId=([^\n\r]+)/)?.[1]?.trim();
     const calendarUrl = content.match(/(?:^|\n)calendarUrl=([^\n\r]*)/)?.[1]?.trim();
@@ -1792,8 +1782,7 @@ export class Todoist {
 
   /**
    * Compatibility surface used by existing synchronizer paths. Despite the
-   * historical name this now writes only project comments. Existing task
-   * comments are migration fallback evidence and are never updated here.
+   * historical name this writes only project comments.
    */
   async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string): Promise<{ id: string }> {
     const projectId = todoistProjectForToken(this.token);
@@ -1841,8 +1830,7 @@ export class Todoist {
   }
 
   /**
-   * Project comments are authoritative for provider-side discovery. Legacy
-   * task comments are queried only when no v1 project mapping exists.
+   * Project comments are the only comment source for provider-side discovery.
    */
   async findComment(taskId: string, eventId: string): Promise<{ id: string } | undefined> {
     const projectId = todoistProjectForToken(this.token);
@@ -1851,8 +1839,7 @@ export class Todoist {
       const projectComment = findProjectMappingComment(index, { taskId, eventId });
       if (projectComment) return { id: projectComment.comment.id };
     }
-    const legacy = await this.findLegacyTaskComment(taskId, eventId);
-    return legacy ? { id: legacy.id } : undefined;
+    return undefined;
   }
 
   async getComment(commentId: string): Promise<TodoistCommentRecord> {
