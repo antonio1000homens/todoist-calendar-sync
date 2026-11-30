@@ -400,6 +400,44 @@ test("project comments that return 404 are counted and keep the audit incomplete
     const audit=await new Todoist("test-token").listAllProjectCommentsForErasureAudit();
     assert.equal(audit.complete,false);
     assert.equal(audit.unavailableProjectCommentCount,1);
+    assert.deepEqual(audit.comments,[]);
+  } finally {globalThis.fetch=previous;}
+});
+
+test("Todoist all-task inventory is unfiltered, paginated and rejects cursor loops",async()=>{
+  const previous=globalThis.fetch,calls=[];
+  globalThis.fetch=async raw=>{
+    const url=new URL(String(raw));
+    assert.equal(url.origin,"https://api.todoist.com");
+    calls.push(url);
+    return url.searchParams.has("cursor")
+      ?new Response(JSON.stringify({results:[{id:"task-page-two",content:"private"}]}))
+      :new Response(JSON.stringify({results:[{id:"task-page-one",content:"private"}],next_cursor:"page-two"}));
+  };
+  try {
+    const tasks=await new Todoist("test-token").listAllTasksForErasureAudit();
+    assert.deepEqual(tasks.map(task=>task.id),["task-page-one","task-page-two"]);
+    assert.equal(calls.length,2);
+    assert.equal(calls[0].searchParams.has("project_id"),false);
+    assert.equal(calls[1].searchParams.get("cursor"),"page-two");
+  } finally { globalThis.fetch=previous; }
+});
+
+test("Todoist inventory never requests or returns task comments and rejects partial sync",async()=>{
+  const previous=globalThis.fetch,calls=[];
+  globalThis.fetch=async(raw,init)=>{
+    const url=new URL(String(raw));calls.push({url,init});
+    return new Response(JSON.stringify({full_sync:true,sync_token:"opaque-sync-token",
+      full_sync_date_utc:new Date().toISOString(),items:[{id:"task-one",project_id:"project-one",content:"task one"}],projects:[{id:"project-one"}],project_notes:[
+        {id:"project-note-one",project_id:"project-one",content:"calendarEventId=project-event"},
+      ],notes:[
+      {id:"note-one",item_id:"task-one",content:"todoist-calendar-sync\ncalendarEventId=event-one",is_deleted:false},
+      {id:"note-two",item_id:"task-two",content:"old mapping",is_deleted:true},
+    ]}));
+  };
+  try {
+    const todoist=new Todoist("test-token");
+    const audit=await todoist.listTodoistInventorySnapshot();
     assert.equal(audit.comments,undefined);
     assert.deepEqual(audit.tasks,[{id:"task-one",project_id:"project-one",content:"task one"}]);
     assert.deepEqual(audit.projectIds,["project-one"]);
