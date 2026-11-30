@@ -7,8 +7,6 @@ export const DELETION_TOMBSTONE_COMMENT_MARKER = "todoist-calendar-sync:deleted:
 /** Cover the four-day FIFO source queue plus its 14-day FIFO DLQ retention. */
 export const PROJECT_DELETION_TOMBSTONE_RETENTION_MS = 18 * 24 * 60 * 60 * 1000;
 export const LEGACY_MAPPING_COMMENT_MARKER = "gcp-app2-sync:mapping:v1";
-/** Historical task-comment identities are accepted only for migration/cleanup. */
-export const LEGACY_TASK_COMMENT_MARKERS = new Set<string>(["gcp-app2-sync", "todoist-calendar-sync"]);
 const ACCEPTED_MAPPING_COMMENT_MARKERS = new Set([MAPPING_COMMENT_MARKER, LEGACY_MAPPING_COMMENT_MARKER_V1, LEGACY_MAPPING_COMMENT_MARKER]);
 const VALID_PROFILES = new Set<Profile>(["home", "antonio", "work"]);
 

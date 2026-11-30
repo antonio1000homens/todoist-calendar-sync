@@ -5,7 +5,7 @@ import { GetCommand, ScanCommand, type DynamoDBDocumentClient } from "@aws-sdk/l
 import { documentClient, pacingDelayMs, scanPageItemLimit } from "./dynamodb-capacity.js";
 import { profiles } from "./config.js";
 import { defaultProviderClientFactory } from "./mutation-budget.js";
-import { activeProjectDeletionTombstone, buildProjectMappingIndex, LEGACY_TASK_COMMENT_MARKERS,
+import { activeProjectDeletionTombstone, buildProjectMappingIndex,
   parseDeletionTombstoneComment } from "./mapping-comments.js";
 import { inspectErasureFence } from "./erasure-protocol.js";
 import { ERASURE_BACKUP_RETENTION_NOTICE, erasurePreviewFingerprint, type ErasureOperation } from "./erasure-executor.js";
@@ -159,7 +159,7 @@ async function scanAll(db: Pick<DynamoDBDocumentClient, "send">, dependencies: D
 }
 
 function providerBlockers(data: {
-  task: any; event: any; linked: any; comments: any[]; legacy: any[]; malformed: any[];
+  task: any; event: any; linked: any; comments: any[]; malformed: any[];
 }, target: PurgeTarget, deleteCalendar: boolean): string[] {
   const blockers: string[] = [];
   if (data.task && (typeof data.task.id !== "string" || data.task.id !== target.taskId))
@@ -181,7 +181,6 @@ function providerBlockers(data: {
     || (target.eventId !== undefined && item.eventId !== target.eventId) || item.seriesId))
     blockers.push("Project mapping comment belongs to another item or recurrence");
   if (data.malformed.length) blockers.push("Unparseable mapping comments contain the selected identity");
-  if (data.legacy.some(item => !target.eventId || item.eventId !== target.eventId)) blockers.push("Legacy task comments refer to another or unknown Calendar event");
   return blockers;
 }
 
@@ -237,18 +236,11 @@ export async function buildErasurePreview(input: ErasurePreviewRequest, dependen
     previewBlockers.push("No exact Todoist project mapping comment is available to hold the bounded deletion tombstone");
   const malformed = indexed.malformed.filter(item => item.comment.content?.includes(target.taskId)
     || (target.eventId && item.comment.content?.includes(target.eventId)));
-  // Task-scoped comments may outlive a task. Inventory them even when the
-  // task itself is already absent, so deletion can prove no breadcrumb remains.
-  const taskComments = await providerClients.todoist.listTaskComments(target.taskId);
-  const legacy: Array<{ id: string; eventId?: string; digest: string }> = taskComments
-    .filter(comment => LEGACY_TASK_COMMENT_MARKERS.has(String(comment.content || "").split(/\r?\n/)[0]))
-    .map(comment => ({ id: comment.id, digest: fingerprint(comment.content), eventId: String(comment.content || "").split(/\r?\n/)
-      .find(line => line.startsWith("calendarEventId="))?.slice("calendarEventId=".length) }));
   const providerData = {
     task, event, linked,
     comments: relevant.map(item => ({ id: item.comment.id, contentDigest: fingerprint(item.comment.content),
       profile: item.payload.profile, taskId: item.payload.taskId, eventId: item.payload.eventId, seriesId: item.payload.seriesId })),
-    legacy, malformed: malformed.map(item => ({ id: item.comment.id, error: item.error })),
+    malformed: malformed.map(item => ({ id: item.comment.id, error: item.error })),
   };
   const blockers = [...new Set([...previewBlockers, ...plan.blockers,
     ...providerBlockers(providerData, target, input.deleteCalendar)])].sort();
@@ -435,7 +427,6 @@ export async function buildErasurePreview(input: ErasurePreviewRequest, dependen
       ?{scrubCompletedDeliveryIdentityRefsAfterTombstone:true}:{}),
     comments: [
       ...relevant.map(item => ({ id: item.comment.id, kind: "project" as const, digest: fingerprint(item.comment.content) })),
-      ...legacy.map(item => ({ id: item.id, kind: "task" as const, digest: item.digest })),
     ].sort((a,b)=>a.id.localeCompare(b.id)) };
   const operationPreview = { operationId, profile: target.profile, target: { ...target, deleteCalendar: input.deleteCalendar },
     selectedActions, inventory, providerSnapshotFingerprint, actionPlan };

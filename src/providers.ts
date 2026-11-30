@@ -19,7 +19,7 @@ type TodoistInventoryScope = {
   exactTasks: Map<string, Promise<TodoistTask>>;
   mappingIndexes: Map<string, Promise<ReturnType<typeof buildProjectMappingIndex>>>;
   timeZones: Map<string, Promise<string>>;
-  snapshots: Map<string, Promise<Awaited<ReturnType<Todoist["listAllTaskCommentsForErasureAudit"]>> | undefined>>;
+  snapshots: Map<string, Promise<Awaited<ReturnType<Todoist["listTodoistInventorySnapshot"]>> | undefined>>;
   exactStateReads: Map<string, Promise<unknown>>;
 };
 const todoistInventoryScope = new AsyncLocalStorage<TodoistInventoryScope>();
@@ -1289,21 +1289,21 @@ export class Todoist {
     return this.readTasks(undefined);
   }
 
-  /** Complete active-task and comment inventory from one Todoist full Sync snapshot. */
-  async listAllTaskCommentsForErasureAudit(): Promise<{
-    comments:TodoistCommentRecord[];projectComments:TodoistCommentRecord[];tasks:TodoistTask[];
+  /** Complete active-task and project inventory without requesting task notes. */
+  async listTodoistInventorySnapshot(): Promise<{
+    tasks:TodoistTask[];
     projectIds:string[];fullSyncDateUtc:string;timeZone?:string;
   }> {
-    // The full snapshot contains items, notes and project_notes. Reusing it
-    // avoids a second paginated task inventory and per-project comment reads.
-    const body=new URLSearchParams({sync_token:"*",resource_types:JSON.stringify(["items","notes","projects","user"])});
-    const snapshot=await this.syncRequest<{full_sync?:unknown;notes?:unknown;project_notes?:unknown;projects?:unknown;items?:unknown;
+    // The Sync notes resource includes individual task comments. Request only
+    // task/project/user data; project comments have their own REST inventory.
+    const body=new URLSearchParams({sync_token:"*",resource_types:JSON.stringify(["items","projects","user"])});
+    const snapshot=await this.syncRequest<{full_sync?:unknown;projects?:unknown;items?:unknown;
       user?:{timezone?:unknown;tz_info?:{timezone?:unknown}};sync_token?:unknown;full_sync_date_utc?:unknown}>(body,MAX_TODOIST_INVENTORY_RESPONSE_BYTES);
     if(snapshot.full_sync!==true||typeof snapshot.sync_token!=="string"||!snapshot.sync_token
-      ||!Array.isArray(snapshot.items)||!Array.isArray(snapshot.notes)||!Array.isArray(snapshot.project_notes)||!Array.isArray(snapshot.projects)
+      ||!Array.isArray(snapshot.items)||!Array.isArray(snapshot.projects)
       ||typeof snapshot.full_sync_date_utc!=="string"
       ||!Number.isFinite(Date.parse(snapshot.full_sync_date_utc)))
-      throw new Error("Todoist task-comment full sync was incomplete");
+      throw new Error("Todoist task inventory full sync was incomplete");
     const tasks=new Map<string,TodoistTask>();
     for(const value of snapshot.items) {
       if(!value||typeof value!=="object")throw new Error("Todoist task full sync returned an invalid item");
@@ -1316,40 +1316,6 @@ export class Todoist {
       tasks.set(task.id,task);
       if(tasks.size>100000)throw new Error("Todoist task full sync exceeded the audit result limit");
     }
-    const comments=new Map<string,TodoistCommentRecord>();
-    for(const value of snapshot.notes) {
-      if(!value||typeof value!=="object")throw new Error("Todoist task-comment full sync returned an invalid note");
-      const note=value as Record<string,unknown>;
-      if(typeof note.id!=="string"||!note.id||typeof note.item_id!=="string"||!note.item_id
-        ||typeof note.content!=="string"||(note.is_deleted!==undefined&&typeof note.is_deleted!=="boolean"))
-        throw new Error("Todoist task-comment full sync returned an unidentified note");
-      const comment:TodoistCommentRecord={id:note.id,task_id:note.item_id,content:note.content,
-        ...(note.is_deleted===undefined?{}:{is_deleted:note.is_deleted}),
-        ...(typeof note.posted_at==="string"?{posted_at:note.posted_at}:{})};
-      const previous=comments.get(comment.id);
-      if(previous&&JSON.stringify(previous)!==JSON.stringify(comment))
-        throw new Error("Todoist task comment changed within its full sync snapshot");
-      comments.set(comment.id,comment);
-      if(comments.size>MAX_ERASURE_AUDIT_COMMENTS)
-        throw new Error("Todoist task-comment full sync exceeded the audit result limit");
-    }
-    const projectComments=new Map<string,TodoistCommentRecord>();
-    for(const value of snapshot.project_notes) {
-      if(!value||typeof value!=="object")throw new Error("Todoist project-comment full sync returned an invalid note");
-      const note=value as Record<string,unknown>;
-      if(typeof note.id!=="string"||!note.id||typeof note.project_id!=="string"||!note.project_id
-        ||typeof note.content!=="string"||(note.is_deleted!==undefined&&typeof note.is_deleted!=="boolean"))
-        throw new Error("Todoist project-comment full sync returned an unidentified note");
-      const comment:TodoistCommentRecord={id:note.id,project_id:note.project_id,content:note.content,
-        ...(note.is_deleted===undefined?{}:{is_deleted:note.is_deleted}),
-        ...(typeof note.posted_at==="string"?{posted_at:note.posted_at}:{})};
-      const previous=projectComments.get(comment.id);
-      if(previous&&JSON.stringify(previous)!==JSON.stringify(comment))
-        throw new Error("Todoist project comment changed within its full sync snapshot");
-      projectComments.set(comment.id,comment);
-      if(projectComments.size>MAX_ERASURE_AUDIT_COMMENTS)
-        throw new Error("Todoist project-comment full sync exceeded the audit result limit");
-    }
     const projectIds=new Set<string>();
     for(const value of snapshot.projects) {
       if(!value||typeof value!=="object"||typeof (value as {id?:unknown}).id!=="string"
@@ -1361,15 +1327,13 @@ export class Todoist {
     }
     if ([...tasks.values()].some(task => typeof task.project_id !== "string" || !projectIds.has(task.project_id)))
       throw new Error("Todoist task full sync omitted exact project scope");
-    if ([...projectComments.values()].some(comment => !comment.project_id || !projectIds.has(comment.project_id)))
-      throw new Error("Todoist project-comment full sync omitted exact project scope");
     const rawTimeZone = snapshot.user?.tz_info?.timezone || snapshot.user?.timezone;
     let timeZone: string | undefined;
     if (typeof rawTimeZone === "string") {
       try { new Intl.DateTimeFormat("en-GB", { timeZone: rawTimeZone }); timeZone = rawTimeZone; }
       catch { /* A missing/invalid metadata field uses the exact user read path. */ }
     }
-    return {comments:[...comments.values()],projectComments:[...projectComments.values()],tasks:[...tasks.values()],
+    return {tasks:[...tasks.values()],
       projectIds:[...projectIds],fullSyncDateUtc:snapshot.full_sync_date_utc,...(timeZone?{timeZone}:{})};
   }
 
@@ -1402,12 +1366,12 @@ export class Todoist {
     throw new Error("Todoist task inventory exceeded the page limit");
   }
 
-  private async operationSnapshot(): Promise<Awaited<ReturnType<Todoist["listAllTaskCommentsForErasureAudit"]>> | undefined> {
+  private async operationSnapshot(): Promise<Awaited<ReturnType<Todoist["listTodoistInventorySnapshot"]>> | undefined> {
     const scope = todoistInventoryScope.getStore();
     if (!scope) return undefined;
     const pending = scope.snapshots.get(this.pacingKey);
     if (pending) return pending;
-    const loading = this.listAllTaskCommentsForErasureAudit().then(snapshot => {
+    const loading = this.listTodoistInventorySnapshot().then(snapshot => {
       const ageMs = Date.now() - Date.parse(snapshot.fullSyncDateUtc);
       if (ageMs < -60_000 || ageMs > 5 * 60_000)
         return undefined;
@@ -1587,9 +1551,6 @@ export class Todoist {
     if (!scope && cached && !refresh) return cached.slice();
     if (refresh) scope?.mappingIndexes.delete(scopeKey);
     const loading = (async () => {
-      const snapshot = scope && !refresh ? await this.operationSnapshot() : undefined;
-      if (snapshot?.projectIds.includes(projectId))
-        return snapshot.projectComments.filter(comment => comment.project_id === projectId);
       return listTodoistCommentPages(async cursor=>{
         const query = new URLSearchParams({ project_id: projectId });
         if (cursor) query.set("cursor", cursor);
@@ -1627,11 +1588,8 @@ export class Todoist {
    * configured sync project would miss provenance left after a project move.
    * Inaccessible archived workspace inventories fail closed.
    */
-  async listAllProjectCommentsForErasureAudit(snapshotPromise?:Promise<{
-    projectComments?:TodoistCommentRecord[];projectIds?:string[];
-  }|undefined>):Promise<TodoistProjectCommentAudit> {
+  async listAllProjectCommentsForErasureAudit():Promise<TodoistProjectCommentAudit> {
     const projects=new Map<string,number|null|undefined>();
-    const activeProjectIds=new Set<string>();
     const addProject=(value:unknown,workspaceId?:number)=>{
       if(!value||typeof value!=="object")throw new Error("Todoist project audit returned an invalid project");
       const project=value as {id?:unknown;workspace_id?:unknown};
@@ -1648,8 +1606,7 @@ export class Todoist {
       if(projects.size>MAX_ERASURE_AUDIT_PROJECTS)
         throw new Error("Todoist project audit exceeded its bounded project inventory");
     };
-    const readPages=async(path:string,resultKey:"results"|"workspace_projects",workspaceId?:number,
-      active=false)=>{
+    const readPages=async(path:string,resultKey:"results"|"workspace_projects",workspaceId?:number)=>{
       const seenCursors=new Set<string>();let cursor:string|undefined;
       for(let pageNumber=0;pageNumber<1000;pageNumber++) {
         const query=new URLSearchParams({limit:"200"});
@@ -1659,7 +1616,6 @@ export class Todoist {
         if(!Array.isArray(items))throw new Error("Todoist project audit returned an invalid page");
         for(const project of items) {
           addProject(project,workspaceId);
-          if(active)activeProjectIds.add((project as {id:string}).id);
         }
         const next=page.next_cursor;
         if(next===undefined||next===null||next==="")return;
@@ -1670,7 +1626,7 @@ export class Todoist {
       throw new Error("Todoist project audit exceeded its page limit");
     };
 
-    await readPages("/projects","results",undefined,true);
+    await readPages("/projects","results");
     await readPages("/projects/archived","results");
     const workspaces=await this.request<unknown>("/workspaces");
     if(!Array.isArray(workspaces))throw new Error("Todoist workspace audit returned an invalid inventory");
@@ -1685,23 +1641,9 @@ export class Todoist {
     for(const workspaceId of workspaceIds)
       await readPages(`/workspaces/${workspaceId}/projects/archived`,"workspace_projects",workspaceId);
 
-    const snapshot=await snapshotPromise;
-    const snapshotProjectIds=new Set(snapshot?.projectIds||[]);
     const comments=new Map<string,TodoistCommentRecord>();
     let complete=true,unavailableProjectCommentCount=0;
     for(const projectId of projects.keys()) {
-      if(activeProjectIds.has(projectId)&&snapshotProjectIds.has(projectId)) {
-        for(const comment of snapshot?.projectComments||[]) {
-          if(comment.project_id!==projectId)continue;
-          const previous=comments.get(comment.id);
-          if(previous&&JSON.stringify(previous)!==JSON.stringify(comment))
-            throw new Error("Todoist project comment changed across project inventories");
-          comments.set(comment.id,comment);
-          if(comments.size>MAX_ERASURE_AUDIT_COMMENTS)
-            throw new Error("Todoist project comment audit exceeded its bounded result limit");
-        }
-        continue;
-      }
       let projectComments:TodoistCommentRecord[];
       try {projectComments=await this.listProjectComments(projectId,true);}
       catch(error) {
@@ -1710,6 +1652,7 @@ export class Todoist {
         continue;
       }
       for(const comment of projectComments) {
+        if(comment.task_id || comment.is_deleted) continue;
         if(comment.project_id!==undefined&&comment.project_id!==projectId)
           throw new Error("Todoist project comment audit returned a comment for another project");
         const normalized={...comment,project_id:projectId};
@@ -1727,14 +1670,6 @@ export class Todoist {
       comments:[...comments.values()],
       complete,unavailableProjectCommentCount,
     };
-  }
-
-  async listTaskComments(taskId: string): Promise<TodoistCommentRecord[]> {
-    return listTodoistCommentPages(async cursor=>{
-      const query = new URLSearchParams({ task_id: taskId });
-      if (cursor) query.set("cursor", cursor);
-      return this.request<{ results?: TodoistCommentRecord[]; next_cursor?: string }>(`?${query}`, {}, true);
-    },"task");
   }
 
   async createProjectComment(projectId: string, content: string): Promise<TodoistCommentRecord> {

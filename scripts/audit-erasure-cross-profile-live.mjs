@@ -275,9 +275,9 @@ export function readOnlyProviderPair(clients,selectedEventId,profile) {
   return Object.freeze({
     calendar,
     todoist:selectReadMethods(clients.todoist,[
-      "getTask","listAllProjectCommentsForErasureAudit","listAllTaskCommentsForErasureAudit",
-      "listAllTasksForErasureAudit","listProjectComments","listTaskComments",
-    ],["listAllTaskCommentsForErasureAudit"]),
+      "getTask","listAllProjectCommentsForErasureAudit","listTodoistInventorySnapshot",
+      "listAllTasksForErasureAudit","listProjectComments",
+    ],["listTodoistInventorySnapshot"]),
   });
 }
 

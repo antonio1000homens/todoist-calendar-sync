@@ -1,5 +1,5 @@
 import { DeleteCommand, GetCommand, UpdateCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
-import { buildProjectMappingIndex, LEGACY_TASK_COMMENT_MARKERS, parseDeletionTombstoneComment,
+import { buildProjectMappingIndex, parseDeletionTombstoneComment,
   type TodoistCommentRecord } from "./mapping-comments.js";
 import { profiles } from "./config.js";
 import { defaultProviderClientFactory } from "./mutation-budget.js";
@@ -34,20 +34,15 @@ function tableName(): string {
 const todoistGone=(error: unknown)=>Number((error as {status?:number})?.status)===404;
 const commentGone=todoistGone;
 
-function validateComment(kind: "project"|"task", content: string, operation: ErasureOperation): void {
+function validateProjectComment(comment: TodoistCommentRecord, operation: ErasureOperation): void {
   const {target,profile}=operation;
-  if(kind==="project") {
-    const index=buildProjectMappingIndex([{id:"candidate",content,project_id:profiles[profile].todoistProjectId}]);
-    const item=index.parsed.find(value=>value.comment.id==="candidate");
-    if(!item || item.payload.profile!==profile || item.payload.projectId!==profiles[profile].todoistProjectId
-      || item.payload.taskId!==target.taskId || item.payload.eventId!==target.eventId || item.payload.seriesId)
-      throw new ErasureGateDriftError();
-  } else {
-    const lines=String(content||"").split(/\r?\n/);
-    const eventId=lines.find(line=>line.startsWith("calendarEventId="))?.slice("calendarEventId=".length);
-    if(!LEGACY_TASK_COMMENT_MARKERS.has(lines[0]) || !target.eventId || eventId!==target.eventId)
-      throw new ErasureGateDriftError();
-  }
+  if (comment.project_id!==profiles[profile].todoistProjectId || comment.task_id)
+    throw new ErasureGateDriftError();
+  const index=buildProjectMappingIndex([comment]);
+  const item=index.parsed.find(value=>value.comment.id===comment.id);
+  if(!item || item.payload.profile!==profile || item.payload.projectId!==profiles[profile].todoistProjectId
+    || item.payload.taskId!==target.taskId || item.payload.eventId!==target.eventId || item.payload.seriesId)
+    throw new ErasureGateDriftError();
 }
 
 /** Receipt scrubbing must remain under the operation-owned exclusive fence.
@@ -92,10 +87,15 @@ export async function executeErasureDeletionStep(operation: ErasureOperation, cu
   if(progress.stage==="comments") {
     const item=plan.comments[progress.commentIndex];
     if(!item) return {progress:{...progress,stage:"todoist"},complete:false};
+    // Old durable plans may include task comments. They are not correlation
+    // evidence and must not be read or deleted, even during resume.
+    if(item.kind!=="project") return {progress:{...progress,commentIndex:progress.commentIndex+1},complete:false};
     try {
       const comment=await clients.todoist.getComment(item.id);
-      if(comment.id!==item.id||typeof comment.content!=="string") throw new ErasureGateDriftError();
-      const marker=item.kind==="project"?parseDeletionTombstoneComment(comment):undefined;
+      if(comment.id!==item.id||typeof comment.content!=="string"||comment.task_id
+        ||comment.project_id!==profiles[operation.profile].todoistProjectId) throw new ErasureGateDriftError();
+      if(comment.is_deleted===true) return {progress:{...progress,commentIndex:progress.commentIndex+1},complete:false};
+      const marker=parseDeletionTombstoneComment(comment);
       if(marker) {
         // Resume an older, already-fenced operation without retaining its
         // previously written tombstone. Never delete an unrelated marker.
@@ -107,7 +107,7 @@ export async function executeErasureDeletionStep(operation: ErasureOperation, cu
           throw new ErasureGateDriftError();
       } else {
         if(fingerprint(comment.content)!==item.digest) throw new ErasureGateDriftError();
-        validateComment(item.kind,comment.content,operation);
+        validateProjectComment(comment,operation);
       }
       // No retained comment or 18-day tombstone: the profile fence supplies
       // in-flight isolation. A 404 on a retry means this exact ID is gone.
