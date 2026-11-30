@@ -7,8 +7,6 @@ export const DELETION_TOMBSTONE_COMMENT_MARKER = "todoist-calendar-sync:deleted:
 /** Cover the four-day FIFO source queue plus its 14-day FIFO DLQ retention. */
 export const PROJECT_DELETION_TOMBSTONE_RETENTION_MS = 18 * 24 * 60 * 60 * 1000;
 export const LEGACY_MAPPING_COMMENT_MARKER = "gcp-app2-sync:mapping:v1";
-/** Historical task-comment identities are accepted only for migration/cleanup. */
-export const LEGACY_TASK_COMMENT_MARKERS = new Set<string>(["gcp-app2-sync", "todoist-calendar-sync"]);
 const ACCEPTED_MAPPING_COMMENT_MARKERS = new Set([MAPPING_COMMENT_MARKER, LEGACY_MAPPING_COMMENT_MARKER_V1, LEGACY_MAPPING_COMMENT_MARKER]);
 const VALID_PROFILES = new Set<Profile>(["home", "antonio", "work"]);
 
@@ -112,7 +110,6 @@ export interface ProjectCommentClient {
   listProjectComments(projectId: string, refresh?: boolean): Promise<TodoistCommentRecord[]>;
   upsertProjectComment(projectId: string, content: string, existingId?: string): Promise<TodoistCommentRecord>;
   updateComment(commentId: string, content: string): Promise<TodoistCommentRecord>;
-  findLegacyTaskComment(taskId: string, eventId: string): Promise<TodoistCommentRecord | undefined>;
   deleteComment(commentId: string): Promise<void>;
   getComment(commentId: string): Promise<TodoistCommentRecord>;
 }
@@ -204,6 +201,7 @@ export function serializeDeletionTombstoneComment(input: ProjectDeletionTombston
 }
 
 export function parseDeletionTombstoneComment(comment: TodoistCommentRecord): ProjectDeletionTombstonePayload | undefined {
+  if (comment.task_id || comment.is_deleted === true) return undefined;
   const [marker, ...payloadLines] = String(comment.content || "").split(/\r?\n/);
   if (marker !== DELETION_TOMBSTONE_COMMENT_MARKER) return undefined;
   try {
@@ -212,6 +210,7 @@ export function parseDeletionTombstoneComment(comment: TodoistCommentRecord): Pr
       && Number.isFinite(Date.parse(date)) && new Date(date).toISOString() === date;
     if (value.schemaVersion !== 1 || !VALID_PROFILES.has(value.profile as Profile)
       || !nonEmptyString(value.projectId) || !nonEmptyString(value.taskId)
+      || (comment.project_id && comment.project_id !== value.projectId)
       || !Array.isArray(value.eventIds) || value.eventIds.length > 32
       || value.eventIds.some(id => !nonEmptyString(id))
       || new Set(value.eventIds).size !== value.eventIds.length
@@ -282,6 +281,7 @@ export async function cleanupExpiredProjectDeletionTombstones(
 /** Historical deletion-tombstone parsing and expiry cleanup remain read-only
  * compatibility for unfinished erasures. The nuclear path never creates one. */
 export function parseMappingComment(comment: TodoistCommentRecord): ParsedMappingComment | MalformedMappingComment | undefined {
+  if (comment.task_id || comment.is_deleted === true) return undefined;
   const content = String(comment.content || "");
   const [marker, ...payloadLines] = content.split(/\r?\n/);
   if (!ACCEPTED_MAPPING_COMMENT_MARKERS.has(marker)) return undefined;
@@ -290,6 +290,7 @@ export function parseMappingComment(comment: TodoistCommentRecord): ParsedMappin
     if (value.schemaVersion !== 1 && value.schemaVersion !== 2) throw new Error("unsupported schema version");
     if (!nonEmptyString(value.profile) || !VALID_PROFILES.has(value.profile as Profile)) throw new Error("invalid profile");
     if (!nonEmptyString(value.projectId)) throw new Error("missing projectId");
+    if (comment.project_id && comment.project_id !== value.projectId) throw new Error("project identity mismatch");
     if (!nonEmptyString(value.taskId)) throw new Error("missing taskId");
     if (!nonEmptyString(value.eventId)) throw new Error("missing eventId");
     if (!Number.isInteger(value.mappingRevision) || Number(value.mappingRevision) < 1) throw new Error("invalid mappingRevision");
@@ -328,7 +329,7 @@ export function buildProjectMappingIndex(comments: TodoistCommentRecord[]): Proj
     malformed: [],
   };
   for (const comment of comments) {
-    if (comment.is_deleted === true) continue;
+    if (comment.is_deleted === true || comment.task_id) continue;
     const parsed = parseMappingComment(comment);
     if (!parsed) continue;
     if ("error" in parsed) {
@@ -403,14 +404,8 @@ export function recoverMappingFromProjectComment(mapping: Mapping, parsed: Parse
 }
 
 export function attachProjectCommentReference(mapping: Mapping, projectId: string, projectCommentId: string): Mapping {
-  const { commentId, ...withoutLegacyAlias } = mapping;
-  const legacyTaskCommentId = mapping.taskCommentId || (commentId && commentId !== projectCommentId ? commentId : undefined);
-  return {
-    ...withoutLegacyAlias,
-    projectId,
-    projectCommentId,
-    ...(legacyTaskCommentId ? { taskCommentId: legacyTaskCommentId } : {}),
-  };
+  const { commentId: _commentId, taskCommentId: _taskCommentId, ...projectOnly } = mapping;
+  return { ...projectOnly, projectId, projectCommentId };
 }
 
 export function nextProjectCommentMapping(mapping: Mapping, projectId: string, projectCommentId: string, revision: number): Mapping {
@@ -418,13 +413,6 @@ export function nextProjectCommentMapping(mapping: Mapping, projectId: string, p
     ...attachProjectCommentReference(mapping, projectId, projectCommentId),
     mappingRevision: revision,
     updatedAt: new Date().toISOString(),
-  };
-}
-
-export function mappingCommentIds(mapping: Mapping): { project?: string; legacyTask?: string } {
-  return {
-    project: mapping.projectCommentId,
-    legacyTask: mapping.taskCommentId || (mapping.commentId && mapping.commentId !== mapping.projectCommentId ? mapping.commentId : undefined),
   };
 }
 
@@ -437,15 +425,12 @@ export async function resolvePreferredMappingComment(
   mapping: Mapping,
   projectId: string,
   index?: ProjectMappingIndex,
-): Promise<{ source: "project" | "legacy_task"; comment: TodoistCommentRecord; parsed?: ParsedMappingComment } | undefined> {
+): Promise<{ source: "project"; comment: TodoistCommentRecord; parsed: ParsedMappingComment } | undefined> {
   const projectIndex = index || await loadProjectMappingIndex(client, projectId);
   const projectComment = findProjectMappingComment(projectIndex, mapping);
   if (projectComment) return { source: "project", comment: projectComment.comment, parsed: projectComment };
 
-  const legacyId = mapping.taskCommentId || (mapping.commentId && mapping.commentId !== mapping.projectCommentId ? mapping.commentId : undefined);
-  if (legacyId) return { source: "legacy_task", comment: { id: legacyId } };
-  const legacy = await client.findLegacyTaskComment(mapping.taskId, mapping.eventId);
-  return legacy ? { source: "legacy_task", comment: legacy } : undefined;
+  return undefined;
 }
 
 function stableMappingValue(value: unknown): unknown {
@@ -564,59 +549,34 @@ function sameTaskMappingEntries(
     && entry.payload.projectId === projectId && entry.payload.taskId === mapping.taskId);
 }
 
-export function isOwnedLegacyTaskMappingComment(comment: TodoistCommentRecord, mapping: Mapping): boolean {
-  const lines = String(comment.content || "").split(/\r?\n/);
-  return comment.task_id === mapping.taskId
-    && LEGACY_TASK_COMMENT_MARKERS.has(lines[0])
-    && lines.includes(`calendarEventId=${mapping.eventId}`);
-}
-
-/** Delete only comments whose provider payload proves they belong to this mapping. */
+/** Only project-native mapping comments participate in cleanup. Legacy task
+ * references are inert, even if persisted in historical mapping records. */
 export async function deleteMappingComments(client: ProjectCommentClient, mapping: Mapping): Promise<number> {
+  const projectId = mapping.projectId;
+  if (!projectId) return 0;
   let deleted = 0;
-  const ids = mappingCommentIds(mapping);
-  const deletedIds = new Set<string>();
-  if (ids.project) {
-    try {
-      const comment = await client.getComment(ids.project);
-      const parsed = parseMappingComment(comment);
-      if (parsed && !("error" in parsed)
-        && parsed.payload.profile === mapping.profile
-        && parsed.payload.taskId === mapping.taskId
-        && parsed.payload.eventId === mapping.eventId) {
-        await client.deleteComment(ids.project);
-        deleted += 1;
-        deletedIds.add(ids.project);
-      }
-    } catch { /* Missing or inaccessible provider comments must not break mapping deletion. */ }
-  }
-  // Provider mapping comments are the authoritative correlation. A mapping
-  // recovered from an exact Calendar task ID or legacy recurrence record can
-  // lack the comment ID, so fall back to an exact payload match in the
-  // configured project instead of leaving a stale correlation behind.
-  if (mapping.projectId && client.listProjectComments) {
-    const comments = await client.listProjectComments(mapping.projectId, true);
-    for (const candidate of comments) {
-      if (deletedIds.has(candidate.id) || candidate.project_id !== mapping.projectId || candidate.task_id) continue;
-      const parsed = parseMappingComment(candidate);
-      if (!parsed || "error" in parsed || parsed.payload.profile !== mapping.profile
-        || parsed.payload.projectId !== mapping.projectId || parsed.payload.taskId !== mapping.taskId
-        || parsed.payload.eventId !== mapping.eventId) continue;
-      const current = await client.getComment(candidate.id);
-      const verified = parseMappingComment(current);
-      if (!verified || "error" in verified || current.project_id !== mapping.projectId || current.task_id
-        || verified.payload.profile !== mapping.profile || verified.payload.projectId !== mapping.projectId
-        || verified.payload.taskId !== mapping.taskId || verified.payload.eventId !== mapping.eventId) continue;
-      await client.deleteComment(current.id);
-      deletedIds.add(current.id);
-      deleted += 1;
-    }
-  }
-  if (ids.legacyTask && ids.legacyTask !== ids.project) {
-    try {
-      const comment = await client.getComment(ids.legacyTask);
-      if (isOwnedLegacyTaskMappingComment(comment, mapping)) { await client.deleteComment(ids.legacyTask); deleted += 1; }
-    } catch { /* Preserve legacy best-effort deletion semantics. */ }
+  // In production discover IDs through a fresh project-only inventory. Do
+  // not fetch historical commentId or taskCommentId values by ID.
+  const candidates = client.listProjectComments
+    ? await client.listProjectComments(projectId, true)
+    : mapping.projectCommentId ? [{ id: mapping.projectCommentId, project_id: projectId,
+        content: serializeMappingComment(mapping, projectId) }] : [];
+  for (const candidate of candidates) {
+    if (candidate.project_id !== projectId || candidate.task_id || candidate.is_deleted) continue;
+    const parsed = parseMappingComment(candidate);
+    if (!parsed || "error" in parsed || parsed.payload.profile !== mapping.profile
+      || parsed.payload.projectId !== projectId || parsed.payload.taskId !== mapping.taskId
+      || parsed.payload.eventId !== mapping.eventId) continue;
+    let current: TodoistCommentRecord;
+    try { current = await client.getComment(candidate.id); }
+    catch (error) { if (Number((error as {status?:number}).status) === 404) continue; throw error; }
+    const verified = parseMappingComment(current);
+    if (!verified || "error" in verified || current.project_id !== projectId || current.task_id
+      || current.id !== candidate.id || verified.payload.profile !== mapping.profile
+      || verified.payload.projectId !== projectId || verified.payload.taskId !== mapping.taskId
+      || verified.payload.eventId !== mapping.eventId) continue;
+    await client.deleteComment(current.id);
+    deleted++;
   }
   return deleted;
 }
@@ -647,6 +607,7 @@ export async function deleteExactTaskProjectMappingComments(
       if (Number((error as { status?: number }).status) === 404) continue;
       throw error;
     }
+    if (current.id === candidate.id && current.is_deleted === true) continue;
     const parsed = parseMappingComment(current);
     if (!parsed || "error" in parsed || current.id !== candidate.id
       || current.project_id !== identity.projectId || current.task_id

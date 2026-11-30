@@ -2157,12 +2157,12 @@ export class ManualInterventionService {
           await deleteMappingComments(pair.todoist, alias.previousMapping!);
           const oldProjectionComment = await pair.todoist.findComment(decision.taskId, alias.cancelledEventId || cancelledId);
           if (oldProjectionComment) {
-            const record = await pair.todoist.getComment(oldProjectionComment.id).catch(() => undefined);
             await deleteMappingComments(pair.todoist, {
               profile: decision.profile, taskId: decision.taskId,
               eventId: alias.cancelledEventId || cancelledId,
               updatedAt: new Date().toISOString(),
-              ...(record?.project_id ? { projectCommentId: oldProjectionComment.id } : { taskCommentId: oldProjectionComment.id }),
+              projectId: profiles[decision.profile].todoistProjectId,
+              projectCommentId: oldProjectionComment.id,
             });
           }
           await pair.calendar.deleteEvent(alias.cancelledEventId || cancelledId).catch((error: unknown) => {

@@ -144,7 +144,7 @@ function liveFixture(side="todoist") {
         return catalog[profile].tasks;
       },
       listProjectComments:async()=>catalog[profile].comments,
-      listTaskComments:async()=>[],
+      listTaskComments:async()=>assert.fail("orphan proof must not inspect task comments"),
     },
     calendar:{
       getEvent:async id=>{

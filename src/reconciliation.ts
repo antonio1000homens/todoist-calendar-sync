@@ -11,7 +11,7 @@ import { AmbiguousCalendarLinkError, GoogleCalendar, Todoist } from "./providers
 import { StateRepository } from "./repository.js";
 import { reviewCaseEvidenceIds } from "./deleted-review-identities.js";
 import { isMutationBudgetExhausted } from "./mutation-budget.js";
-import { ReconciliationItemError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
+import { ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
 import { normalizedText } from "./security.js";
 import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasCanonicalState, startsMatch, Synchronizer, toCalendarEvent, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
@@ -410,11 +410,14 @@ export class SnapshotReconciler {
     if (process.env.NODE_ENV === "test") await this.store?.deleteBaseline(profile, taskId);
   }
 
-  private async purgeVerifiedDeletion(profile:Profile,mapping:Mapping):Promise<void> {
-    const eventIds=[mapping.eventId,mapping.masterEventId,mapping.activeInstanceId].filter((id):id is string=>Boolean(id));
-    const ok=await this.state.purgeDeletedPair?.({profile,taskId:mapping.taskId,eventIds,
-      seriesIds:[mapping.seriesId,mapping.masterEventId].filter((id):id is string=>Boolean(id))});
-    if(ok===false) throw new Error(`Verified deletion cleanup changed concurrently for task ${mapping.taskId}; retry or review`);
+  private async purgeVerifiedDeletion(profile: Profile, mapping: Mapping, allowLegacyRecurrence = true): Promise<void> {
+    const eventIds = [mapping.eventId, mapping.masterEventId, mapping.activeInstanceId].filter((id): id is string => Boolean(id));
+    const result = await this.state.purgeDeletedPairWithOutcome?.({
+      profile, taskId: mapping.taskId, eventIds,
+      seriesIds: [mapping.seriesId, mapping.masterEventId].filter((id): id is string => Boolean(id)),
+      verifiedLegacyRecurrenceEventId: allowLegacyRecurrence ? mapping.eventId : undefined,
+    });
+    if (result?.ok === false) throw new VerifiedDeletionCleanupError(result.outcome);
   }
 
   private async providerMappingByTaskAnyProfile(taskId: string): Promise<Mapping | undefined> {
@@ -574,6 +577,7 @@ export class SnapshotReconciler {
     task: TodoistTask | undefined,
     event: CalendarEvent | undefined,
     clients: ClientPair,
+    missingCompletedProjection = false,
   ): Promise<ReconcileOutcome> {
     const completedOutcome = await this.retainCompletedProjectionIfMarked(profile, mapping);
     if (completedOutcome) return completedOutcome;
@@ -583,8 +587,8 @@ export class SnapshotReconciler {
           if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
         });
       }
+      if (!task) await this.purgeVerifiedDeletion(profile, mapping, !missingCompletedProjection);
       await deleteMappingComments(clients.todoist, mapping);
-      if(!task) await this.purgeVerifiedDeletion(profile,mapping);
       await this.deleteReconciliationBaseline(profile, mapping.taskId);
       await this.state.recordMutation(profile);
       await this.state.audit(profile, "todoist_snapshot_reconcile_projection_removed", {
@@ -607,8 +611,8 @@ export class SnapshotReconciler {
       await clients.todoist.deleteTask(task.id).catch((error: unknown) => {
         if (Number((error as { status?: number }).status) !== 404) throw error;
       });
+      await this.purgeVerifiedDeletion(profile, mapping);
       await deleteMappingComments(clients.todoist, mapping);
-      await this.purgeVerifiedDeletion(profile,mapping);
       await this.deleteReconciliationBaseline(profile, mapping.taskId);
       await this.state.recordMutation(profile);
       await this.state.audit(profile, "todoist_snapshot_reconcile_calendar_deletion_propagated", {
@@ -673,8 +677,8 @@ export class SnapshotReconciler {
           if (Number((error as { status?: number }).status) !== 404) throw error;
         });
       }
+      await this.purgeVerifiedDeletion(profile, mapping);
       await deleteMappingComments(clients.todoist, mapping);
-      await this.purgeVerifiedDeletion(profile,mapping);
       await this.deleteReconciliationBaseline(profile, mapping.taskId);
       await this.state.recordMutation(profile);
       await this.state.audit(profile, "todoist_snapshot_reconcile_task_removed", {
@@ -689,8 +693,8 @@ export class SnapshotReconciler {
       if (event.status !== "cancelled") await clients.calendar.deleteEvent(event.id).catch((error: unknown) => {
         if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
       });
+      await this.purgeVerifiedDeletion(profile, mapping);
       await deleteMappingComments(clients.todoist, mapping);
-      await this.purgeVerifiedDeletion(profile,mapping);
       await this.deleteReconciliationBaseline(profile, mapping.taskId);
       await this.state.recordMutation(profile);
       await this.state.audit(profile, "todoist_snapshot_reconcile_task_deletion_propagated", {
@@ -712,8 +716,8 @@ export class SnapshotReconciler {
         await clients.calendar.deleteEvent(event.id).catch((deleteError: unknown) => {
           if (![404, 410].includes(Number((deleteError as { status?: number }).status))) throw deleteError;
         });
+        await this.purgeVerifiedDeletion(profile, mapping);
         await deleteMappingComments(clients.todoist, mapping);
-        await this.purgeVerifiedDeletion(profile,mapping);
         await this.deleteReconciliationBaseline(profile, mapping.taskId);
         await this.state.recordMutation(profile);
         await this.state.audit(profile, "todoist_snapshot_reconcile_task_deletion_propagated", {
@@ -799,8 +803,8 @@ export class SnapshotReconciler {
     // Keep only the short-lived concurrency barrier around destructive
     // retirement.
     if (await this.state.syncBlocked(profile, { taskId: mapping.taskId, eventId: mapping.masterEventId })) return undefined;
+    await this.purgeVerifiedDeletion(profile, mapping);
     await deleteMappingComments(clients.todoist, mapping);
-    await this.purgeVerifiedDeletion(profile,mapping);
     await this.deleteReconciliationBaseline(profile, mapping.taskId);
     await this.state.audit(profile, "todoist_snapshot_reconcile_verified_deletion_retired", {
       taskId: mapping.taskId, eventId: mapping.eventId, seriesId: mapping.seriesId,
@@ -1021,7 +1025,7 @@ export class SnapshotReconciler {
           });
           return "completed_retained";
         }
-        return this.applyTodoistChange(profile, mapping, undefined, event, clients);
+        return this.applyTodoistChange(profile, mapping, undefined, event, clients, true);
       }
       if (task && event && event.status !== "cancelled" && hasCanonicalState(event, task)) {
         await this.persistReconciliationBaseline(mapping, task, event, clients);
@@ -1064,6 +1068,7 @@ export class SnapshotReconciler {
 
     if (todoistChanged && calendarChanged) {
       if (!task && (!event || event.status === "cancelled")) {
+        await this.purgeVerifiedDeletion(profile, mapping);
         await deleteMappingComments(clients.todoist, mapping);
         await this.deleteReconciliationBaseline(profile, mapping.taskId);
         await this.state.audit(profile, "todoist_snapshot_reconcile_converged_deletion", {
