@@ -1424,7 +1424,17 @@ export class ManualInterventionService {
             && recurrenceRepresentation(futureByEvent) === "todoist"
             && link?.owner === "todoist" && link.taskId === sourceTaskId && link.masterEventId === cutover.newMasterId;
         }
-        if (((byTask && byTask.eventId !== sourceEventId) || (byEvent && byEvent.taskId !== sourceTaskId)) && !approvedCutover) {
+        const approvedEventIds = new Set([sourceEventId, protectedItems.decision.masterEventId,
+          protectedItems.decision.activeInstanceId].filter((id): id is string => Boolean(id)));
+        const exactByTask = Boolean(byTask && byTask.taskId === sourceTaskId
+          && byTask.masterEventId === protectedItems.decision.masterEventId
+          && byTask.activeInstanceId === protectedItems.decision.activeInstanceId
+          && approvedEventIds.has(byTask.eventId));
+        const exactByEvent = Boolean(byEvent && byEvent.taskId === sourceTaskId
+          && byEvent.masterEventId === protectedItems.decision.masterEventId
+          && byEvent.activeInstanceId === protectedItems.decision.activeInstanceId
+          && approvedEventIds.has(byEvent.eventId));
+        if (((byTask && !exactByTask) || (byEvent && !exactByEvent)) && !approvedCutover) {
           throw new ManualSyncBlockedError();
         }
       }

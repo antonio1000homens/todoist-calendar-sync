@@ -717,7 +717,7 @@ test('recurring Calendar identity ambiguity opens a review case without repair a
   assert.equal(notifier.posted[0].context.repairEligible, false);
 });
 
-for (const mappingShape of ['master']) {
+for (const mappingShape of ['master', 'occurrence']) {
   test(`repair_from_calendar executes against a verified ${mappingShape}-based native mapping`, async () => {
     process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
     const profile = 'antonio';
