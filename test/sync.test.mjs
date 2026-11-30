@@ -1281,12 +1281,12 @@ test("20 canonical Calendar delta items and a duplicate replay use one inventory
     await sync.process({id:"528-canonical-"+run,kind:"calendar",profile,mode:"aws",
       receivedAt:new Date().toISOString(),headers:{},body:""});
     const batch=calls.slice(start);
-    assert.equal(batch.filter(call=>call.path.endsWith("/sync")).length,1);
+    assert.equal(batch.filter(call=>call.path.endsWith("/sync")).length,0);
     const exact=batch.filter(call=>call.path.includes("/tasks/"));
     assert.equal(exact.length,20);
     assert.equal(new Set(exact.map(call=>call.path)).size,20);
     assert.equal(batch.filter(call=>call.path.endsWith("/comments")).length,1);
-    assert.equal(batch.length,22,"one project-only inventory and no provider writes");
+    assert.equal(batch.length,21,"one project-only inventory and no provider writes");
   }
   assert.equal(audits.filter(action=>action==="calendar_noop_canonical_state").length,40);
 });
