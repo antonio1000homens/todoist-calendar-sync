@@ -757,6 +757,11 @@ for (const mappingShape of ['master']) {
           tasks.set(id, next);
           return structuredClone(next);
         },
+        async upsertProjectComment(_projectId, content, id) {
+          comment.id = id || comment.id;
+          comment.content = content;
+          return comment;
+        },
         async updateComment(id, content) { comment.content = content; return comment; },
       },
       calendar: {
@@ -789,7 +794,8 @@ for (const mappingShape of ['master']) {
     assert.equal(repaired.description, task.description);
     assert.deepEqual(repaired.labels, ['vehicle']);
     const committedMapping = JSON.parse(comment.content.split('\n').slice(1).join('\n'));
-    assert.equal(committedMapping.mappingRevision, 1);
+    assert.equal(committedMapping.mappingRevision, 2);
+    assert.equal(committedMapping.syncBaseline.version, 2);
     assert.equal(decisions.decisions.get(decision.decisionId).status, 'resolved');
   });
 }
