@@ -1256,6 +1256,7 @@ test("20 canonical Calendar delta items and a duplicate replay use one inventory
     if(path.endsWith("/sync"))return Response.json({full_sync:true,sync_token:"snapshot",
       full_sync_date_utc:new Date().toISOString(),items:tasks,notes:[],project_notes:comments,
       projects:[{id:projectId}],user:{timezone:"Europe/London"}});
+    if(new URL(url).searchParams.get("project_id")===projectId&&path.endsWith("/comments"))return Response.json({results:comments,next_cursor:null});
     const task=tasks.find(task=>path.endsWith("/tasks/"+task.id));
     if(task&&(init.method||"GET")==="GET")return Response.json(task);
     assert.fail("unexpected Todoist request "+path);
@@ -1284,7 +1285,8 @@ test("20 canonical Calendar delta items and a duplicate replay use one inventory
     const exact=batch.filter(call=>call.path.includes("/tasks/"));
     assert.equal(exact.length,20);
     assert.equal(new Set(exact.map(call=>call.path)).size,20);
-    assert.equal(batch.length,21,"no separate comments reads or provider writes");
+    assert.equal(batch.filter(call=>call.path.endsWith("/comments")).length,1);
+    assert.equal(batch.length,22,"one project-only inventory and no provider writes");
   }
   assert.equal(audits.filter(action=>action==="calendar_noop_canonical_state").length,40);
 });

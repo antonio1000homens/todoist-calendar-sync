@@ -201,6 +201,7 @@ export function serializeDeletionTombstoneComment(input: ProjectDeletionTombston
 }
 
 export function parseDeletionTombstoneComment(comment: TodoistCommentRecord): ProjectDeletionTombstonePayload | undefined {
+  if (comment.task_id || comment.is_deleted === true) return undefined;
   const [marker, ...payloadLines] = String(comment.content || "").split(/\r?\n/);
   if (marker !== DELETION_TOMBSTONE_COMMENT_MARKER) return undefined;
   try {
@@ -209,6 +210,7 @@ export function parseDeletionTombstoneComment(comment: TodoistCommentRecord): Pr
       && Number.isFinite(Date.parse(date)) && new Date(date).toISOString() === date;
     if (value.schemaVersion !== 1 || !VALID_PROFILES.has(value.profile as Profile)
       || !nonEmptyString(value.projectId) || !nonEmptyString(value.taskId)
+      || (comment.project_id && comment.project_id !== value.projectId)
       || !Array.isArray(value.eventIds) || value.eventIds.length > 32
       || value.eventIds.some(id => !nonEmptyString(id))
       || new Set(value.eventIds).size !== value.eventIds.length
@@ -605,6 +607,7 @@ export async function deleteExactTaskProjectMappingComments(
       if (Number((error as { status?: number }).status) === 404) continue;
       throw error;
     }
+    if (current.id === candidate.id && current.is_deleted === true) continue;
     const parsed = parseMappingComment(current);
     if (!parsed || "error" in parsed || current.id !== candidate.id
       || current.project_id !== identity.projectId || current.task_id

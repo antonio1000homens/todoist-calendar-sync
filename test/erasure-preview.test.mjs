@@ -23,7 +23,7 @@ test("erasure preview scans complete state and providers read-only and returns a
   }};
   const clients={
     todoist:{getTask:async id=>({id,project_id:"test-home-project",content:"private title"}),
-      listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")}],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")}],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>{throw Object.assign(new Error("missing"),{status:404});},
       findByTodoistTaskId:async()=>undefined},
   };
@@ -47,7 +47,7 @@ test("unsafe recurrence or active fence blocks confirmation-ready preview", asyn
     ?{Items:[{pk:"TASK#home#task-123",sk:"MAP",profile:"home",taskId:"task-123",recurrenceOwner:"todoist"}]}
     :{}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project",due:{is_recurring:true}}),
-      listProjectComments:async()=>[],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>undefined,findByTodoistTaskId:async()=>undefined}};
   const preview=await buildErasurePreview({profile:"home",taskId:"task-123",deleteCalendar:false},
     {db,clients,inspectFence:async()=>({fence:{operationId:"existing"},leases:[]}),newOperationId:()=>"op-preview-2"});
@@ -64,7 +64,7 @@ test("erasure confirms removal of the Todoist link when retaining the exact Cale
     todoist:{getTask:async id=>({id,project_id:"test-home-project",content:"disposable"}),
       listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({
         profile:"home",taskId,eventId,updatedAt:"2026-11-08T12:00:00.000Z",
-      },"test-home-project")}],listTaskComments:async()=>[]},
+      },"test-home-project")}],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event},
   };
   const preview=await buildErasurePreview({profile:"home",taskId,eventId,deleteCalendar:false},
@@ -86,7 +86,7 @@ test("strong state scan rejects a repeated pagination cursor instead of acceptin
       :{pk:"AUDIT#home#second",sk:"STATE",detail:"new row"}],LastEvaluatedKey:cursor};
   }};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")}],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")}],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>undefined,findByTodoistTaskId:async()=>undefined}};
   await assert.rejects(buildErasurePreview({profile:"home",taskId:"task-123",deleteCalendar:false},
     {db,clients,inspectFence:async()=>({leases:[]})}),/repeated a pagination cursor/);
@@ -120,7 +120,7 @@ test("malformed live provider responses cannot produce an exact preview", async 
   ]) {
     await t.test(name, async () => {
       const db={send:async command=>command.constructor.name==="ScanCommand"?{Items:[]}: {}};
-      const clients={todoist:{getTask:async()=>todoistTask,listProjectComments:async()=>[],listTaskComments:async()=>[]},
+      const clients={todoist:{getTask:async()=>todoistTask,listProjectComments:async()=>[],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
         calendar:{getEvent:async()=>calendarEvent,findByTodoistTaskId:async()=>undefined}};
       const preview=await buildErasurePreview(target,{db,clients,inspectFence:async()=>({leases:[]})});
       assert.ok(preview.blockers.length>0);
@@ -137,7 +137,7 @@ test("cancelled linked lookup results require the exact selected Calendar identi
     await t.test(name, async () => {
       const db={send:async command=>command.constructor.name==="ScanCommand"?{Items:[]}: {}};
       const clients={todoist:{getTask:async()=>({id:"task-123",project_id:"test-home-project"}),
-          listProjectComments:async()=>[],listTaskComments:async()=>[]},
+          listProjectComments:async()=>[],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
         calendar:{getEvent:async()=>{throw Object.assign(new Error("missing"),{status:404});},
           findByTodoistTaskId:async()=>linked}};
       const preview=await buildErasurePreview({profile:"home",taskId:"task-123",eventId:"event-123",deleteCalendar:true},
@@ -153,7 +153,7 @@ test("deletion preview captures profile and Calendar-scoped event aliases before
     :{}};
   const event={id:"event-123",etag:"etag-123",extendedProperties:{shared:{taskId:"task-123"}}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")}],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[{id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")}],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId:"task-123",eventId:"event-123",deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});
@@ -179,7 +179,7 @@ test("a receipt alias with independently verified different Calendar ownership i
   ];
   const db={send:async command=>command.constructor.name==="ScanCommand"?{Items:[receipt]}:{}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>comments,listTaskComments:async()=>[]},
+      listProjectComments:async()=>comments,listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async id=>id===otherEventId
       ?{id:otherEventId,status:"confirmed",extendedProperties:{shared:{taskId:"other-task"}}}:event,
       findByTodoistTaskId:async()=>event}};
@@ -205,7 +205,7 @@ test("a receipt alias with conflicting provider ownership remains a fail-closed 
   ];
   const db={send:async command=>command.constructor.name==="ScanCommand"?{Items:[receipt]}:{}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>comments,listTaskComments:async()=>[]},
+      listProjectComments:async()=>comments,listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async id=>id===otherEventId
       ?{id:otherEventId,status:"confirmed",extendedProperties:{shared:{taskId:"unexpected-task"}}}:event,
       findByTodoistTaskId:async()=>event}};
@@ -232,7 +232,7 @@ test("an active tombstone for another task that overlaps a known alias blocks de
     updatedAt:"2026-11-08T12:01:00.000Z"},"test-home-project")};
   const db={send:async command=>command.constructor.name==="ScanCommand"?{Items:[receipt]}:{}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[selected,selectedAlias,tombstone],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[selected,selectedAlias,tombstone],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId,eventId,deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});
@@ -254,7 +254,7 @@ test("an unparseable project comment mentioning a known alias blocks deletion",a
   const db={send:async command=>command.constructor.name==="ScanCommand"?{Items:[receipt]}:{}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
     listProjectComments:async()=>[...comments,{id:"selected-alias-comment",content:serializeMappingComment({profile:"home",taskId,eventId:otherEventId,
-      updatedAt:"2026-11-08T12:01:00.000Z"},"test-home-project")}],listTaskComments:async()=>[]},
+      updatedAt:"2026-11-08T12:01:00.000Z"},"test-home-project")}],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId,eventId,deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});
@@ -273,7 +273,7 @@ test("erasure preview binds completed delivery identity scrubbing to post-tombst
   const comment={id:"project-comment",content:serializeMappingComment({profile:"home",taskId:"task-123",
     eventId:"event-123",updatedAt:"2026-11-08T12:00:00.000Z"},"test-home-project")};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[comment],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[comment],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId:"task-123",eventId:"event-123",deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});
@@ -294,7 +294,7 @@ test("recorded profile moves are retained in the alias manifest and block cross-
     :{}};
   const event={id:"event-123",etag:"etag-123",extendedProperties:{shared:{taskId:"task-123"}}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId:"task-123",eventId:"event-123",deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});
@@ -311,7 +311,7 @@ test("recurring master IDs from exact Calendar metadata are saved but remain man
   const event={id:"event-123",etag:"etag-123",recurringEventId:"series-master",
     extendedProperties:{shared:{taskId:"task-123"}}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId:"task-123",eventId:"event-123",deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});
@@ -326,7 +326,7 @@ test("an event reference without a trustworthy profile scope cannot produce a co
     :{}};
   const event={id:"event-123",etag:"etag-123",extendedProperties:{shared:{taskId:"task-123"}}};
   const clients={todoist:{getTask:async id=>({id,project_id:"test-home-project"}),
-      listProjectComments:async()=>[],listTaskComments:async()=>[]},
+      listProjectComments:async()=>[],listTaskComments:async()=>assert.fail("erasure preview must not inspect task comments")},
     calendar:{getEvent:async()=>event,findByTodoistTaskId:async()=>event}};
   const preview=await buildErasurePreview({profile:"home",taskId:"task-123",eventId:"event-123",deleteCalendar:true},
     {db,clients,inspectFence:async()=>({leases:[]})});

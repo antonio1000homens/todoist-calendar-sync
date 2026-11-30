@@ -1185,20 +1185,6 @@ export class Todoist {
         comments.push({ ...comment });
       scope.comments.set(key, Promise.resolve(comments));
     }
-    const snapshotPending = scope.snapshots.get(this.pacingKey);
-    if (snapshotPending) {
-      const snapshot = await snapshotPending;
-      if (snapshot) {
-        const update = (values: TodoistCommentRecord[]) => {
-          const index = values.findIndex(entry => entry.id === comment.id);
-          if (deleted) { if (index >= 0) values.splice(index, 1); }
-          else if (index >= 0) values[index] = { ...values[index], ...comment };
-          else if (comment.project_id) values.push({ ...comment });
-        };
-        update(snapshot.projectComments);
-        scope.snapshots.set(this.pacingKey, Promise.resolve(snapshot));
-      }
-    }
   }
 
   private async syncCommand(type: string, args: Record<string, unknown>, commandUuid: string = randomUUID()): Promise<void> {
