@@ -232,6 +232,42 @@ test("mapped -> Inbox deletes the old projection and does not create another", a
   assert.equal(state.tombstones.has(`home:${task.id}`), false);
 });
 
+test("same-profile deletion checks other profiles before treating it as an echo",async()=>{
+  for(const [fixture,taskId] of [["standalone-1","deleted-home-1"],["standalone-2","deleted-home-2"],["recurring","deleted-home-series"]]) {
+    const profilesRequested=[];const calls={comments:0,taskReads:0,calendarDeletes:0,audits:[],ownerReads:0};
+    const state={
+      async getMappingByTaskAnyProfile(id){assert.equal(id,taskId);calls.ownerReads++;return undefined;},
+      async syncBlocked(){return false;},
+      async mutationAllowed(){return true;},
+      async audit(profile,action,detail){calls.audits.push({profile,action,detail});},
+    };
+    const clientFactory=async profile=>{
+      profilesRequested.push(profile);
+      return {
+        calendar:{async findByTodoistTaskId(){return undefined;},async deleteEvent(){calls.calendarDeletes++;}},
+        todoist:{
+          async listProjectComments(){calls.comments++;return [];},
+          async getTask(){calls.taskReads++;const error=new Error("not found");error.status=404;throw error;},
+        },
+      };
+    };
+    const sync=new ProjectAwareSynchronizer(state,undefined,clientFactory);
+    await sync.process({id:`delete-echo-${fixture}`,kind:"todoist",profile:"home",mode:"aws",
+      receivedAt:"2026-11-28T08:41:00Z",headers:{},
+      body:JSON.stringify({event_name:"item:deleted",event_data:{id:taskId,project_id:HOME,is_deleted:true},
+        event_data_extra:{old_item:{project_id:HOME}}})});
+    assert.ok(profilesRequested.includes("work"));
+    assert.ok(profilesRequested.includes("antonio"));
+    assert.equal(calls.comments,1,"same-project deletion reads only its own Todoist project mapping inventory");
+    assert.equal(calls.ownerReads,1,"the cross-profile task owner lookup is a point read");
+    assert.equal(calls.taskReads,1);
+    assert.equal(calls.calendarDeletes,0);
+    assert.equal(calls.audits.at(-1).action,"todoist_deleted_echo_noop");
+    assert.equal(calls.audits.at(-1).detail.verifiedNoCrossProfileCorrelation,true);
+    assert.equal(calls.audits.at(-1).detail.meaningfulMutation,false);
+  }
+});
+
 test("mapped Home -> Work migrates the projection without recreating the Todoist task", async () => {
   const previous = { id: "task-3", project_id: HOME, content: "Move me", due: { date: "2026-09-06" }, updated_at: "2026-09-03T09:00:00Z" };
   const task = { ...previous, project_id: WORK, updated_at: "2026-09-03T10:00:00Z" };
@@ -684,4 +720,229 @@ test("Phase B tagged orphan cannot be stripped when its mapping has vanished",as
     orphan:{taskId:task.id,eventId:"phase-b-orphan-master"}});
   assert.equal(state.tombstones.size,0);
   assert.equal(state.audits.at(-1).action,"todoist_phase_b_cross_profile_move_requires_review");
+});
+
+test("same-project deletion routes surviving cross-profile Calendar correlation to its owner", async () => {
+  const task = { id: "cross-profile-deleted", project_id: HOME, is_deleted: true };
+  const calendars = calendarSet();
+  calendars.work.events.set("work-correlated", { id: "work-correlated", status: "confirmed",
+    extendedProperties: { shared: { taskId: task.id } } });
+  const state = new FakeState();
+  const sync = new ProjectAwareSynchronizer(state, undefined, fakeClients({ value: task }, calendars));
+  const routed = [];
+  sync.delegate.process = async item => { routed.push(item.profile); };
+  await sync.process({ ...delivery("cross-profile-deletion", task, task),
+    body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) });
+  assert.deepEqual(routed, ["work"]);
+});
+
+test("same-project deletion routes retained completed projections to their owner", async () => {
+  const task = { id: "retained-deleted", project_id: HOME, is_deleted: true };
+  const calendars = calendarSet();
+  const state = new FakeState();
+  state.completedProjections.push({ profile: "work", taskId: task.id, eventId: "retained-event", completedAt: "2026-09-03T10:00:00Z" });
+  const sync = new ProjectAwareSynchronizer(state, undefined, fakeClients({ value: task }, calendars));
+  const routed = [];
+  sync.delegate.process = async item => { routed.push(item.profile); };
+  await sync.process({ ...delivery("retained-deletion", task, task),
+    body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) });
+  assert.deepEqual(routed, ["work"]);
+});
+
+test("same-project deletion removes recent retained history through the real delegate", async () => {
+  for (const owner of ["home", "work"]) {
+    const task = { id: `retained-real-${owner}`, project_id: HOME, is_deleted: true };
+    const calendars = calendarSet();
+    const state = new FakeState();
+    state.completedProjections.push(
+      { profile: owner, taskId: task.id, eventId: "retained-event", completedAt: "2026-09-03T10:00:00Z" },
+      { profile: owner, taskId: "unrelated", eventId: "unrelated-event", completedAt: "2026-09-03T10:00:00Z" },
+    );
+    state.listCompletedCalendarProjectionsByTask = async (profile, taskId) => state.completedProjections.filter(item => item.profile === profile && item.taskId === taskId);
+    state.deleteCompletedCalendarProjection = async projection => { state.completedProjections = state.completedProjections.filter(item => item !== projection); };
+    const base = fakeClients({ value: task }, calendars, {});
+    const factory = async profile => {
+      const clients = await base(profile);
+      clients.todoist.getTask = async () => { throw Object.assign(new Error("gone"), { status: 404 }); };
+      return clients;
+    };
+    const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+    await sync.process({ ...delivery(`retained-real-${owner}`, task, task),
+      body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) });
+    assert.deepEqual(calendars[owner].deleted, ["retained-event"]);
+    assert.deepEqual(state.completedProjections.map(item => item.eventId), ["unrelated-event"]);
+  }
+});
+
+test("native-only cross-profile deletion reaches the real owner and leaves other calendars alone", async () => {
+  const task = { id: "native-only-real", project_id: HOME, is_deleted: true };
+  const calendars = calendarSet();
+  calendars.work.events.set("work-event", { id: "work-event", status: "confirmed", extendedProperties: { shared: { taskId: task.id } } });
+  calendars.home.events.set("unrelated-event", { id: "unrelated-event", status: "confirmed", extendedProperties: { shared: { taskId: "other" } } });
+  const state = new FakeState();
+  const base = fakeClients({ value: task }, calendars, {});
+  const factory = async profile => {
+    const clients = await base(profile);
+    clients.todoist.getTask = async () => { throw Object.assign(new Error("gone"), { status: 404 }); };
+    return clients;
+  };
+  const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+  await sync.process({ ...delivery("native-only-real", task, task),
+    body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) });
+  assert.deepEqual(calendars.work.deleted, ["work-event"], JSON.stringify(state.audits));
+  assert.deepEqual(calendars.home.deleted, []);
+  assert.ok(calendars.home.events.has("unrelated-event"));
+});
+
+
+// #564: production returns a cancelled master AND multiple cancelled instances
+// carrying the same exact shared taskId, including a previously moved instance.
+test("verified cancelled series deletion echo is a noop or exact metadata cleanup, not ambiguous", async () => {
+  for (const deletedCount of [0, 3]) {
+    const task = { id: "deleted-series-echo", project_id: HOME, is_deleted: true };
+    const master = { id: "series-master", status: "cancelled", iCalUID: "series-uid",
+      extendedProperties: { shared: { taskId: task.id, syncSeriesId: task.id } } };
+    const instances = ["instance-1", "instance-2", "moved-instance"].map(id => ({
+      ...master, id, recurringEventId: master.id,
+    }));
+    const state = new FakeState();
+    const purges = [];
+    const inventoryReads = {};
+    let masterReads = 0, taskReads = 0;
+    state.purgeDeletedPairWithOutcome = async input => {
+      purges.push(input); return { ok: true, deletedCount };
+    };
+    const calendars = calendarSet();
+    const base = fakeClients({ value: task }, calendars, {});
+    const factory = async profile => {
+      const pair = await base(profile);
+      pair.todoist.getTask = async () => { taskReads++; throw Object.assign(new Error("gone"), { status: 404 }); };
+      pair.calendar.listLinkedEventsByTodoistTaskId = async () => {
+        inventoryReads[profile] = (inventoryReads[profile] || 0) + 1;
+        if (profile !== "home") return [];
+        return inventoryReads[profile] === 1 ? [master, ...instances] : [...instances].reverse().concat(master);
+      };
+      pair.calendar.getEvent = async id => {
+        masterReads++;
+        assert.equal(id, master.id);
+        return master;
+      };
+      pair.calendar.findByTodoistTaskId = async () => { throw new Error("strict lookup should not be used for this deletion"); };
+      return pair;
+    };
+    const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+    await sync.process({ ...delivery("series-echo", task, task),
+      body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) });
+    assert.equal(purges.length, 1);
+    assert.deepEqual(inventoryReads, { home: 2, work: 2, antonio: 2 });
+    assert.equal(masterReads, 2);
+    assert.equal(taskReads, 2);
+    assert.deepEqual(new Set(purges[0].eventIds), new Set([master.id, ...instances.map(e => e.id)]));
+    assert.deepEqual(new Set(purges[0].seriesIds), new Set([master.id, task.id, "series-uid"]));
+    assert.equal(purges[0].profile, "home");
+    assert.deepEqual(calendars.home.deleted, []);
+    assert.deepEqual(calendars.work.deleted, []);
+    assert.deepEqual(calendars.antonio.deleted, []);
+    assert.equal(state.audits.at(-1).action, deletedCount ? "todoist_deleted_series_state_cleaned" : "todoist_deleted_echo_noop");
+    assert.equal(state.audits.at(-1).detail.meaningfulMutation, Boolean(deletedCount));
+    assert.equal(state.operations.filter(value => value.startsWith("mutation:")).length, deletedCount ? 1 : 0);
+  }
+});
+
+test("cancelled series exception fails closed on independent, live or unverifiable aliases", async () => {
+  const task = { id: "conflicting-series-echo", project_id: HOME, is_deleted: true };
+  const master = { id: "master", status: "cancelled", extendedProperties: { shared: { taskId: task.id } } };
+  const child = { ...master, id: "child", recurringEventId: master.id };
+  for (const [candidates, directMaster, status] of [
+    [[master, { ...child, recurringEventId: "other-master" }], master, undefined],
+    [[master, { ...child, status: "confirmed" }], master, undefined],
+    [[master, { ...master, id: "unrelated-standalone" }], master, undefined],
+    [[master, child], { ...master, status: "confirmed" }, undefined],
+    [[master, child], master, 403],
+    [[master, child], master, 429],
+    [[master, child], master, 503],
+    [[master, { ...child, extendedProperties: { shared: { taskId: task.id, syncTaskId: "other" } } }], master, undefined],
+  ]) {
+    const state = new FakeState();
+    state.purgeDeletedPairWithOutcome = async () => { throw new Error("unsafe cleanup"); };
+    const calendars = calendarSet();
+    const base = fakeClients({ value: task }, calendars, {});
+    const factory = async profile => {
+      const pair = await base(profile);
+      pair.calendar.listLinkedEventsByTodoistTaskId = async () => profile === "home" ? candidates : [];
+      pair.calendar.getEvent = async () => {
+        if (status) throw Object.assign(new Error("provider failure"), { status });
+        return directMaster;
+      };
+      return pair;
+    };
+    const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+    await assert.rejects(sync.process({ ...delivery("conflicting-echo", task, task),
+      body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) }),
+      status ? error => error.status === status : AmbiguousCalendarLinkError);
+    assert.deepEqual(calendars.home.deleted, []);
+    assert.equal(state.operations.length, 0);
+  }
+});
+
+
+test("deletion cleanup revalidates all provider aliases and parent at mutation boundary", async () => {
+  const task = { id: "race-deletion-echo", project_id: HOME, is_deleted: true };
+  const master = { id: "master", status: "cancelled", etag: "v1", iCalUID: "uid",
+    extendedProperties: { shared: { taskId: task.id } } };
+  const child = { ...master, id: "child", recurringEventId: master.id };
+  const original = [master, child];
+  for (const scenario of [
+    "live-child", "live-master", "changed-master-version", "changed-lineage",
+    "added-cancelled-child", "missing-child", "cross-profile-live", "cross-profile-cancelled",
+    "provider-403", "provider-429", "provider-503", "todoist-live", "incomplete-inventory",
+  ]) {
+    const state = new FakeState();
+    let purges = 0, taskReads = 0, masterReads = 0;
+    const inventoryReads = {};
+    state.purgeDeletedPairWithOutcome = async () => { purges++; return { ok: true, deletedCount: 1 }; };
+    const calendars = calendarSet();
+    const base = fakeClients({ value: task }, calendars, {});
+    const factory = async profile => {
+      const pair = await base(profile);
+      pair.todoist.getTask = async () => {
+        taskReads++;
+        if (scenario === "todoist-live" && taskReads > 1) return { ...task, is_deleted: false };
+        throw Object.assign(new Error("gone"), { status: 404 });
+      };
+      pair.calendar.listLinkedEventsByTodoistTaskId = async () => {
+        const count = inventoryReads[profile] = (inventoryReads[profile] || 0) + 1;
+        if (count === 1) return profile === "home" ? original : [];
+        if (profile === "work" && scenario.startsWith("cross-profile-"))
+          return [{ ...master, id: "new-work-alias", status: scenario.endsWith("live") ? "confirmed" : "cancelled" }];
+        if (profile !== "home") return [];
+        if (scenario.startsWith("provider-")) throw Object.assign(new Error("provider failure"), { status: Number(scenario.slice(9)) });
+        if (scenario === "live-child") return [master, { ...child, status: "confirmed" }];
+        if (scenario === "changed-lineage") return [master, { ...child, recurringEventId: "new-parent" }];
+        if (scenario === "added-cancelled-child") return [...original, { ...child, id: "new-child" }];
+        if (scenario === "missing-child") return [master];
+        return original;
+      };
+      if (scenario === "incomplete-inventory" && profile === "work" && inventoryReads.work)
+        delete pair.calendar.listLinkedEventsByTodoistTaskId;
+      pair.calendar.getEvent = async () => {
+        masterReads++;
+        if (masterReads > 1 && scenario === "live-master") return { ...master, status: "confirmed" };
+        if (masterReads > 1 && scenario === "changed-master-version") return { ...master, etag: "v2" };
+        return master;
+      };
+      return pair;
+    };
+    const sync = new ProjectAwareSynchronizer(state, undefined, factory);
+    await assert.rejects(sync.process({ ...delivery("race-" + scenario, task, task),
+      body: JSON.stringify({ event_name: "item:deleted", event_data: task, event_data_extra: { old_item: task } }) }),
+      /changed before cleanup|Multiple Calendar projections|provider failure|no longer verified deleted/, scenario);
+    assert.equal(purges, 0, scenario);
+    assert.equal(state.operations.length, 0, scenario);
+    for (const profile of Object.keys(calendars)) {
+      assert.deepEqual(calendars[profile].deleted, [], scenario);
+      assert.deepEqual(calendars[profile].created, [], scenario);
+    }
+    assert.equal(state.audits.some(a => a.action === "todoist_deleted_echo_noop"), false, scenario);
+  }
 });

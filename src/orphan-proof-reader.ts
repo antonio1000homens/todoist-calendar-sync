@@ -212,7 +212,6 @@ export async function collectOrphanInventory(op:OrphanDeletionOperation,sources:
   };
   const [target,...values]=await Promise.all([read(op.side,op.targetId),...opposite.map(id=>read(side,id))]);
   const providers:ProviderInventory[]=[];
-  let taskCount=0;
   for(const profile of allProfiles) {
     if(Date.now()>deadline)throw new OrphanEvidenceUnavailable("Full provider inventory timed out");
     const pair=await get(profile);
@@ -221,15 +220,7 @@ export async function collectOrphanInventory(op:OrphanDeletionOperation,sources:
       pair.calendar.listDelta(),
       pair.todoist.listProjectComments(profiles[profile].todoistProjectId,true),
     ]);
-    taskCount+=tasks.length;
-    if(taskCount>(sources.maxCommentScanTasks??100))
-      throw new OrphanEvidenceUnavailable("Too many tasks for complete legacy task-comment inventory");
-    const comments=projectComments.map(c=>({id:c.id,content:c.content||""}));
-    for(const task of tasks) {
-      if(Date.now()>deadline)throw new OrphanEvidenceUnavailable("Full task-comment inventory timed out");
-      const items=await pair.todoist.listTaskComments(task.id);
-      comments.push(...items.map(c=>({id:c.id,content:c.content||""})));
-    }
+    const comments=projectComments.filter(c=>!c.task_id&&!c.is_deleted).map(c=>({id:c.id,content:c.content||""}));
     providers.push({profile,tasks,events:delta.items,comments});
   }
   const rows=await fullStateRead(sources.db||documentClient,sources.maxRows??20000,deadline);

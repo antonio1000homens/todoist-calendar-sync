@@ -7,7 +7,7 @@ import { LambdaClient, ListEventSourceMappingsCommand, UpdateEventSourceMappingC
 import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { profiles } from "../dist/config.js";
 import { defaultProviderClientFactory } from "../dist/mutation-budget.js";
-import { buildProjectMappingIndex, LEGACY_TASK_COMMENT_MARKERS } from "../dist/mapping-comments.js";
+import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { beginErasureFence, finishErasureProtocol, inspectErasureFence } from "../dist/erasure-protocol.js";
 import { enterFencedErasure, finishFencedErasure } from "../dist/erasure-executor.js";
 import { restoreMappings } from "./erasure-mappings.mjs";
@@ -174,20 +174,11 @@ async function providers() {
   const relevant = indexed.parsed.filter(item => item.payload.taskId === taskId || item.payload.eventId === eventId);
   const malformed = indexed.malformed.filter(item =>
     item.comment.content?.includes(taskId) || (eventId && item.comment.content?.includes(eventId)));
-  let legacy = [];
-  if (task) {
-    const comments = await clients.todoist.listTaskComments(taskId);
-    legacy = comments.filter(comment => {
-      const lines = String(comment.content || "").split(/\r?\n/);
-      return LEGACY_TASK_COMMENT_MARKERS.has(lines[0]);
-    }).map(comment => ({id:comment.id,content:comment.content,taskId,
-      eventId:String(comment.content || "").split(/\r?\n/).find(line => line.startsWith("calendarEventId="))?.slice("calendarEventId=".length)}));
-  }
   return {
     task,event,linked:linked?.status === "cancelled" ? null : linked,
     comments:relevant.map(item => ({id:item.comment.id,content:item.comment.content,profile:item.payload.profile,
       taskId:item.payload.taskId,eventId:item.payload.eventId,seriesId:item.payload.seriesId})),
-    legacy,malformed:malformed.map(item=>({id:item.comment.id,error:item.error})),
+    malformed:malformed.map(item=>({id:item.comment.id,error:item.error})),
   };
 }
 function providerBlockers(data) {
@@ -211,8 +202,6 @@ function providerBlockers(data) {
   if (data.comments.some(item => item.profile !== profile || item.taskId !== taskId || item.eventId !== eventId || item.seriesId))
     blocks.push("Project mapping comment belongs to another item or recurrence");
   if (data.malformed.length) blocks.push("Unparseable mapping comments contain the selected identity");
-  if (data.legacy.some(item => !eventId || item.eventId !== eventId))
-    blocks.push("Legacy task comments refer to another or unknown Calendar event");
   return blocks;
 }
 function sameTarget(a, b) { return fingerprint(a) === fingerprint(b); }
@@ -226,9 +215,7 @@ function resumeProviderSnapshotMatches(current, journal) {
   if (current.event && fingerprint(current.event) !== expected.eventDigest) return false;
   if (current.linked && fingerprint(current.linked) !== expected.linkedDigest) return false;
   const comments = new Map((expected.comments || []).map(item => [item.id, item.digest]));
-  const legacy = new Map((expected.legacy || []).map(item => [item.id, item.digest]));
-  return current.comments.every(item => comments.get(item.id) === fingerprint(item.content))
-    && current.legacy.every(item => legacy.get(item.id) === fingerprint(item.content));
+  return current.comments.every(item => comments.get(item.id) === fingerprint(item.content));
 }
 async function saveJournal(journal) {
   await send(new PutCommand({ TableName:table, Item:{...journal, ...journalKey, updatedAt:new Date().toISOString()},
@@ -265,7 +252,7 @@ try {
     providerBefore:{todoist:observed.task ? {id:observed.task.id,title:observed.task.content,updatedAt:observed.task.updated_at} : null,
       calendar:observed.event ? {id:observed.event.id,title:observed.event.summary,etag:observed.event.etag} : null,
       linkedCalendar:observed.linked ? {id:observed.linked.id,status:observed.linked.status} : null,
-      matchingMappingComments:observed.comments.map(item=>item.id),matchingLegacyComments:observed.legacy.map(item=>item.id)},
+      matchingMappingComments:observed.comments.map(item=>item.id)},
     scanned:initialScan.scanned, classificationCounts:plan.counts, records:plan.records.map(publicInventoryRecord), blockers,
     operationId, admissionFence:{state:protocol.fence?.state || "not active",leases:protocol.leases.length},
     workerEventSources:mappingState,
@@ -283,7 +270,7 @@ try {
   const currentMappings = deployment.mappings;
   const enabledMappings = journal?.enabledMappings || currentMappings.filter(item=>item.State === "Enabled").map(item=>item.UUID);
   if (!journal) {
-    const taskComments = [...observed.comments,...observed.legacy];
+    const taskComments = observed.comments;
     await saveJournal({
       operationId, target,
       records:plan.records.map(({pk,sk,type,digest})=>({pk,sk,type,digest})),
@@ -292,7 +279,6 @@ try {
         eventDigest:observed.event ? fingerprint(observed.event) : undefined,
         linkedDigest:observed.linked ? fingerprint(observed.linked) : undefined,
         comments:observed.comments.map(item=>({id:item.id,digest:fingerprint(item.content)})),
-        legacy:observed.legacy.map(item=>({id:item.id,digest:fingerprint(item.content)})),
       },
       enabledMappings, stage:"prepared",
     });
@@ -317,7 +303,7 @@ try {
     // Provider mapping comments are durable reverse indexes. Clear only rows
     // whose validated payload matches this exact task/event selection, and
     // never leave breadcrumbs that can rebuild the erased Dynamo mappings.
-    for (const comment of [...secondProvider.comments,...secondProvider.legacy]) {
+    for (const comment of secondProvider.comments) {
       const current = await clients.todoist.getComment(comment.id);
       if (current.content !== comment.content) throw new Error("Mapping comment changed since inventory");
       await clients.todoist.deleteComment(comment.id);
@@ -334,7 +320,7 @@ try {
       catch (error) { if (!gone(error)) throw error; result.alreadyAbsent.push("calendar"); }
     } else if (eventId) result.alreadyAbsent.push("calendar");
     const afterProviders = await providers();
-    if (afterProviders.task || afterProviders.event || afterProviders.linked || afterProviders.comments.length || afterProviders.legacy.length)
+    if (afterProviders.task || afterProviders.event || afterProviders.linked || afterProviders.comments.length)
       throw new Error("Provider post-read is not absent: DynamoDB purge was not started");
     // Re-inventory after provider writes. Providers can generate late deliveries.
     const afterScan = await scan();
@@ -366,7 +352,7 @@ try {
     for (let check=0;check<2;check++) {
       const [remaining, checkProviders] = await Promise.all([scan(),providers()]);
       const leftover = planPurge(remaining.rows,target);
-      if (leftover.records.length || checkProviders.task || checkProviders.event || checkProviders.linked || checkProviders.comments.length || checkProviders.legacy.length) {
+      if (leftover.records.length || checkProviders.task || checkProviders.event || checkProviders.linked || checkProviders.comments.length) {
         throw new Error("Postflight detected retained or late-arriving state; inspect and resume");
       }
       if (!check) await sleep(500);

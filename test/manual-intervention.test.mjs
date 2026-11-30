@@ -678,7 +678,7 @@ test('unmapped conflicts no longer expose a manual retry action', async () => {
   assert.equal(notifier.updated.length, 0, 'the originating incident card stays open during reconciliation');
 });
 
-test('Calendar-only ambiguity does not create a manual decision', async () => {
+test('recurring Calendar identity ambiguity opens a review case without repair action', async () => {
   process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
   const decisions = new FakeDecisionStore();
   const notifier = new FakeNotifier();
@@ -707,12 +707,55 @@ test('Calendar-only ambiguity does not create a manual decision', async () => {
   const result = await service.observeAudit(
     { ...todoistDeleteDelivery(), kind: 'reconcile', id: 'reconcile-calendar-only' },
     'antonio',
-    'calendar_snapshot_recurring_identity_conflict',
+    'calendar_provider_pair_ambiguous',
     { eventId: 'series-event', seriesId: 'series-1', candidateTaskIds: ['task-a', 'task-b'] },
   );
 
+  assert.equal(result.caseStatus, 'open');
+  assert.equal(notifier.posted.length, 1);
+  assert.deepEqual(notifier.posted[0].permittedActions.map(action => action.id), ['repair_from_calendar', 'leave_unchanged']);
+  assert.equal(notifier.posted[0].context.repairEligible, false);
+});
+
+test('unsupported recurrence projection opens a Todoist-only review decision', async () => {
+  process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
+  const decisions = new FakeDecisionStore();
+  const notifier = new FakeNotifier();
+  const task = { id: 'task-unsupported', content: 'Quarterly on month end', due: {
+    date: '2027-01-31', string: 'every 3 months on the last day', is_recurring: true,
+  } };
+  let providerWrites = 0;
+  const service = new ManualInterventionService(decisions, notifier, async () => ({
+    todoist: { async getTask() { return task; }, async upsertTask() { providerWrites += 1; } },
+    calendar: {},
+  }), new FakePolicyStore());
+  const delivery = { ...todoistDeleteDelivery(), kind: 'todoist', id: 'unsupported-recurrence' };
+  const observed = await service.observeAudit(delivery, 'antonio', 'todoist_recurrence_unsupported_rule', {
+    taskId: task.id, outcome: 'source_left_unchanged', existingMirrorPreserved: false,
+  });
+
+  assert.equal(observed.caseStatus, 'open');
+  assert.equal(notifier.posted.length, 1);
+  assert.equal(notifier.posted[0].type, 'unsupported_recurrence');
+  assert.equal(notifier.posted[0].taskId, task.id);
+  assert.deepEqual(notifier.posted[0].permittedActions.map(action => action.id), ['keep_todoist_only']);
+  assert.equal(notifier.posted[0].context.todoistRecurrenceText, task.due.string);
+
+  await service.processManualDelivery({
+    ...todoistDeleteDelivery(), kind: 'manual', id: 'manual-unsupported-recurrence',
+    manual: { decisionId: notifier.posted[0].decisionId, action: 'keep_todoist_only', slackUserId: 'U123' },
+  }, { async syncBlocked() { return false; } });
+  assert.equal(decisions.decisions.get(notifier.posted[0].decisionId).status, 'resolved');
+  assert.equal(providerWrites, 0);
+});
+
+test('benign unsupported recurrence telemetry does not open an intervention case', async () => {
+  process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
+  const service = new ManualInterventionService(new FakeDecisionStore(), new FakeNotifier(), async () => ({}), new FakePolicyStore());
+  const result = await service.observeAudit(todoistDeleteDelivery(), 'antonio', 'todoist_recurrence_unsupported_rule', {
+    taskId: 'task-unsupported', outcome: 'source_left_unchanged', nonBlocking: true,
+  });
   assert.equal(result.caseStatus, 'not_actionable');
-  assert.equal(notifier.posted.length, 0);
 });
 
 test('reconciliation actions cannot be saved as automatic policies', async () => {
@@ -835,4 +878,67 @@ test('manual provider writes recheck a barrier established after initial decisio
   await service.processManualDelivery({id:'late-barrier',kind:'manual',profile:'antonio',mode:'aws',headers:{},body:'',
     manual:{decisionId:decision.decisionId,action:'calendar_wins'}},state);
   assert.ok(barrier);assert.equal(writes,0);assert.equal(decision.status,'pending');
+});
+
+
+test("pending Slack alerts offer a separate non-policy Dismiss alert button", () => {
+  for (const type of ["calendar_recurrence_conflict", "operational_dlq", "operational_reconciliation_stuck"]) {
+    const decision = decisionFor(type);
+    const blocks = decisionBlocks(decision);
+    assert.doesNotMatch(JSON.stringify(blocks), /gcp_sync_decision_open_review|calendar-sync\.alf-broadcast\.co\.uk\/review/);
+    const buttons = blocks.flatMap(block => block.elements || [])
+      .filter(button => button.action_id === "gcp_sync_decision_dismiss_alert");
+    assert.equal(buttons.length, 1);
+    assert.equal(buttons[0].text.text, "Dismiss alert");
+    assert.equal(buttons[0].style, undefined);
+    assert.deepEqual(JSON.parse(buttons[0].value), {
+      realm: "gcp-sync", profile: decision.profile, decisionId: decision.decisionId,
+      action: "dismiss_alert", confirmRequired: false,
+    });
+    assert.equal(MANUAL_DECISION_CATALOG[type].actions.some(a => a.id === "dismiss_alert"), false);
+    assert.equal(decisionBlocks({ ...decision, status: "resolved" }).flatMap(b => b.elements || [])
+      .some(b => b.action_id === "gcp_sync_decision_dismiss_alert"), false);
+  }
+});
+
+test("Slack dismissal closes only the exact review using its current message and revision", async () => {
+  for (const scenario of ["success", "repeat", "wrong-profile", "old-message", "missing-user",
+    "auto-policy", "not-open", "repair-raced"]) {
+    const store = new FakeDecisionStore(), notifier = new FakeNotifier();
+    const decision = decisionFor("operational_dlq", { slackChannelId: "C123", slackMessageTs: "123.456" });
+    store.decisions.set(decision.decisionId, decision);
+    let calls = 0;
+    const review = {
+      async getCase(id) {
+        assert.equal(id, decision.decisionId);
+        return { id, profile: decision.profile, updatedAt: "revision-1",
+          status: scenario === "not-open" ? "repairing" : "open" };
+      },
+      async dismissCase(id, result, guard) {
+        calls++;
+        assert.equal(id, decision.decisionId);
+        assert.deepEqual(guard, { profile: "antonio", updatedAt: "revision-1", channel: "C123", messageTs: "123.456", userId: "U123" });
+        if (scenario === "repair-raced") throw Object.assign(new Error("changed"), { status: 409 });
+        await store.finish(id, "resolved", result, guard.userId);
+        return { id, status: "dismissed" };
+      },
+    };
+    const forbidden = () => { throw new Error("dismissal must not perform sync work"); };
+    const service = new ManualInterventionService(store, notifier, forbidden,
+      new Proxy({}, { get: () => forbidden }), forbidden, review);
+    const state = new Proxy({}, { get: () => forbidden });
+    const delivery = {
+      ...todoistDeleteDelivery(), kind: "manual", profile: scenario === "wrong-profile" ? "home" : "antonio",
+      manual: { decisionId: decision.decisionId, action: "dismiss_alert",
+        slackUserId: scenario === "missing-user" ? undefined : scenario === "auto-policy" ? "AUTO_POLICY" : "U123",
+        slackChannelId: "C123", slackMessageTs: scenario === "old-message" ? "old" : "123.456" },
+    };
+    await service.processManualDelivery(delivery, state);
+    if (scenario === "repeat") await service.processManualDelivery(delivery, state);
+    const successful = scenario === "success" || scenario === "repeat";
+    assert.equal(calls, successful || scenario === "repair-raced" ? 1 : 0, scenario);
+    assert.equal(decision.status, successful ? "resolved" : "pending", scenario);
+    assert.equal(notifier.updated.length, successful ? scenario === "repeat" ? 2 : 1 : 0, scenario);
+    if (successful) assert.match(notifier.updated[0].text, /Dismissed.*remain unchanged/);
+  }
 });

@@ -3,13 +3,14 @@ import {defaultProviderClientFactory} from "./mutation-budget.js";
 import { acquireErasureProtocolLease, ErasureEpochChangedError, getErasureEpoch } from "./erasure-protocol.js";
 import { googleCredentials, profileForTodoistProject, profiles, todoistToken } from "./config.js";
 import { attachProjectCommentReference, deleteMappingComments } from "./mapping-comments.js";
-import { GoogleCalendar, Todoist } from "./providers.js";
+import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
 import { hasCanonicalState, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
 import { hasGuardedRecoveryDispatchCandidate } from "./guarded-recovery-dispatch.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { executePhaseBNativeMove } from "./todoist-phase-b-native-move-executor.js";
 import {
+  calendarRuleMatches,
   calendarRecurrenceMatchesTodoist,
   recurrenceEffectiveStart,
   recurrenceOriginalStart,
@@ -179,8 +180,9 @@ export class ProjectAwareSynchronizer {
     // Tests inject a no-write runner; production always uses the verified
     // provider executor, which claims durable two-profile controls first.
     private readonly nativeMoveRunner: typeof executePhaseBNativeMove = executePhaseBNativeMove,
+    onCalendarItemCompleted?: (replayVerified: boolean) => void,
   ) {
-    this.delegate = new Synchronizer(state, scheduleOrphan, clientFactory);
+    this.delegate = new Synchronizer(state, scheduleOrphan, clientFactory, onCalendarItemCompleted);
   }
 
   private async clients(profile: Profile): Promise<ClientPair> {
@@ -366,7 +368,107 @@ export class ProjectAwareSynchronizer {
     const rawPayload = JSON.parse(delivery.body) as TodoistWebhookPayload;
     if (!rawPayload.event_data?.id) return;
 
-    const mapping = await this.delegate.providerMappingByTaskAnyProfile(rawPayload.event_data.id);
+    const eventTask=rawPayload.event_data;
+    const localRoute=profileForTodoistProject(eventTask.project_id);
+    const deletion=todoistCalendarLifecycle(rawPayload);
+    const deletionOldProjectId=rawPayload.event_data_extra?.old_item?.project_id;
+    const sameProjectDeletion=deletion?.reason==="deleted"&&localRoute===delivery.profile
+      &&(!deletionOldProjectId||deletionOldProjectId===eventTask.project_id);
+    const localClients=sameProjectDeletion?await this.clients(delivery.profile):undefined;
+    let mapping:Mapping|undefined=sameProjectDeletion
+      ? await this.delegate.providerMappingByTask(delivery.profile,eventTask.id,localClients!.todoist)
+      : await this.delegate.providerMappingByTaskAnyProfile(eventTask.id);
+    if(sameProjectDeletion&&!mapping)
+      mapping=await this.state.getMappingByTaskAnyProfile?.(eventTask.id);
+    const retainedBeforeDeletion = deletion?.reason === "deleted"
+      ? await this.completedProjectionsByTaskAnyProfile(eventTask.id) : [];
+    if (!mapping && !retainedBeforeDeletion.length
+      && deletion?.reason === "deleted" && localRoute === delivery.profile) {
+      // A missing mapping does not prove that another calendar has no native
+      // correlation. Resolve every managed calendar before choosing an owner.
+      const aliases: Mapping[] = [];
+      const aliasEvidence = new Map<Profile, string | undefined>();
+      const cancelledSeries: Array<{ profile: Profile; eventIds: string[]; seriesIds: string[] }> = [];
+      for (const profile of Object.keys(profiles) as Profile[]) {
+        const clients=profile===delivery.profile&&localClients?localClients:await this.clients(profile);
+        const inspected = await inspectCalendarDeletionAliases(clients.calendar, profile, eventTask.id);
+        aliasEvidence.set(profile, inspected.evidenceFingerprint);
+        const alias = inspected.alias;
+        if (inspected.cancelledSeries) cancelledSeries.push({ profile, ...inspected.cancelledSeries });
+        if (alias && alias.status !== "cancelled"
+          && !retainedBeforeDeletion.some(item => item.profile === profile && item.eventId === alias.id)) {
+          const correlated = this.delegate.mappingFromCalendarCorrelation(profile, alias);
+          if (correlated && correlated.taskId !== eventTask.id)
+            throw new Error(`Calendar correlation does not match Todoist task ${eventTask.id}`);
+          aliases.push(correlated || { profile, eventId: alias.id, taskId: eventTask.id, updatedAt: alias.updated || new Date().toISOString() });
+        }
+      }
+      if (aliases.length > 1 || cancelledSeries.length > 1 || (aliases.length && cancelledSeries.length))
+        throw new Error(`Todoist task ${eventTask.id} has Calendar correlations in multiple profiles`);
+      mapping = aliases[0];
+      if (!mapping) {
+        try {
+          const current = await (localClients || await this.clients(delivery.profile)).todoist.getTask(eventTask.id);
+          if (!current.is_deleted) return this.state.audit(delivery.profile,"todoist_stale_delete_replay_suppressed",{
+            taskId:eventTask.id,currentUpdatedAt:current.updated_at,
+          });
+        } catch(error) {
+          if (Number((error as {status?:number}).status)!==404) throw error;
+        }
+        const cancelled = cancelledSeries[0];
+        if (cancelled) {
+          if (delivery.mode !== "aws" || !await this.state.mutationAllowed(cancelled.profile)
+            || await this.state.syncBlocked(cancelled.profile, { taskId: eventTask.id })) {
+            return this.state.audit(cancelled.profile, "todoist_cancelled_series_cleanup_suppressed", { taskId: eventTask.id });
+          }
+          const release = await acquireMoveWriterLeases([cancelled.profile], delivery.profile);
+          try {
+            // Re-check mappings and retained history after acquiring the writer
+            // lease, and do not treat partially cleaned operational rows as a noop.
+            if (await this.delegate.providerMappingByTask(cancelled.profile, eventTask.id)
+              || (await this.completedProjectionsByTaskAnyProfile(eventTask.id)).length)
+              throw new Error("Cancelled series correlation changed before cleanup; retry or review");
+            // The lease fences worker writers, not external provider edits.
+            // Refresh Todoist absence and every exact-task Calendar inventory
+            // (including the direct recurring master read) immediately before
+            // the conditional purge. Any changed or incomplete evidence fails
+            // closed, including a new alias in a different managed calendar.
+            if (await this.state.getMappingByTaskAnyProfile?.(eventTask.id)
+              || !await this.state.mutationAllowed(cancelled.profile)
+              || await this.state.syncBlocked(cancelled.profile, { taskId: eventTask.id }))
+              throw new Error("Cancelled series cleanup admission changed; retry or review");
+            try {
+              const current = await (localClients || await this.clients(delivery.profile)).todoist.getTask(eventTask.id);
+              if (current.id !== eventTask.id || !current.is_deleted)
+                throw new Error("Todoist task no longer verified deleted; retry or review");
+            } catch (error) {
+              if (Number((error as { status?: number }).status) !== 404) throw error;
+            }
+            for (const profile of Object.keys(profiles) as Profile[]) {
+              const clients = profile === delivery.profile && localClients ? localClients : await this.clients(profile);
+              const fresh = await inspectCalendarDeletionAliases(clients.calendar, profile, eventTask.id);
+              const expected = aliasEvidence.get(profile);
+              if (!expected || !fresh.evidenceFingerprint || fresh.evidenceFingerprint !== expected)
+                throw new Error("Calendar deletion alias evidence changed before cleanup; retry or review");
+            }
+            const outcome = await this.state.purgeDeletedPairWithOutcome({
+              ...cancelled, taskId: eventTask.id,
+            });
+            if (!outcome.ok) throw new Error("Cancelled series state changed during cleanup; retry or review");
+            if (outcome.deletedCount) {
+              await this.state.recordMutation(cancelled.profile);
+              return this.state.audit(cancelled.profile, "todoist_deleted_series_state_cleaned", {
+                taskId: eventTask.id, deletedCount: outcome.deletedCount, meaningfulMutation: true,
+              });
+            }
+          } finally { await release(); }
+        }
+        return this.state.audit(delivery.profile,"todoist_deleted_echo_noop",{
+          taskId:eventTask.id,verifiedLocalRoute:true,verifiedNoCrossProfileCorrelation:true,
+          meaningfulMutation:false,
+        });
+      }
+    }
     const controlProfile = mapping?.profile || profileForTodoistProject(rawPayload.event_data.project_id) || delivery.profile;
     if (await this.state.syncBlocked(controlProfile, { taskId: rawPayload.event_data.id, eventId: mapping?.eventId })) {
       const recoverable=await hasGuardedRecoveryDispatchCandidate({
@@ -392,11 +494,23 @@ export class ProjectAwareSynchronizer {
     const lifecycle = todoistCalendarLifecycle(payload);
     if (!lifecycle) return;
 
+    // Retained completions can belong to a different profile than the live
+    // projection. Give each owner its own guarded deletion decision.
+    if (mapping && lifecycle.reason === "deleted") {
+      for (const owner of new Set(retainedBeforeDeletion.map(item => item.profile))) {
+        if (owner === mapping.profile) continue;
+        const release = await acquireMoveWriterLeases([owner], delivery.profile);
+        try { await this.delegate.process({ ...delivery, profile: owner, body: JSON.stringify(payload) }); }
+        finally { await release(); }
+      }
+    }
+
     // Completed projections remain terminal even after their active mapping is
     // removed. Resolve the durable owner before project-transition handling so
     // a later item:updated/project move cannot rediscover and delete history.
     if (!mapping) {
-      const retained = await this.completedProjectionsByTaskAnyProfile(task.id);
+      const retained = deletion?.reason === "deleted" ? retainedBeforeDeletion
+        : await this.completedProjectionsByTaskAnyProfile(task.id);
       if (retained.length) {
         const ownerProfiles = [...new Set(retained.map((projection) => projection.profile))];
         if (lifecycle.reason === "deleted") {
@@ -429,6 +543,14 @@ export class ProjectAwareSynchronizer {
           ownerProfiles,
         });
       }
+    }
+
+    if (mapping && lifecycle.reason === "deleted" && localRoute === delivery.profile
+      && (!rawPayload.event_data_extra?.old_item?.project_id
+        || rawPayload.event_data_extra.old_item.project_id === eventTask.project_id)) {
+      const release = await acquireMoveWriterLeases([mapping.profile], delivery.profile);
+      try { return await this.delegate.process({ ...delivery, profile: mapping.profile, body: JSON.stringify(payload) }); }
+      finally { await release(); }
     }
 
     // Completion is terminal for synchronization. Preserve the projection in
@@ -467,6 +589,18 @@ export class ProjectAwareSynchronizer {
         && todoistPhaseBCandidate(rawPayload.event_data, {
           start: originalDue, source: "verified_original_schedule",
         }).reason === "provider_readback_required");
+      const phaseBFamily = Boolean(task.due?.is_recurring && originalDue
+        && todoistPhaseBCandidate(task, {
+          start: originalDue, source: "verified_current_schedule",
+        }).family);
+      if (transition.action === "create_projection" && explicitProjectChange && phaseBFamily
+        && mapping?.todoistPhaseBVersion !== 1 && !nativeSource && !mapping?.seriesId) {
+        return this.state.audit(mapping?.profile || transition.fromProfile || delivery.profile,
+          "todoist_project_recurrence_unsupported", {
+            taskId: task.id, fromProfile: transition.fromProfile, toProfile: transition.toProfile,
+            outcome: "source_left_unchanged", existingMirrorPreserved: Boolean(mapping), nonBlocking: true,
+          });
+      }
       if ((transition.action === "move_projection" || transition.action === "create_projection")
         && lifecycle.action === "upsert" && task.due?.is_recurring
         && !todoistRecurrenceToRrule(task)
@@ -595,7 +729,8 @@ export class ProjectAwareSynchronizer {
       }
     }
 
-    const destinationProfile = transition.toProfile || mapping?.profile;
+    const destinationProfile = lifecycle.reason === "deleted" && mapping?.profile
+      ? mapping.profile : transition.toProfile || mapping?.profile;
     if (!destinationProfile) return;
     const releaseDestinationWriter = await acquireMoveWriterLeases([destinationProfile], delivery.profile);
     try {
@@ -697,7 +832,7 @@ export class ProjectAwareSynchronizer {
     }
     if (!approved && existingEvent?.status === "cancelled") existingEvent = undefined;
     const calendarWriteRequired = !existingEvent || !hasCanonicalState(existingEvent, task)
-      || Boolean(requestedRrule && !existingEvent.recurrence?.includes(requestedRrule));
+      || Boolean(requestedRrule && !calendarRuleMatches(existingEvent, requestedRrule));
     const stored = existingEvent && !calendarWriteRequired
       ? existingEvent
       : approved
@@ -706,7 +841,7 @@ export class ProjectAwareSynchronizer {
         )
         : await clients.calendar.upsertEvent(toCalendarEvent(task, existingEvent), existingEvent?.id);
     if (calendarWriteRequired) await this.state.recordMutation(destinationProfile);
-    if (requestedRrule && !stored.recurrence?.includes(requestedRrule)) {
+    if (requestedRrule && !calendarRuleMatches(stored, requestedRrule)) {
       let rollback = "unavailable";
       try {
         if (existingEvent && existingEvent.id === stored.id && stored.etag) {
