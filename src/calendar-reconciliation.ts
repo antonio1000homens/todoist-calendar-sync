@@ -1,7 +1,8 @@
 import { profiles } from "./config.js";
 import {calendarReplaySourceIds} from "./calendar-provenance.js";
 import { otherProfileCalendarOrganizer } from "./calendar-profile-ownership.js";
-import { attachProjectCommentReference, deleteMappingComments } from "./mapping-comments.js";
+import { attachProjectCommentReference, buildProjectMappingIndex, deleteExactTaskProjectMappingComments, deleteMappingComments } from "./mapping-comments.js";
+import { MutationBudgetExhaustedError } from "./mutation-budget.js";
 import {
   createBudgetedClientFactory,
   defaultProviderClientFactory,
@@ -437,6 +438,118 @@ export async function reconcileUnmappedCalendar(
     });
   };
 
+  // A missing mirror is not grounds to delete a Calendar-native series.
+  // Retire only the exact stale identity. Creation is intentionally deferred
+  // to a fresh snapshot, which re-runs the ordinary duplicate/ownership checks.
+  const retireMissingRecurringLink = async (
+    master: CalendarEvent, active: CalendarEvent, seriesId: string, links: Array<Mapping | undefined>,
+  ): Promise<boolean> => {
+    const sharedIds = (event: CalendarEvent) => [event.extendedProperties?.shared?.taskId,
+      event.extendedProperties?.shared?.syncTaskId].filter((id): id is string => Boolean(id));
+    const observedIds = [...new Set([...sharedIds(master), ...sharedIds(active)])];
+    if (observedIds.length !== 1) return false;
+    const taskId = observedIds[0], projectId = profiles[profile].todoistProjectId;
+    const eventIds = [master.id, active.id];
+    // Never recreate a Todoist-originated projection, split history, completed
+    // active occurrence, or a series with another plausible live counterpart.
+    const belongs = (mapping: Mapping) => mapping.profile === profile && mapping.taskId === taskId
+      && (!mapping.projectId || mapping.projectId === projectId)
+      && (!mapping.calendarId || mapping.calendarId === profiles[profile].calendarId)
+      && (!mapping.seriesId || mapping.seriesId === seriesId)
+      && mapping.seriesId !== taskId
+      && (!mapping.masterEventId || mapping.masterEventId === master.id)
+      && [master.id, active.id].includes(mapping.eventId)
+      && (!mapping.activeInstanceId || mapping.activeInstanceId === active.id);
+    const isSafe = (event: CalendarEvent) => {
+      const props = event.extendedProperties?.shared || {};
+      return sharedIds(event).every(id => id === taskId)
+        && (!props.syncProfile || props.syncProfile === profile)
+        && (!props.syncCalendarId || props.syncCalendarId === profiles[profile].calendarId)
+        && (!props.syncMasterEventId || props.syncMasterEventId === master.id)
+        && (!props.syncSeriesId || props.syncSeriesId === seriesId)
+        && props.syncRecurrenceOwner !== "todoist" && !props.syncHistoryOnly
+        && !props.syncHistoryTaskId && !props.syncHistoryMasterId && !props.syncHistorySuccessorId;
+    };
+    if (!links.every(link => !link || belongs(link)) || !isSafe(master) || !isSafe(active)) return false;
+    if (tasks.some(task => task.id === taskId || (
+      normalizedText(task.content).toLocaleLowerCase() === normalizedText(active.summary).toLocaleLowerCase()
+      && startsMatch(active, task)))) return false;
+    if (!pair.calendar.getEvent || !pair.calendar.updateSharedEventPropertiesIfUnchanged
+      || !state.purgeDeletedPair || !pair.todoist.listProjectComments) return false;
+    const missing = async (todoist: typeof pair.todoist): Promise<boolean> => {
+      try { await todoist.getTask(taskId); return false; }
+      catch (error) { if (Number((error as {status?:number}).status) === 404) return true; throw error; }
+    };
+    if (!await missing(pair.todoist)) return false;
+    for (const other of Object.keys(profiles) as Profile[]) {
+      if (other === profile) continue;
+      const otherPair = await clientFactory(other);
+      if (!await missing(otherPair.todoist)) return false;
+      const index = buildProjectMappingIndex(await otherPair.todoist.listProjectComments(profiles[other].todoistProjectId,true));
+      if (index.byTaskId.has(taskId)) return false;
+    }
+    if (await controlsBlockRecovery(eventIds,taskId)) return true;
+    if (!await canMutate(master.id,taskId)) return true;
+    if (await completionBlocksRecovery(active.id,true)) return true;
+    const comments = await pair.todoist.listProjectComments(projectId,true);
+    const index = buildProjectMappingIndex(comments);
+    const candidates = index.parsed.filter(entry => entry.payload.taskId === taskId
+      || eventIds.includes(entry.payload.eventId) || entry.payload.masterEventId === master.id
+      || entry.payload.seriesId === seriesId);
+    if (index.malformed.some(entry => [taskId,...eventIds].some(id => entry.comment.content?.includes(id)))
+      || candidates.some(entry => !belongs(entry.payload as Mapping))) return false;
+    const liveMaster = await pair.calendar.getEvent(master.id);
+    const liveActive = await pair.calendar.getEvent(active.id);
+    if (!liveMaster.etag || !liveActive.etag || liveMaster.id !== master.id || liveActive.id !== active.id
+      || liveMaster.status !== "confirmed" || liveActive.status !== "confirmed"
+      || liveActive.recurringEventId !== master.id
+      || liveMaster.etag !== master.etag || liveActive.etag !== active.etag
+      || !isSafe(liveMaster) || !isSafe(liveActive)
+      || ![liveMaster,liveActive].some(event => sharedIds(event).includes(taskId))) return false;
+    // Reserve the whole operation before changing any durable state. Partial
+    // failures leave at least one stale provider tag for a subsequent retry.
+    const needed = candidates.length + 2;
+    if (mutationBudget.remaining < needed)
+      throw new MutationBudgetExhaustedError(mutationBudget.limit,mutationBudget.used,
+        "calendar","retireMissingRecurringLink",profile,needed);
+    if (!await missing(pair.todoist)) return false;
+    if (!await state.purgeDeletedPair({profile,taskId,eventIds,seriesIds:[seriesId,master.id],
+      verifiedLegacyRecurrenceEventId:master.id}))
+      throw new Error("Stale recurring correlation state changed concurrently; retry or review");
+    await deleteExactTaskProjectMappingComments(pair.todoist,comments,{profile,projectId,taskId,eventIds});
+    // Update the active instance first only when its tag is independent of
+    // the master. Clearing the master first avoids creating an unnecessary
+    // exception merely to remove inherited properties.
+    const unlink = async (event: CalendarEvent): Promise<void> => {
+      if (!isSafe(event) || event.status !== "confirmed" || !event.etag)
+        throw new Error("Calendar recurring identity changed during stale-link cleanup");
+      if (!sharedIds(event).includes(taskId)) return;
+      const patch: Record<string,null> = {};
+      for (const key of Object.keys(event.extendedProperties?.shared || {}))
+        if (key === "taskId" || key === "taskUrl" || key === "originalSummary"
+          || key.startsWith("sync") || key.startsWith("todoist")) patch[key] = null;
+      await pair.calendar.updateSharedEventPropertiesIfUnchanged(event.id,event.etag,patch);
+      const readback = await pair.calendar.getEvent(event.id);
+      if (readback.id !== event.id || readback.status !== "confirmed"
+        || Object.keys(patch).some(key => readback.extendedProperties?.shared?.[key] != null))
+        throw new Error("Calendar stale recurring correlation removal did not verify");
+      await state.recordMutation(profile);
+    };
+    await unlink(liveMaster);
+    const currentActive = await pair.calendar.getEvent(active.id);
+    if (currentActive.id !== active.id || currentActive.recurringEventId !== master.id
+      || JSON.stringify(currentActive.start) !== JSON.stringify(liveActive.start)
+      || JSON.stringify(currentActive.end) !== JSON.stringify(liveActive.end))
+      throw new Error("Calendar active occurrence changed during stale-link cleanup");
+    await unlink(currentActive);
+    summary.skipped += 1;
+    await state.audit(profile,"calendar_snapshot_missing_recurring_link_retired",{
+      taskId,masterEventId:master.id,eventId:active.id,seriesId,
+      outcome:"calendar_preserved_retry_on_fresh_snapshot",
+    });
+    return true;
+  };
+
   const createOrBindSeries = async (master: CalendarEvent): Promise<void> => {
     const seriesId = master.iCalUID || master.id;
     if (await controlsBlockRecovery([master.id])) return;
@@ -526,10 +639,6 @@ export async function reconcileUnmappedCalendar(
     if (await controlsBlockRecovery([master.id,active.id])) return;
     const existingMapping = await mappingSync.providerMappingByEvent(profile, active.id, pair.todoist)
       || await mappingSync.providerMappingByEvent(profile, master.id, pair.todoist);
-    if (existingMapping && !existingLink) {
-      summary.skipped += 1;
-      return;
-    }
     if (await completionBlocksRecovery(active.id)) return;
 
     const recurrence = (finiteWeekly || nativeRecurrence) && seriesTimeZone
@@ -565,6 +674,11 @@ export async function reconcileUnmappedCalendar(
       }
     }
 
+    if (await retireMissingRecurringLink(master,active,seriesId,[existingLink,existingMapping])) return;
+    if (existingMapping && !existingLink) {
+      summary.skipped += 1;
+      return;
+    }
     if (existingLink) {
       // Rebind only the exact standalone/master pair. The provider IDs prove
       // identity; an old ownership marker or recurrence row is unnecessary.

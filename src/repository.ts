@@ -60,7 +60,7 @@ interface DeletedPairCleanupInput {
   taskId: string;
   eventIds: string[];
   seriesIds?: string[];
-  /** Exact Calendar event whose deletion the caller independently verified. */
+  /** Exact Calendar event whose deletion or stale retained-series correlation the caller independently verified. */
   verifiedLegacyRecurrenceEventId?: string;
 }
 
