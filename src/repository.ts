@@ -8,6 +8,7 @@ import {
   PutCommand,
   QueryCommand,
   TransactWriteCommand,
+  type TransactWriteCommandInput,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { documentClient as client, pacedScan } from "./dynamodb-capacity.js";
@@ -53,6 +54,38 @@ const CIRCUIT_OPEN_MS = 5 * 60_000;
 // split coordination only for the lifetime of an in-flight writer; an
 // interrupted operation must not become a permanent reconciliation fence.
 const FUTURE_SERIES_SPLIT_LEASE_SECONDS = 16 * 60;
+
+interface DeletedPairCleanupInput {
+  profile: Profile;
+  taskId: string;
+  eventIds: string[];
+  seriesIds?: string[];
+  /** Exact Calendar event whose deletion the caller independently verified. */
+  verifiedLegacyRecurrenceEventId?: string;
+}
+
+export type DeletionCleanupConflict = "identity_conflict" | "transaction_conflict";
+
+type DeletedPairCleanupOutcome =
+  | { ok: true; deletedCount: number; outcome: "deleted" | "already_absent" }
+  | { ok: false; deletedCount: 0; outcome: DeletionCleanupConflict };
+
+const deletionSnapshotFields = [
+  "updatedAt", "profile", "taskId", "eventId", "seriesId", "owner", "masterEventId",
+  "activeInstanceId", "side", "providerId", "identity", "baseline", "sourceUpdatedAt",
+  "deliveryId", "oldEventId", "operationId", "status", "sourceDueDate", "sourcePolicy",
+  "sourceFingerprint", "candidateEventId", "oldMasterId", "newMasterId",
+  "previousOccurrence", "startedAt", "completedAt", "expiresAt",
+];
+
+function isLegacyEventRecurrence(row: Record<string, unknown>): boolean {
+  // The retired recordRecurrence writer stored exactly these four attributes.
+  return Object.keys(row).length === 4
+    && Object.hasOwn(row, "pk") && row.sk === "STATE"
+    && typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt))
+    && Array.isArray(row.recurrence) && row.recurrence.length > 0
+    && row.recurrence.every(rule => typeof rule === "string" && rule.length > 0);
+}
 
 export interface ReconciliationState {
   profile: Profile;
@@ -1665,21 +1698,25 @@ export class StateRepository {
    * Audit and delivery records are deliberately retained for deduplication and
    * diagnostics; they are not mapping sources.
    */
-  async purgeDeletedPair(input: { profile: Profile; taskId: string; eventIds: string[]; seriesIds?: string[] }): Promise<boolean> {
+  async purgeDeletedPair(input: DeletedPairCleanupInput): Promise<boolean> {
     return (await this.purgeDeletedPairWithOutcome(input)).ok;
   }
 
-  async purgeDeletedPairWithOutcome(input: { profile: Profile; taskId: string; eventIds: string[]; seriesIds?: string[] }): Promise<{ ok: boolean; deletedCount: number }> {
+  async purgeDeletedPairWithOutcome(input: DeletedPairCleanupInput): Promise<DeletedPairCleanupOutcome> {
     const {profile,taskId}=input;
     const eventIds=[...new Set(input.eventIds.filter(Boolean))];
     const seriesIds=[...new Set((input.seriesIds||[]).filter(Boolean))];
     if(!taskId||!eventIds.length) throw new Error("Verified deletion cleanup requires exact task and event identities");
     await assertReplayAdmissionIfEnabled({profile,taskId,eventIds});
+    const verifiedEventId = input.verifiedLegacyRecurrenceEventId;
+    const legacyEventId = verifiedEventId && eventIds.includes(verifiedEventId) ? verifiedEventId : undefined;
+    const legacyKey = legacyEventId ? `RECURRENCE#${profile}#${legacyEventId}` : undefined;
+    const recurrenceIds = [...new Set(legacyEventId ? [...seriesIds, legacyEventId] : seriesIds)];
     const table=this.ensureTable();
     const keys=[
       key(`TASK#${profile}#${taskId}`,"MAP"), key(`TASKOWNER#${taskId}`,"MAP"),
       ...eventIds.map(id=>key(`EVENT#${profile}#${id}`,"MAP")),
-      ...seriesIds.map(id=>key(`RECURRENCE#${profile}#${id}`)),
+      ...recurrenceIds.map(id=>key(`RECURRENCE#${profile}#${id}`)),
       key(`BASELINE#${profile}#TASK#${taskId}`,"RECONCILE"),
       key(`VERSION#TASK#${taskId}`),
       key(`ANNUAL_RECOVERY#${profile}#${taskId}`),
@@ -1691,7 +1728,9 @@ export class StateRepository {
       TableName:table,Key,ConsistentRead:true,ReturnConsumedCapacity:"TOTAL",
     }))));
     const readCapacityUnits=snapshots.reduce((sum,result)=>sum+Number(result.ConsumedCapacity?.CapacityUnits||0),0);
-    const items:Record<string,unknown>[]=[];
+    const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [];
+    const legacyRowIndex = keys.findIndex(({ pk }, index) =>
+      pk === legacyKey && snapshots[index].Item && isLegacyEventRecurrence(snapshots[index].Item));
     let identityConflict=false;
     for(let i=0;i<keys.length;i++) {
       const row=snapshots[i].Item;
@@ -1705,7 +1744,14 @@ export class StateRepository {
       if(isEvent&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId||pk.slice(`EVENT#${profile}#`.length))))) {identityConflict=true;continue;}
       if(pk===`TASK#${profile}#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
       if(pk===`TASKOWNER#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
-      if(isRecurrence&&(row.profile!==profile||row.taskId!==taskId||!seriesIds.includes(String(row.seriesId)))) {identityConflict=true;continue;}
+      if (isRecurrence && i !== legacyRowIndex) {
+        const matchesSeries = row.profile === profile && row.taskId === taskId
+          && typeof row.seriesId === "string" && seriesIds.includes(row.seriesId)
+          && pk === `RECURRENCE#${profile}#${row.seriesId}`;
+        const conflictsWithVerifiedPair = legacyKey && [row.eventId, row.masterEventId, row.activeInstanceId]
+          .some(id => id !== undefined && (typeof id !== "string" || !eventIds.includes(id)));
+        if (!matchesSeries || conflictsWithVerifiedPair) { identityConflict = true; continue; }
+      }
       if(isAnnualRecovery&&(row.profile!==profile||row.taskId!==taskId
         ||!eventIds.includes(String(row.oldEventId)))) {identityConflict=true;continue;}
       if(isFutureSplit&&(row.profile!==profile||row.taskId!==taskId
@@ -1719,10 +1765,22 @@ export class StateRepository {
       const values:Record<string,unknown>={":pk":pk};
       const predicates=["#pk = :pk"];
       let attrIndex=0;
-      for(const field of ["updatedAt","profile","taskId","eventId","seriesId","owner","masterEventId","activeInstanceId","side","providerId","identity","baseline","sourceUpdatedAt","deliveryId","oldEventId","operationId","status","sourceDueDate","sourcePolicy","sourceFingerprint","candidateEventId","oldMasterId","newMasterId","previousOccurrence","startedAt","completedAt","expiresAt"]) {
-        if(!Object.hasOwn(row,field)) continue;
-        const name=`#a${attrIndex}`,value=`:v${attrIndex++}`;
-        names[name]=field;values[value]=row[field];predicates.push(`${name} = ${value}`);
+      const fields = i === legacyRowIndex
+        ? [...deletionSnapshotFields, "recurrence", "lookupPk", "lookupSk"]
+        : deletionSnapshotFields;
+      for (const field of fields) {
+        const present = Object.hasOwn(row, field);
+        if (!present && legacyRowIndex < 0) continue;
+        const index = attrIndex++;
+        const name = `#a${index}`;
+        names[name] = field;
+        if (present) {
+          const value = `:v${index}`;
+          values[value] = row[field];
+          predicates.push(`${name} = ${value}`);
+        } else {
+          predicates.push(`attribute_not_exists(${name})`);
+        }
       }
       items.push({Delete:{TableName:table,Key:keys[i],ConditionExpression:predicates.join(" AND "),
         ExpressionAttributeNames:names,ExpressionAttributeValues:values}});
@@ -1730,25 +1788,36 @@ export class StateRepository {
     if(identityConflict) {
       logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
         candidateDeleteCount:items.length,outcome:"identity_conflict"},"state-repository");
-      return { ok: false, deletedCount: 0 };
+      return { ok: false, deletedCount: 0, outcome: "identity_conflict" };
     }
     if(!items.length) {
       logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
         candidateDeleteCount:0,writeCapacityUnits:0,outcome:"already_absent"},"state-repository");
-      return { ok: true, deletedCount: 0 };
+      return { ok: true, deletedCount: 0, outcome: "already_absent" };
     }
+    // A legacy payload carries no task ID. An index created after the reads
+    // could bind it to a different pair, so keep the observed absences atomic
+    // with the recurrence and version deletes.
+    const absentChecks = legacyRowIndex < 0 ? [] : keys.flatMap((Key, index) =>
+      snapshots[index].Item ? [] : [{
+        ConditionCheck: { TableName: table, Key, ConditionExpression: "attribute_not_exists(pk)" },
+      }]);
     try {
-      const result=await client.send(new TransactWriteCommand({TransactItems:items as never,ReturnConsumedCapacity:"TOTAL"}));
+      const result=await client.send(new TransactWriteCommand({TransactItems:[...items, ...absentChecks],ReturnConsumedCapacity:"TOTAL"}));
       const writeCapacityUnits=Number(result.ConsumedCapacity?.reduce((sum,item)=>sum+Number(item.CapacityUnits||0),0)||0);
       logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
         candidateDeleteCount:items.length,writeCapacityUnits,outcome:"deleted"},"state-repository");
-      return { ok: true, deletedCount: items.length };
+      return { ok: true, deletedCount: items.length, outcome: "deleted" };
     }
     catch(error) {
-      if((error as {name?:string}).name==="TransactionCanceledException") {
+      const canceled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
+      const conflictCodes = ["ConditionalCheckFailed", "TransactionConflict"];
+      if (canceled.name === "TransactionCanceledException"
+        && canceled.CancellationReasons?.some(({ Code }) => conflictCodes.includes(Code || ""))
+        && canceled.CancellationReasons.every(({ Code }) => Code === "None" || conflictCodes.includes(Code || ""))) {
         logEvent("dynamodb_verified_deletion_cleanup",{profile,readCount:keys.length,readCapacityUnits,
           candidateDeleteCount:items.length,outcome:"transaction_conflict"},"state-repository");
-        return { ok: false, deletedCount: 0 };
+        return { ok: false, deletedCount: 0, outcome: "transaction_conflict" };
       }
       throw error;
     }

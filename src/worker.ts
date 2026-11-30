@@ -771,7 +771,8 @@ const handleDeliveries = async (event: Parameters<SQSHandler>[0], context: Conte
           delivery.reconcile.generation,
           error instanceof Error ? error.message : String(error),
           error instanceof ReconciliationItemError ? {
-            category: error.providerReason || (error.status ? `provider_http_${error.status}` : "provider_item_failure"),
+            category: error.cleanupConflict ? `deletion_cleanup_${error.cleanupConflict}`
+              : error.providerReason || (error.status ? `provider_http_${error.status}` : "provider_item_failure"),
             stage: error.stage, status: error.status, taskId: error.taskId, eventId: error.eventId, seriesId: error.seriesId,
           } : undefined,
         ).catch((stateError: unknown) => {
