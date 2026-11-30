@@ -96,8 +96,7 @@ test("read-only provider facade tags an oversized recurrence relative to selecte
     throw error;
   };
   const todoist=Object.fromEntries(["getTask","listAllProjectCommentsForErasureAudit",
-    "listAllTaskCommentsForErasureAudit","listAllTasksForErasureAudit","listProjectComments",
-    "listTaskComments"].map(name=>[name,async()=>[]]));
+    "listTodoistInventorySnapshot","listAllTasksForErasureAudit","listProjectComments"].map(name=>[name,async()=>[]]));
   const facade=readOnlyProviderPair({calendar,todoist},"selected-event","work");
   assert.ok(Object.isFrozen(facade));
   assert.ok(Object.isFrozen(facade.calendar));

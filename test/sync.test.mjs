@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calendarEventHasElapsed, ignorableElapsedStandaloneCalendarEvent, canRecreateCalendarProjection, compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasConflictingCalendarCandidate, hasCanonicalState, matchingTask, Synchronizer, toCalendarEvent, toTodoistTask, todoistCalendarLifecycle } from "../dist/sync.js";
-import { todoistTaskPayload } from "../dist/providers.js";
-import { todoistRecurrenceToRrule } from "../dist/todoist-recurrence.js";
+import { calendarEventHasElapsed, ignorableElapsedStandaloneCalendarEvent, canRecreateCalendarProjection, calendarDeltaIsStaleAgainstTodoist, compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasConflictingCalendarCandidate, hasCanonicalState, matchingTask, Synchronizer, toCalendarEvent, toTodoistTask, todoistCalendarLifecycle } from "../dist/sync.js";
+import { Todoist, todoistTaskPayload } from "../dist/providers.js";
+import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
+import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "../dist/todoist-recurrence.js";
 import { validTodoistSignature } from "../dist/security.js";
 import { createHmac } from "node:crypto";
 import { profiles } from "../dist/config.js";
@@ -17,6 +18,16 @@ test("matches a unique Calendar counterpart by exact normalized fields and all-d
   assert.equal(matchingTask(event, tasks)?.id, "match");
   assert.equal(matchingTask(event, [...tasks, { ...tasks[1], id: "second-compatible" }]), undefined);
   assert.equal(matchingTask(event, [{ ...tasks[1], description: "different details" }]), undefined);
+});
+
+test("a delayed Calendar delta preserves a newer Todoist edit against the last mirrored baseline", () => {
+  const baseline = { syncedTitle: "Original", syncedDescription: "", syncedDue: "2026-11-30T10:00:00Z" };
+  const event = { summary: "Original", description: "", start: { dateTime: "2026-11-30T10:00:00Z" } };
+  const task = { content: "Edited in Todoist", description: "", due: { datetime: "2026-11-30T11:00:00Z" } };
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline, event, task), true);
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,
+    { ...event, summary: "Edited in Calendar" }, task), false,
+  "a real Calendar edit must continue through normal conflict resolution");
 });
 
 test("discovers an untagged recurring master from its current occurrence and equivalent cadence", async () => {
@@ -749,17 +760,41 @@ test("translates common interval, weekday and timed recurrence phrases", () => {
 
 test("translates an anchored annual month-day Todoist recurrence", () => {
   const task = { id: "annual-date", content: "Annual date", due: { date: "2027-11-01", string: "every November 1", is_recurring: true } };
-  assert.equal(todoistRecurrenceToRrule(task), "RRULE:FREQ=YEARLY");
+  const explicitAnnualRule = "RRULE:FREQ=YEARLY;BYMONTHDAY=1;BYMONTH=11";
+  assert.equal(todoistRecurrenceToRrule(task), explicitAnnualRule);
   assert.equal(todoistRecurrenceToRrule({ ...task, due: { ...task.due, date: "2027-11-02" } }), undefined,
     "a month-day rule that conflicts with its due-date anchor must remain unsupported");
   assert.equal(todoistRecurrenceToRrule({ ...task, due: { ...task.due, date: "2027-02-31", string: "every February 31" } }), undefined,
     "an impossible calendar date must not become a yearly rule");
-  assert.equal(todoistRecurrenceToRrule({ ...task, due: { datetime: "2027-11-01T00:30:00+14:00", string: "every November 1", is_recurring: true } }), "RRULE:FREQ=YEARLY",
-    "an offset datetime without a named timezone keeps the provider's written local date");
+  assert.equal(todoistRecurrenceToRrule({ ...task, due: { datetime: "2027-11-01T00:30:00+14:00", string: "every November 1", is_recurring: true } }), undefined,
+    "an offset datetime without a named timezone has no verified local recurrence anchor");
   assert.equal(todoistRecurrenceToRrule({ ...task, due: { datetime: "2027-11-01T00:30:00+14:00", timezone: "Europe/London", string: "every November 1", is_recurring: true } }), undefined,
     "a named timezone converts the instant to its local recurrence date before comparing the anchor");
-  assert.equal(todoistRecurrenceToRrule({ ...task, due: { datetime: "2027-11-01T12:30:00+00:00", timezone: "Europe/London", string: "every November 1", is_recurring: true } }), "RRULE:FREQ=YEARLY",
+  assert.equal(todoistRecurrenceToRrule({ ...task, due: { datetime: "2027-11-01T12:30:00+00:00", timezone: "Europe/London", string: "every November 1", is_recurring: true } }), explicitAnnualRule,
     "a named timezone accepts an instant whose local date matches the recurrence anchor");
+  for (const phrase of ["every 1 November", "every November 1st", "every 1st November",
+    "every 1 Nov", "every Nov 1", "EVERY 1ST NOVEMBER"]) {
+    assert.equal(todoistRecurrenceToRrule({ ...task, due: { ...task.due, string: phrase } }), explicitAnnualRule, phrase);
+  }
+  assert.equal(todoistRecurrenceToRrule({ ...task, due: { ...task.due, string: "every 2 November" } }), undefined,
+    "an explicit annual date must agree with the provider due anchor");
+});
+
+test("historical projection boundary preserves the mapped Calendar DTSTART in reverse recurrence checks", () => {
+  const master = { id: "historical-master", start: { date: "2026-01-01", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=YEARLY"] };
+  const task = { id: "historical-task", content: "Annual task", due: { date: "2027-01-01",
+    string: "every year starting 1 Jan 2027", is_recurring: true } };
+  assert.equal(todoistRecurrenceToRrule(task, { start: master.start.date, timeZone: "Europe/London" }), "RRULE:FREQ=YEARLY");
+  assert.equal(calendarRecurrenceMatchesTodoist(master, task), true);
+  const normalized = { ...task, due: { ...task.due, date: "2028-01-01", string: "every year starting 1 Jan" } };
+  assert.equal(todoistRecurrenceToRrule(normalized, { start: master.start.date, timeZone: "Europe/London" }), "RRULE:FREQ=YEARLY");
+  assert.equal(calendarRecurrenceMatchesTodoist(master, normalized), true,
+    "yearless provider normalization can still be checked against the historical Calendar phase");
+  const offPhase = { ...task, due: { ...task.due, string: "every year starting 2 Jan 2027" } };
+  assert.equal(todoistRecurrenceToRrule(offPhase, { start: master.start.date, timeZone: "Europe/London" }), undefined);
+  assert.equal(calendarRecurrenceMatchesTodoist(master, offPhase), false);
+  assert.equal(master.start.date, "2026-01-01", "reverse translation never infers DTSTART from the active due");
 });
 
 test("projects Todoist normalized timed weekly recurrence as a Calendar RRULE master", () => {
@@ -887,7 +922,7 @@ test("missing Todoist tasks are confirmed from live provider reads before stale 
     async listProjectComments() { return []; },
     async getTask() { const error = new Error("not found"); error.status = 404; throw error; },
   };
-  const sync = new Synchronizer(state, undefined, async () => ({ calendar: {}, todoist }));
+  const sync = new Synchronizer(state, undefined, async () => ({ calendar: { async findByTodoistTaskId() { return undefined; } }, todoist }));
   const erasedTask = { id: "erased-task-id", content: "Old item", due: { date: "2026-10-23" } };
   for (const eventName of ["item:updated", "item:completed", "item:deleted"]) {
     await sync.process({
@@ -968,6 +1003,7 @@ test("Calendar deletion failure preserves project-comment correlation for retry"
     async mutationAllowed() { return true; },
     async listCompletedCalendarProjectionsByTask() { return []; },
     async deleteMapping() { assert.equal(commentExists, false); effects.push("mapping-delete"); },
+    async purgeDeletedPair(input) { assert.equal(input.taskId, taskId); effects.push("state-purge"); return true; },
     async deleteCalendarProjectionTombstone() {},
     async recordMutation() {},
     async audit() {},
@@ -1001,7 +1037,7 @@ test("Calendar deletion failure preserves project-comment correlation for retry"
   assert.deepEqual(effects, ["calendar-delete"], "keep the exact provider mapping until Calendar confirms deletion");
   assert.equal(commentExists, true);
   await sync.process(delivery);
-  assert.deepEqual(effects, ["calendar-delete", "calendar-delete", "comment-delete"],
+  assert.deepEqual(effects, ["calendar-delete", "calendar-delete", "state-purge", "comment-delete"],
     "the retry uses the same provider-native mapping and retires it after Calendar confirms absence");
   assert.equal(commentExists, false);
 });
@@ -1196,4 +1232,142 @@ test("pending standalone reset reuses exact Calendar ID after POST succeeded but
   assert.equal(completion,1);
   assert.equal(receipt,undefined);
   assert.equal(lease,false);
+});
+
+test("20 canonical Calendar delta items and a duplicate replay use one inventory per operation and no provider writes", async t => {
+  const profile = "home", {todoistProjectId:projectId,calendarId} = profiles[profile];
+  const date = "2099-01-01";
+  const tasks = Array.from({length:20},(_,i)=>({id:"task-"+i,project_id:projectId,content:"Task "+i,
+    description:"details",due:{date,is_recurring:false}}));
+  const events = tasks.map((task,i)=>({id:"event-"+i,status:"confirmed",summary:task.content,description:task.description,
+    start:{date},end:{date:"2099-01-02"},extendedProperties:{shared:{
+      taskId:task.id,syncTaskId:task.id,syncProfile:profile,syncCalendarId:calendarId,
+      syncSchemaVersion:"2",syncEventId:"event-"+i,
+    }}}));
+  const comments = tasks.map((task,i)=>({id:"comment-"+i,project_id:projectId,content:serializeMappingComment({
+    profile,projectId,calendarId,taskId:task.id,eventId:events[i].id,
+    syncedTitle:task.content,syncedDescription:task.description,syncedDue:date,
+    syncBaseline:providerSyncBaseline(task,events[i]),mappingRevision:7,updatedAt:new Date().toISOString(),
+  },projectId)}));
+  const calls = [];
+  t.mock.method(globalThis,"fetch",async (url,init={})=>{
+    const path=new URL(url).pathname;
+    calls.push({path,method:init.method||"GET"});
+    if(path.endsWith("/sync"))return Response.json({full_sync:true,sync_token:"snapshot",
+      full_sync_date_utc:new Date().toISOString(),items:tasks,notes:[],project_notes:comments,
+      projects:[{id:projectId}],user:{timezone:"Europe/London"}});
+    if(new URL(url).searchParams.get("project_id")===projectId&&path.endsWith("/comments"))return Response.json({results:comments,next_cursor:null});
+    const task=tasks.find(task=>path.endsWith("/tasks/"+task.id));
+    if(task&&(init.method||"GET")==="GET")return Response.json(task);
+    assert.fail("unexpected Todoist request "+path);
+  });
+  const audits=[];
+  const state={
+    async getSyncToken(){return "valid";},async putSyncToken(){},
+    async syncBlocked(){return false;},async mutationAllowed(){return true;},
+    async audit(_profile,action){audits.push(action);},
+    async recordMutation(){assert.fail("canonical delta must not mutate");},
+  };
+  const sync=new Synchronizer(state,undefined,async current=>{
+    assert.equal(current,profile,"canonical pair must not expand cross-profile discovery");
+    return {todoist:new Todoist("528-canonical-delta"),calendar:{
+      async listDelta(){return {items:events,nextSyncToken:"next"};},
+      async getTimeZone(){return "Europe/London";},
+      async getEvent(){assert.fail("canonical pair must not reread Calendar correlation");},
+    }};
+  });
+  for(let run=0;run<2;run++){
+    const start=calls.length;
+    await sync.process({id:"528-canonical-"+run,kind:"calendar",profile,mode:"aws",
+      receivedAt:new Date().toISOString(),headers:{},body:""});
+    const batch=calls.slice(start);
+    assert.equal(batch.filter(call=>call.path.endsWith("/sync")).length,0);
+    const exact=batch.filter(call=>call.path.includes("/tasks/"));
+    assert.equal(exact.length,20);
+    assert.equal(new Set(exact.map(call=>call.path)).size,20);
+    assert.equal(batch.filter(call=>call.path.endsWith("/comments")).length,1);
+    assert.equal(batch.length,21,"one project-only inventory and no provider writes");
+  }
+  assert.equal(audits.filter(action=>action==="calendar_noop_canonical_state").length,40);
+});
+
+test("Calendar delta fresh evidence ignores unrelated task metadata but defers relevant edits and disappearance", async () => {
+  const {verifyCalendarDeltaTaskUnchanged} = await import("../dist/sync.js");
+  const {failedDeliveryDisposition} = await import("../dist/sqs-failure-policy.js");
+  const before = {id:"task",project_id:"project",content:"Original",description:"details",
+    due:{date:"2099-01-01",is_recurring:false},priority:1,labels:[],updated_at:"old"};
+  let reads=0;
+  await verifyCalendarDeltaTaskUnchanged({async getTask(id,refresh=true) {
+    assert.equal(id,before.id);assert.equal(refresh,true);reads++;
+    return {...before,priority:4,labels:["changed"],updated_at:"new",due:{is_recurring:false,date:"2099-01-01"}};
+  }},before);
+  assert.equal(reads,1);
+  for (const current of [{...before,content:"Concurrent edit"},{...before,project_id:"moved"},
+    {...before,is_completed:true},{...before,due:{date:"2099-02-01"}},{...before,is_deleted:true}]) {
+    await assert.rejects(verifyCalendarDeltaTaskUnchanged({async getTask(){return current;}},before), error => {
+      assert.equal(error.code,"calendar_delta_task_changed");
+      assert.equal(failedDeliveryDisposition(error,{kind:"calendar"},false,1).kind,"retry_fifo");
+      return true;
+    });
+  }
+  await assert.rejects(verifyCalendarDeltaTaskUnchanged({async getTask(){throw Object.assign(new Error("gone"),{status:404});}},before),
+    {code:"calendar_delta_task_changed"});
+  await assert.rejects(verifyCalendarDeltaTaskUnchanged({async getTask(){throw Object.assign(new Error("forbidden"),{status:403});}},before),
+    {status:403});
+});
+
+test("completed Calendar item boundary permits replay after later cooldown without repeating committed fixture creation", async () => {
+  const {failedDeliveryDisposition} = await import("../dist/sqs-failure-policy.js");
+  const {createObservedProviderClientFactory} = await import("../dist/mutation-budget.js");
+  const items=[{id:"first"},{id:"second"}], committed=new Set();
+  let cursor="old", writes=0, totalAttempt=false, itemAttempt=false, rateLimited=true;
+  const factory=createObservedProviderClientFactory(()=>{totalAttempt=true;itemAttempt=true;},async()=>({
+    calendar:{async listDelta(){return {items,nextSyncToken:"new"};}},
+    todoist:{async upsertTask(event){writes++;return {id:event.id};}},
+  }));
+  const state={async getSyncToken(){return cursor;},async putSyncToken(_p,value){cursor=value;},async audit(){}};
+  let earlierUnverified=false, verifyFirst=true;
+  const sync=new Synchronizer(state,undefined,factory,verified=>{
+    if(itemAttempt&&!verified)earlierUnverified=true;
+    itemAttempt=false;
+  });
+  // Exercise real delta orchestration and observed provider boundary with a
+  // minimal idempotent item fixture. Full native mapping replay is covered
+  // separately by provider integration and live acceptance tests.
+  sync.applyCalendarEvent=async (_delivery,event,_calendar,todoist,markReplayVerified)=>{
+    if(committed.has(event.id)) return;
+    if(event.id==="second" && rateLimited) throw Object.assign(new Error("cooldown"),{status:429,code:"todoist_account_cooldown"});
+    await todoist.upsertTask(event);
+    committed.add(event.id);
+    if(event.id!=="first" || verifyFirst) markReplayVerified();
+  };
+  const delivery={id:"boundary",kind:"calendar",profile:"home",mode:"aws",headers:{},body:"",receivedAt:new Date().toISOString()};
+  await assert.rejects(sync.process(delivery),error=>{
+    assert.equal(totalAttempt,true);
+    assert.equal(itemAttempt,false);
+    assert.equal(failedDeliveryDisposition(error,delivery,totalAttempt,5,earlierUnverified||itemAttempt).kind,"retry_fifo");
+    return true;
+  });
+  assert.equal(cursor,"old");
+  assert.equal(writes,1);
+  rateLimited=false; totalAttempt=false;itemAttempt=false;
+  await sync.process(delivery);
+  assert.equal(cursor,"new");
+  assert.equal(writes,2);
+  assert.deepEqual([...committed],["first","second"]);
+
+  // A mutation followed by a non-convergence diagnostic (normal return, no
+  // verified boundary) must stay quarantinable even after a later read-only item.
+  items.splice(1,0,{id:"read-only"});
+  committed.clear(); committed.add("read-only");
+  cursor="old";writes=0;rateLimited=true;verifyFirst=false;
+  totalAttempt=false;itemAttempt=false;earlierUnverified=false;
+  await assert.rejects(sync.process(delivery),error=>{
+    assert.equal(earlierUnverified,true);
+    assert.equal(itemAttempt,false);
+    assert.equal(failedDeliveryDisposition(error,delivery,totalAttempt,5,earlierUnverified||itemAttempt).reason,"partial_provider_mutation");
+    return true;
+  });
+  assert.equal(cursor,"old");
+  assert.equal(writes,1);
 });

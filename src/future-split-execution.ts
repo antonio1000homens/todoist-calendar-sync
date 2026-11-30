@@ -239,11 +239,6 @@ export async function applyApprovedFutureSeriesSplit(
   if (related.length > (options.consolidation ? 2 : 1) || invalidRelated.length) {
     throw new Error("Existing project mapping comments conflict with future-series ownership");
   }
-  const legacy = await pair.todoist.listTaskComments(task.id);
-  if (legacy.some((item) => String(item.content || "").includes("sync:mapping:")
-    || String(item.content || "").includes("calendarEventId="))) {
-    throw new Error("Legacy task mapping comment requires manual ownership investigation");
-  }
 
   // Inspect explicit historical and upcoming instance ranges, not an open-ended
   // Google series expansion. A moved/cancelled occurrence needs human review.
@@ -455,19 +450,16 @@ async function finalizeConsolidation(
   pair: ProviderClients,
   state: StateRepository,
 ): Promise<void> {
-  if (consolidation.previousMapping.projectCommentId || consolidation.previousMapping.commentId
-    || consolidation.previousMapping.taskCommentId) {
-    await deleteMappingComments(pair.todoist, consolidation.previousMapping);
-  }
+  await deleteMappingComments(pair.todoist, consolidation.previousMapping);
   const cancelledComment = await pair.todoist.findComment(consolidation.retainedTaskId, consolidation.cancelledEventId);
   if (cancelledComment) {
-    const record = await pair.todoist.getComment(cancelledComment.id).catch(() => undefined);
     await deleteMappingComments(pair.todoist, {
       profile: consolidation.previousMapping.profile,
       taskId: consolidation.retainedTaskId,
       eventId: consolidation.cancelledEventId,
       updatedAt: new Date().toISOString(),
-      ...(record?.project_id ? { projectCommentId: cancelledComment.id } : { taskCommentId: cancelledComment.id }),
+      projectId: consolidation.previousMapping.projectId,
+      projectCommentId: cancelledComment.id,
     });
   }
   await pair.calendar.deleteEvent(consolidation.cancelledEventId).catch((error: unknown) => {
@@ -476,5 +468,12 @@ async function finalizeConsolidation(
   await pair.todoist.deleteTask(consolidation.discardedTask.id).catch((error: unknown) => {
     if (Number((error as { status?: number }).status) !== 404) throw error;
   });
+  if(!await state.purgeDeletedPair({profile:consolidation.previousMapping.profile,
+    taskId:consolidation.discardedTask.id,eventIds:[consolidation.cancelledEventId,
+      consolidation.previousMapping.eventId,consolidation.previousMapping.masterEventId,
+      consolidation.previousMapping.activeInstanceId].filter((id):id is string=>Boolean(id)),
+    seriesIds:[consolidation.previousMapping.seriesId,consolidation.previousLink.seriesId]
+      .filter((id):id is string=>Boolean(id))}))
+    throw new Error("Discarded recurrence state changed during cleanup and needs review");
   await state.recordMutation(consolidation.previousMapping.profile);
 }

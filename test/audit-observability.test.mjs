@@ -34,12 +34,16 @@ test("telemetry sanitization retains correlation metadata and drops content/payl
     error: "provider response with a secret",
     providerBody: "raw provider payload",
     response: { access_token: "secret" },
+    readCount: 12, readCapacityUnits: 6, candidateDeleteCount: 4, writeCapacityUnits: 3,
+    outcome: "deleted",
   }), {
     profile: "home",
     taskId: "task-1",
     eventId: "event-1",
     calendarStatus: "cancelled",
     changedFields: ["description", "due.date"],
+    readCount: 12, readCapacityUnits: 6, candidateDeleteCount: 4, writeCapacityUnits: 3,
+    outcome: "deleted",
   });
   assert.deepEqual(sanitizeTelemetryDetail({
     summary: { scanned: 12, conflicts: 1, providerMutations: 2, title: "drop me" },
@@ -202,6 +206,30 @@ test("conflict fingerprints distinguish mismatch categories and preserve long ca
     calendarEtag:"etag-1", tombstoneReason:"user_deleted" };
   assert.notEqual(retainedConflictIdentity(cancelledAction,cancelled),
     retainedConflictIdentity(cancelledAction,{...cancelled,tombstoneReason:"project_exit"}));
+});
+
+test("Calendar-owned recurrence review alerts deduplicate only while both provider versions are unchanged", () => {
+  const action = "calendar_owned_todoist_recurrence_requires_review";
+  const stable = { taskId: "annual-task", masterEventId: "annual-master",
+    taskUpdatedAt: "2026-11-28T10:00:00Z", calendarEtag: '"master-v7"',
+    reason: "explicit_todoist_recurrence_change" };
+  const first = retainedConflictIdentity(action, stable);
+  assert.ok(first);
+  assert.equal(retainedConflictIdentity(action, { ...stable }), first);
+  assert.notEqual(retainedConflictIdentity(action, { ...stable, taskUpdatedAt: "2026-11-28T10:01:00Z" }), first);
+  assert.notEqual(retainedConflictIdentity(action, { ...stable, calendarEtag: '"master-v8"' }), first);
+  assert.equal(retainedConflictIdentity(action, { ...stable, calendarEtag: undefined }), undefined);
+});
+
+test("a moved finite recurrence occurrence review deduplicates by its Calendar event version", () => {
+  const action = "calendar_recurrence_todoist_moved_occurrence_requires_review";
+  const stable = { seriesId: "finite-series", masterEventId: "finite-master", eventId: "finite-instance",
+    calendarEtag: '"instance-v3"', reason: "active_moved_occurrence_cannot_anchor_finite_todoist_projection" };
+  const first = retainedConflictIdentity(action, stable);
+  assert.ok(first);
+  assert.equal(retainedConflictIdentity(action, { ...stable }), first);
+  assert.notEqual(retainedConflictIdentity(action, { ...stable, calendarEtag: '"instance-v4"' }), first);
+  assert.equal(retainedConflictIdentity(action, { ...stable, calendarEtag: undefined }), undefined);
 });
 
 test("a resolved conflict reappearing unchanged receives a new retained incident ID", () => {

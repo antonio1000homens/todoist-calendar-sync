@@ -253,7 +253,7 @@ test("referenced project comment wins only for the same mapping identity; otherw
   assert.equal(findProjectMappingComment(index, { ...mapping(), projectCommentId: "wrong-reference" })?.comment.id, "new");
 });
 
-test("project comment reference replaces the deprecated alias and preserves a genuine legacy task comment", () => {
+test("project comment reference discards deprecated task comment aliases", () => {
   const alreadyProject = attachProjectCommentReference(
     mapping({ commentId: "project-comment", projectCommentId: undefined, taskCommentId: undefined }),
     "project-home",
@@ -270,7 +270,7 @@ test("project comment reference replaces the deprecated alias and preserves a ge
   );
   assert.equal(migratedLegacy.projectCommentId, "project-comment");
   assert.equal(migratedLegacy.commentId, undefined);
-  assert.equal(migratedLegacy.taskCommentId, "legacy-task-comment");
+  assert.equal(migratedLegacy.taskCommentId, undefined);
 });
 
 test("project mapping upsert never updates an unverified stored comment id", async () => {
@@ -493,11 +493,12 @@ test("deleteMappingComments never deletes a user-authored or unrelated provider 
   assert.deepEqual(deleted, []);
 });
 
-test("deleteMappingComments deletes only identity-matched project and task breadcrumbs", async () => {
+test("deleteMappingComments deletes only identity-matched project comments", async () => {
   const source = mapping({ projectCommentId: "project", taskCommentId: "task" });
   const deleted = [];
   const client = {
     async getComment(id) {
+      assert.equal(id, "project", "task comment must never be read");
       return id === "project"
         ? { id, project_id: "project-home", content: serializeMappingComment(source, "project-home") }
         : { id, task_id: "task-1", content: "todoist-calendar-sync\ncalendarEventId=event-1" };
@@ -505,5 +506,33 @@ test("deleteMappingComments deletes only identity-matched project and task bread
     async deleteComment(id) { deleted.push(id); },
   };
   await deleteMappingComments(client, source);
-  assert.deepEqual(deleted, ["project", "task"]);
+  assert.deepEqual(deleted, ["project"]);
+});
+
+
+test("project mapping index ignores task-scoped and deleted mapping-shaped comments", () => {
+  const content = serializeMappingComment(mapping(), "project-home");
+  const index = buildProjectMappingIndex([
+    {id:"task-note",task_id:"task-1",content},
+    {id:"deleted",project_id:"project-home",content,is_deleted:true},
+    {id:"project",project_id:"project-home",content},
+  ]);
+  assert.deepEqual(index.parsed.map(item=>item.comment.id), ["project"]);
+});
+
+test("Todoist project mapping miss never requests task comments", async (t) => {
+  const originalFetch=globalThis.fetch;
+  const token="project-only-miss-token";
+  const projectId=profiles.home.todoistProjectId;
+  rememberTodoistTokenProject(token,projectId);
+  t.after(()=>{globalThis.fetch=originalFetch;});
+  const requests=[];
+  globalThis.fetch=async url=>{
+    requests.push(String(url));
+    assert.match(String(url),/project_id=/);
+    assert.doesNotMatch(String(url),/task_id=/);
+    return new Response(JSON.stringify({results:[],next_cursor:null}),{status:200});
+  };
+  assert.equal(await new Todoist(token).findComment("task-1","event-1"),undefined);
+  assert.equal(requests.length,1);
 });

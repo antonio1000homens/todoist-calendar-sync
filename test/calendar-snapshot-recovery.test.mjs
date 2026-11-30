@@ -4,6 +4,7 @@ import { reconcileUnmappedCalendar, recurringTaskIdentityCandidates } from "../d
 import { ReconciliationMutationBudget } from "../dist/mutation-budget.js";
 import { profiles } from "../dist/config.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
+import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 
 function futureEvent(id, day, summary = `Event ${id}`) {
   return {
@@ -278,6 +279,54 @@ test("snapshot recovery creates one finite weekly Todoist recurrence when accoun
   assert.equal(state.mappings[0].seriesId, master.iCalUID || master.id);
 });
 
+test("finite historical import rolls back a first readback mismatch and succeeds on fresh processing", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-27T12:00:00Z") });
+  const master = { id: "finite-history-master", iCalUID: "finite-history-series", status: "confirmed",
+    summary: "Historical weekly task", description: "Keep this description",
+    start: { date: "2026-10-30" }, end: { date: "2026-10-31" },
+    recurrence: ["RRULE:FREQ=WEEKLY;COUNT=8"], etag: '"finite-history-v1"' };
+  const occurrences = ["2026-10-30", "2026-11-06", "2026-11-13", "2026-11-20",
+    "2026-11-27", "2026-12-04", "2026-12-11", "2026-12-18"].map((date, index) => ({
+    id: `finite-history-${index}`, status: "confirmed", summary: master.summary,
+    description: master.description, recurringEventId: master.id, iCalUID: master.iCalUID,
+    originalStartTime: { date }, start: { date },
+    end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) },
+  }));
+  const state = fakeState();
+  const clients = fakeClients([master]);
+  clients.pair.calendar.listInstances = async () => occurrences.map((event) => structuredClone(event));
+  clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
+  let createAttempt = 0;
+  let breakFirstReadback = true;
+  clients.pair.todoist.upsertTask = async (payload) => {
+    createAttempt += 1;
+    const created = { id: `finite-provisional-${createAttempt}`, project_id: profiles.home.todoistProjectId, ...structuredClone(payload) };
+    if (breakFirstReadback) created.due.string = "every Friday";
+    return structuredClone(created);
+  };
+
+  const failed = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+  assert.equal(failed.imported, 0);
+  assert.equal(failed.conflicts, 1);
+  assert.equal(clients.tasks.length, 0);
+  assert.equal(clients.deletions, 1);
+  assert.equal(clients.projectComments.length, 0);
+  assert.equal(state.mappings.length, 0, "no mapping is committed before recurrence readback verifies");
+  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_readback_mismatch"));
+
+  breakFirstReadback = false;
+  const recovered = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+  assert.equal(recovered.imported, 1);
+  assert.equal(recovered.conflicts, 0);
+  assert.ok(clients.tasks.length > 0);
+  assert.ok(clients.tasks.every((task) => task.id === "finite-provisional-2"));
+  assert.equal(clients.tasks[0].id, "finite-provisional-2");
+  assert.equal(clients.tasks[0].due.string, "every Friday starting 27 Nov 2026 and ending 18 Dec 2026");
+  assert.equal(state.mappings.length, 1);
+  assert.equal(state.mappings[0].taskId, "finite-provisional-2");
+  assert.equal(state.mappings[0].masterEventId, master.id);
+});
+
 
 test("snapshot import creates one native recurring Todoist task for indefinite weekly, monthly and yearly series", async () => {
   const cases = [
@@ -512,6 +561,152 @@ test("snapshot recovery imports an all-day finite recurrence using the verified 
   assert.equal(tasks[0].due.string, "every Wednesday starting 2 Sep and ending 23 Sep");
   assert.equal(state.mappings[0].taskId, "all-day-task");
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_readback_mismatch"), false);
+});
+
+test("snapshot recovery projects a historical annual master from its next eligible occurrence", async () => {
+  const master = {
+    id: "historical-annual-master", iCalUID: "historical-annual-series", status: "confirmed",
+    summary: "Annual review", description: "Keep the original series history",
+    start: { date: "2026-01-01" }, end: { date: "2026-01-02" }, recurrence: ["RRULE:FREQ=YEARLY"],
+  };
+  const dates = ["2026-01-01", "2027-01-01", "2028-01-01", "2029-01-01", "2030-01-01"];
+  const occurrences = dates.map((date, index) => ({
+    id: `historical-annual-${index}`, status: "confirmed", recurringEventId: master.id,
+    originalStartTime: { date }, start: { date }, end: { date: `${date.slice(0, 4)}-01-02` },
+  }));
+  const state = fakeState();
+  const tasks = [];
+  const clients = {
+    calendar: {
+      async listDelta() { return { items: [master] }; },
+      async listInstancesInWindow() { return occurrences; },
+      async listExplicitSeriesExceptions() { return []; },
+      async getTimeZone() { return "Europe/London"; },
+    },
+    todoist: {
+      async listProjectComments() { return []; },
+      async listTasks() { return tasks.map((task) => structuredClone(task)); },
+      async getTimeZone() { return "Europe/London"; },
+      async upsertTask(payload) {
+        // Model Todoist honoring the explicit recurrence start, independently
+        // of the structured due value included in the create request.
+        const starting = payload.due.string.match(/\bstarting\s+(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+        assert.ok(starting, payload.due.string);
+        const month = new Map([["Jan", "01"], ["Feb", "02"], ["Mar", "03"], ["Apr", "04"], ["May", "05"], ["Jun", "06"],
+          ["Jul", "07"], ["Aug", "08"], ["Sep", "09"], ["Oct", "10"], ["Nov", "11"], ["Dec", "12"]]).get(starting[2]);
+        const providerDue = `${starting[3]}-${month}-${starting[1].padStart(2, "0")}`;
+        const task = { id: "historical-annual-task", ...structuredClone(payload),
+          due: { ...structuredClone(payload.due), date: providerDue } };
+        tasks.push(task);
+        return structuredClone(task);
+      },
+      async deleteTask(id) { const index = tasks.findIndex((task) => task.id === id); if (index >= 0) tasks.splice(index, 1); },
+      async findComment() { return undefined; },
+      async upsertComment() { return { id: "comment" }; },
+    },
+  };
+  const originalNow = Date.now;
+  Date.now = () => Date.parse("2026-11-27T12:00:00Z");
+  try {
+    const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
+    assert.equal(summary.imported, 1);
+    assert.equal(summary.conflicts, 0);
+  } finally {
+    Date.now = originalNow;
+  }
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].due.date, "2027-01-01");
+  assert.equal(tasks[0].due.is_recurring, true);
+  assert.match(tasks[0].due.string, /starting 1 Jan 2027$/);
+  assert.equal(state.mappings.length, 1);
+  assert.equal(state.mappings[0].eventId, master.id);
+  assert.equal(state.mappings[0].activeInstanceId, "historical-annual-1");
+  assert.equal(state.mappings[0].originalStart, "2027-01-01");
+  assert.equal(state.completedProjections.length, 0, "the historical occurrence is not fabricated as a completion");
+  assert.equal(master.start.date, "2026-01-01", "the Calendar DTSTART remains unchanged");
+});
+
+test("snapshot recovery projects a finite historical weekly series without resetting its final occurrence", async () => {
+  const master = { id: "historical-finite-master", iCalUID: "historical-finite-series",
+    status: "confirmed", summary: "Weekly review", description: "",
+    start: { date: "2026-10-30" }, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=8"] };
+  const dates = ["2026-10-30", "2026-11-06", "2026-11-13", "2026-11-20",
+    "2026-11-27", "2026-12-04", "2026-12-11", "2026-12-18"];
+  const occurrences = dates.map((date, index) => ({ id: "historical-finite-" + index,
+    status: "confirmed", recurringEventId: master.id, originalStartTime: { date }, start: { date },
+    end: { date: new Date(Date.parse(date + "T00:00:00Z") + 86_400_000).toISOString().slice(0, 10) } }));
+  const state = fakeState(), tasks = [];
+  const clients = {
+    calendar: { async listDelta() { return { items: [master] }; }, async listInstances() { return occurrences; },
+      async getTimeZone() { return "Europe/London"; } },
+    todoist: {
+      async listProjectComments() { return []; }, async listTasks() { return tasks; },
+      async getTimeZone() { return "Europe/London"; },
+      async upsertTask(payload, existingId) {
+        const start = /\bstarting\s+(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/i.exec(payload.due.string);
+        assert.ok(start, payload.due.string);
+        const months = new Map("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")
+          .map((month, index) => [month.toLowerCase(), String(index + 1).padStart(2, "0")]));
+        const task = { id: existingId || "historical-finite-task", ...structuredClone(payload),
+          due: { ...structuredClone(payload.due), date: start[3] + "-" + months.get(start[2].toLowerCase()) + "-" + start[1].padStart(2, "0") } };
+        if (existingId) {
+          const index = tasks.findIndex((candidate) => candidate.id === task.id);
+          if (index >= 0) tasks[index] = task;
+        }
+        return structuredClone(task);
+      },
+      async deleteTask() {}, async findComment() { return undefined; }, async upsertComment() { return { id: "comment" }; },
+    },
+  };
+  const originalNow = Date.now;
+  Date.now = () => Date.parse("2026-11-27T12:00:00Z");
+  try {
+    const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
+    assert.equal(summary.imported, 1);
+    assert.equal(summary.conflicts, 0);
+  } finally { Date.now = originalNow; }
+  assert.equal(tasks.length, 1, JSON.stringify(tasks));
+  assert.equal(tasks.at(-1).due.date, "2026-11-27");
+  assert.equal(tasks.at(-1).due.string, "every Friday starting 27 Nov 2026 and ending 18 Dec 2026");
+  assert.equal(state.mappings[0].activeInstanceId, "historical-finite-4");
+  assert.equal(master.start.date, "2026-10-30");
+});
+
+test("snapshot recovery raises one actionable conflict for a moved active finite occurrence without creating a task", async () => {
+  const master = { id: "moved-finite-master", iCalUID: "moved-finite-series",
+    status: "confirmed", summary: "Weekly review", description: "",
+    start: { date: "2026-10-30" }, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=8"], etag: '"master-v1"' };
+  const dates = ["2026-10-30", "2026-11-06", "2026-11-13", "2026-11-20",
+    "2026-11-27", "2026-12-04", "2026-12-11", "2026-12-18"];
+  const occurrences = dates.map((date, index) => ({ id: "moved-finite-" + index,
+    status: "confirmed", recurringEventId: master.id, originalStartTime: { date },
+    start: { date: index === 4 ? "2026-11-28" : date },
+    end: { date: new Date(Date.parse((index === 4 ? "2026-11-28" : date) + "T00:00:00Z")
+      + 86_400_000).toISOString().slice(0, 10) }, etag: '"instance-v1"' }));
+  const state = fakeState(), tasks = [];
+  let creates = 0;
+  const clients = {
+    calendar: { async listDelta() { return { items: [master] }; }, async listInstances() { return occurrences; },
+      async getTimeZone() { return "Europe/London"; } },
+    todoist: {
+      async listProjectComments() { return []; }, async listTasks() { return tasks; },
+      async getTimeZone() { return "Europe/London"; },
+      async upsertTask() { creates += 1; throw new Error("moved finite occurrence must not create a projection"); },
+      async deleteTask() {}, async findComment() { return undefined; }, async upsertComment() { return { id: "comment" }; },
+    },
+  };
+  const originalNow = Date.now;
+  Date.now = () => Date.parse("2026-11-27T12:00:00Z");
+  try {
+    const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
+    assert.equal(summary.conflicts, 1);
+    assert.equal(summary.imported, 0);
+  } finally { Date.now = originalNow; }
+  assert.equal(creates, 0);
+  assert.equal(tasks.length, 0);
+  const alert = state.audits.find((item) => item.action === "calendar_recurrence_todoist_moved_occurrence_requires_review");
+  assert.equal(alert.detail.eventId, "moved-finite-4");
+  assert.equal(alert.detail.masterEventId, master.id);
 });
 
 test("all-day recurrence timezone mismatch fails closed before Todoist or mapping writes", async () => {
@@ -863,6 +1058,50 @@ test("recurrence snapshot guard trusts an exact shared task ID when title and st
     && detail.taskId === annualTask.id));
 });
 
+test("snapshot repairs an exact mapped annual task and Calendar rename in place from an unchanged Todoist baseline", async () => {
+  const master = {
+    id: "bike-series", iCalUID: "bike-series-uid", status: "confirmed", etag: "calendar-v2",
+    summary: "honda MOT Bike Expiry", description: "", start: { date: "2027-06-06" },
+    end: { date: "2027-06-07" }, recurrence: ["RRULE:FREQ=YEARLY"],
+  };
+  const occurrence = {
+    id: "bike-series_20270606", status: "confirmed", summary: master.summary, description: "",
+    start: { date: "2027-06-06" }, end: { date: "2027-06-07" }, recurringEventId: master.id,
+    originalStartTime: { date: "2027-06-06" },
+  };
+  const task = {
+    id: "bike-task", content: "MOT Bike Expiry", description: "", project_id: profiles.home.todoistProjectId,
+    due: { date: "2026-11-26", is_recurring: true, string: "every year" }, updated_at: "todoist-v1",
+  };
+  const priorMaster = { ...master, summary: "MOT Bike Expiry", start: { date: "2026-06-06" }, etag: "calendar-v1" };
+  const mapping = {
+    profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
+    taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.iCalUID,
+    activeInstanceId: occurrence.id, originalStart: occurrence.originalStartTime.date,
+    activeEffectiveStart: occurrence.start.date, syncedTitle: "MOT Bike Expiry", syncedDescription: "",
+    syncBaseline: providerSyncBaseline(task, priorMaster, priorMaster), mappingRevision: 5,
+    updatedAt: "2026-11-26T08:57:01.091Z",
+  };
+  const state = fakeState();
+  const clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "mapping-comment", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+  clients.pair.calendar.listInstances = async () => [occurrence];
+  clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
+
+  const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.imported, 0);
+  assert.equal(clients.created, 0);
+  assert.equal(clients.tasks.length, 1);
+  assert.equal(clients.tasks[0].id, task.id);
+  assert.equal(clients.tasks[0].content, master.summary);
+  assert.equal(clients.tasks[0].due.date, "2027-06-06");
+  assert.equal(clients.tasks[0].due.is_recurring, true);
+  assert.equal(state.audits.some(({ action }) => action === "calendar_snapshot_recurring_identity_conflict"), false);
+});
+
 test("Calendar-owned recurring series creates one native recurring mirror", async () => {
   const master = { ...futureEvent("calendar-series", 12, "Calendar-owned appointment"), recurrence: ["RRULE:FREQ=YEARLY"] };
   const occurrence = { ...futureEvent("calendar-series_20990112", 12, "Calendar-owned appointment"), recurringEventId: master.id,
@@ -992,3 +1231,37 @@ for (const shared of [true,false]) {
     assert.ok(state.audits.some(({action}) => ["calendar_recurrence_todoist_rule_unsupported", "calendar_recurrence_identity_unverified"].includes(action)));
   });
 }
+
+
+test("missing Calendar-native recurring mirror retires stale correlation, then fresh snapshot creates exactly one recurring task",async()=>{
+  const master={...futureEvent("stale-series",15,"Birthday"),etag:"master-1",iCalUID:"stale-series@example.test",recurrence:["RRULE:FREQ=YEARLY"],extendedProperties:{shared:{taskId:"missing-task",syncTaskId:"missing-task",syncProfile:"home",humanKey:"keep"}}};
+  const active={...futureEvent("stale-series_20990115",15,"Birthday"),etag:"instance-1",recurringEventId:master.id,originalStartTime:{date:master.start.date},extendedProperties:{shared:{taskId:"missing-task",humanKey:"keep"}}};
+  const state=fakeState(),clients=fakeClients([master]);
+  const deleted=[];const writes=[];const deletedComments=[];
+  const projectId=profiles.home.todoistProjectId;
+  const oldMapping={profile:"home",projectId,taskId:"missing-task",eventId:master.id,seriesId:master.iCalUID,masterEventId:master.id,activeInstanceId:active.id,updatedAt:"2026-11-01T12:00:00Z"};
+  const comment={id:"obsolete-project-comment",project_id:projectId,content:serializeMappingComment(oldMapping,projectId)};
+  const human={id:"human-comment",project_id:projectId,content:"A normal project note"};
+  clients.projectComments.push(comment,human);
+  clients.pair.todoist.listProjectComments=async id=>id===projectId?clients.projectComments.filter(c=>!c.is_deleted):[];
+  clients.pair.todoist.getComment=async id=>{const c=clients.projectComments.find(c=>c.id===id);assert.ok(c);return structuredClone(c);};
+  clients.pair.todoist.deleteComment=async id=>{assert.equal(id,comment.id);comment.is_deleted=true;deletedComments.push(id);};
+  state.purgeDeletedPair=async input=>{deleted.push(input);return true;};
+  clients.pair.calendar.listInstances=async()=>[structuredClone(active)];
+  clients.pair.calendar.getEvent=async id=>structuredClone(id===master.id?master:active);
+  clients.pair.calendar.updateSharedEventPropertiesIfUnchanged=async(id,etag,patch)=>{
+    const event=id===master.id?master:active;assert.equal(event.etag,etag);
+    for(const key of Object.keys(patch))delete event.extendedProperties.shared[key];
+    writes.push(id);event.etag+="x";return structuredClone(event);
+  };
+  // The original project comment is independently read back as soft-deleted.
+  const first=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
+  assert.equal(first.conflicts,0);assert.equal(clients.created,0);assert.equal(deleted.length,1);
+  assert.deepEqual(deleted[0].eventIds,[master.id,active.id]);assert.deepEqual(deletedComments,[comment.id]);assert.equal(human.is_deleted,undefined);assert.deepEqual(writes,[master.id,active.id]);
+  assert.deepEqual(master.extendedProperties.shared,{humanKey:"keep"});assert.deepEqual(active.extendedProperties.shared,{humanKey:"keep"});
+  assert.deepEqual(master.recurrence,["RRULE:FREQ=YEARLY"]);assert.equal(clients.deletedEvents,0);
+  const second=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
+  assert.equal(second.imported,1);assert.equal(clients.created,1);assert.equal(state.mappings.length,1);
+  await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
+  assert.equal(clients.created,1);
+});

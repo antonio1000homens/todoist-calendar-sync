@@ -118,6 +118,8 @@ export async function checkReconciliationHealth(
       const classifiedStatus = statusCode || failureCategory?.match(/(?:provider_http_)(\d{3})/)?.[1];
       const failureSummary = failureCategory === "timeout" ? "A worker operation timed out."
         : failureCategory === "queue_failure" ? "A queue handoff failed."
+          : failureCategory === "deletion_cleanup_identity_conflict" ? "Verified deletion cleanup found conflicting stored identities."
+          : failureCategory === "deletion_cleanup_transaction_conflict" ? "Verified deletion cleanup hit a transaction conflict."
           : classifiedStatus ? `A provider request returned HTTP ${classifiedStatus}.`
             : runStatus === "failed" ? "The worker recorded a failure; the underlying cause is not classified." : undefined;
       const detail = runStatus === "failed"
