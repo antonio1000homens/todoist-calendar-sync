@@ -34,6 +34,6 @@ test("Todoist full-sync erasure inventory stops retrying after its request deadl
     });
   };
   const todoist=new Todoist("test-token",{timeoutMs:10});
-  await assert.rejects(todoist.listAllTaskCommentsForErasureAudit(),{name:"TimeoutError"});
+  await assert.rejects(todoist.listTodoistInventorySnapshot(),{name:"TimeoutError"});
   assert.equal(calls,1);
 });

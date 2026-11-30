@@ -330,3 +330,26 @@ test("dismiss retry returns persisted dismissal and raced repair yields actionab
   item={...item,status:"dismissed",result:"Already dismissed"};
   assert.deepEqual(await store.dismissCase("case","dismiss"),item);
 });
+
+
+test("Slack dismissal atomically fences review revision, manual message identity and actor", async t => {
+  const store = new ReviewStore(), commands = [];
+  const guard = {profile:"home",updatedAt:"case-v1",channel:"C123",messageTs:"123.456",userId:"U123"};
+  const item = {id:"case",profile:"home",status:"open",createdAt:"created",updatedAt:"case-v1"};
+  let manual = {decisionId:"case",profile:"home",status:"pending",createdAt:"decision-v1",slackChannelId:"C123",slackMessageTs:"123.456"};
+  store.getCase = async () => item;
+  store.get = async pk => pk === "MANUAL#case" ? manual : undefined;
+  t.mock.method(documentClient,"send",async command => {commands.push(command);return {};});
+  await store.dismissCase("case","dismissed: slack alert acknowledged",guard);
+  const tx=commands[0].input.TransactItems;
+  assert.equal(tx.length,2);
+  assert.match(tx[0].Update.ConditionExpression,/updatedAt = :version/);
+  assert.equal(tx[0].Update.ExpressionAttributeValues[":version"],"case-v1");
+  assert.match(tx[1].Update.ConditionExpression,/slackChannelId = :channel AND slackMessageTs = :messageTs/);
+  assert.match(tx[1].Update.UpdateExpression,/resolvedBySlackUserId = :actor/);
+  assert.equal(tx[1].Update.ExpressionAttributeValues[":actor"],"U123");
+  manual={...manual,slackMessageTs:"new-message"};
+  await assert.rejects(store.dismissCase("case","dismissed",guard), e=>e.status===409);
+  await assert.rejects(store.dismissCase("case","dismissed",{...guard,updatedAt:"old-case"}),e=>e.status===409);
+  assert.equal(commands.length,1);
+});

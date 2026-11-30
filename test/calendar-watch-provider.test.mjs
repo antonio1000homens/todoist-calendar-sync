@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GoogleCalendar } from "../dist/providers.js";
+import { CalendarCorrelationConflictError } from "../dist/reconciliation-diagnostics.js";
 
 function isGoogleOAuthUrl(value) {
   return new URL(String(value)).hostname === "oauth2.googleapis.com";
@@ -107,7 +108,7 @@ test("recurring occurrence identity cleanup preserves live boundaries in its If-
     assert.equal(patch.init.headers.get("If-Match"),"etag-approved");
     assert.deepEqual(JSON.parse(patch.init.body),{
       start:{date:"2026-11-25"},end:{date:"2026-11-26"},
-      extendedProperties:{shared:{humanKey:"keep-me",syncHistoryOnly:"true"}},
+      extendedProperties:{shared:{humanKey:"keep-me",taskId:null,syncRecurrenceOwner:null,syncHistoryOnly:"true"}},
     });
   } finally { globalThis.fetch=originalFetch; }
 });
@@ -135,8 +136,8 @@ test("Todoist event writes stamp exact provider correlation and retain unrelated
     assert.equal(shared.syncProfile,"home");
     assert.equal(shared.syncSchemaVersion,"2");
     assert.equal(shared.providerField,"preserve");
-    assert.equal(shared.syncSource,undefined,"new writes retire the legacy source marker");
-    assert.equal(shared.syncRecurrenceOwner,undefined,"new writes do not retain a permanent recurrence owner");
+    assert.equal(shared.syncSource,null,"PATCH explicitly clears the legacy source marker");
+    assert.equal(shared.syncRecurrenceOwner,null,"PATCH explicitly clears the legacy recurrence owner");
   }finally{globalThis.fetch=originalFetch;}
 });
 
@@ -156,7 +157,7 @@ test("Calendar-originated links acquire task correlation with a conditional meta
     const patch=calls.find(({init})=>init.method==="PATCH");
     assert.ok(patch);
     assert.equal(patch.init.headers.get("If-Match"),"etag-1");
-    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncActiveInstanceId:"event-1",syncOriginalStart:"2026-11-25",syncProgressVersion:"1",syncCompletedThrough:"2026-11-24"}}});
+    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncActiveInstanceId:"event-1",syncOriginalStart:"2026-11-25",syncProgressVersion:"1",syncCompletedThrough:"2026-11-24",syncRecurrenceOwner:null}}});
   }finally{globalThis.fetch=originalFetch;}
 });
 
@@ -169,9 +170,68 @@ test("Calendar correlation refuses to overwrite a different exact task identity"
   };
   try{
     const calendar=new GoogleCalendar({client_id:"id",client_secret:"secret",refresh_token:"refresh"},"home@example.test");
-    await assert.rejects(calendar.ensureTaskCorrelation("event-1","task-1"),/different Todoist task/);
+    await assert.rejects(calendar.ensureTaskCorrelation("event-1", "task-1", "expected-task"), error => {
+      assert.ok(error instanceof CalendarCorrelationConflictError);
+      assert.deepEqual(error.correlationConflict, {
+        stage: "ensureTaskCorrelation", profile: "home", eventId: "event-1", taskId: "task-1",
+        existingTaskId: "other-task", expectedTaskId: "expected-task",
+        calendarEventState: "present", existingTaskState: "unverified",
+      });
+      return true;
+    });
     assert.equal(calls.filter(({init})=>init.method==="PATCH").length,0);
   }finally{globalThis.fetch=originalFetch;}
+});
+
+test("Calendar correlation rejects missing or invalid identities before a metadata write", async t => {
+  const calendar = new GoogleCalendar({}, "home@example.test");
+  let current;
+  const read = t.mock.method(calendar, "getEvent", async () => current);
+  const patch = t.mock.method(calendar, "updateSharedEventPropertiesIfUnchanged", async () => {
+    assert.fail("invalid identity must never reach a metadata write");
+  });
+
+  for (const args of [["", "task-1"], ["event-1", undefined], ["event-1", "invalid task"],
+    ["event-1", "task-1", "invalid/previous"]]) {
+    await assert.rejects(calendar.ensureTaskCorrelation(...args), /requires exact event and task IDs/);
+  }
+  assert.equal(read.mock.callCount(), 0);
+  for (current of [{}, { id: "wrong-event" }]) {
+    await assert.rejects(calendar.ensureTaskCorrelation("event-1", "task-1"), /did not match the exact event ID/);
+  }
+  for (const taskId of ["", 42, "bad\nvalue"]) {
+    current = { id: "event-1", etag: "etag", extendedProperties: { shared: { taskId } } };
+    await assert.rejects(calendar.ensureTaskCorrelation("event-1", "task-1"), /invalid shared task ID/);
+  }
+  assert.equal(patch.mock.callCount(), 0);
+});
+
+test("exact cancelled readback and an inaccessible event both fail closed with distinct evidence", async t => {
+  const calendar = new GoogleCalendar({}, "home@example.test");
+  const event = { id: "event-1", status: "cancelled", etag: "etag",
+    extendedProperties: { shared: { taskId: "existing-task" } } };
+  let readError;
+  t.mock.method(calendar, "getEvent", async () => {
+    if (readError) throw readError;
+    return event;
+  });
+  const patch = t.mock.method(calendar, "updateSharedEventPropertiesIfUnchanged", async () => {
+    assert.fail("unavailable or cancelled event must never reach a metadata write");
+  });
+
+  await assert.rejects(calendar.ensureTaskCorrelation(event.id, "requested-task"), error => {
+    assert.ok(error instanceof CalendarCorrelationConflictError);
+    assert.equal(error.correlationConflict.calendarEventState, "cancelled");
+    assert.equal(error.correlationConflict.existingTaskState, "unverified");
+    return true;
+  });
+  await assert.rejects(calendar.ensureTaskCorrelation(event.id, "requested-task", "existing-task"),
+    /readback shows a cancelled event/);
+  for (const status of [403, 404]) {
+    readError = Object.assign(new Error("Calendar read unavailable"), { status });
+    await assert.rejects(calendar.ensureTaskCorrelation(event.id, "requested-task"), error => error === readError);
+  }
+  assert.equal(patch.mock.callCount(), 0);
 });
 
 test("Calendar series correlation advances a task ID only from the exact previous provider comment identity",async()=>{
@@ -196,4 +256,49 @@ test("Calendar series correlation advances a task ID only from the exact previou
     assert.equal(shared.syncTaskId,"task-next");
     assert.equal(shared.humanKey,"preserve");
   }finally{globalThis.fetch=originalFetch;}
+});
+
+test("legacy shared-property cleanup converges with Google PATCH merge semantics", async () => {
+  const originalFetch = globalThis.fetch;
+  const patches = [];
+  let stored = {
+    id: "event-1", etag: "etag-1", status: "confirmed",
+    start: { date: "2099-11-27" }, end: { date: "2099-11-28" },
+    extendedProperties: { private: { privateKey: "preserve" }, shared: {
+      taskId: "task-1", syncTaskId: "task-1", syncSchemaVersion: "2", syncProfile: "home",
+      syncCalendarId: "home@example.test", syncEventId: "event-1",
+      syncSource: "todoist-calendar-sync", syncRecurrenceOwner: "todoist",
+      syncCalendarNative: "true", humanKey: "preserve",
+    } },
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    if (isGoogleOAuthUrl(url)) return Response.json({ access_token: "test-access-token" });
+    if (!init.method || init.method === "GET") return Response.json(stored);
+    assert.equal(init.method, "PATCH");
+    assert.equal(init.headers.get("If-Match"), stored.etag);
+    const body = JSON.parse(init.body);
+    patches.push(body);
+    // Google PATCH leaves omitted keys unchanged and clears only explicit nulls.
+    const merged = { ...stored.extendedProperties.shared };
+    for (const [key, value] of Object.entries(body.extendedProperties.shared)) {
+      if (value === null) delete merged[key]; else merged[key] = value;
+    }
+    stored = { ...stored, etag: "etag-2", start: body.start, end: body.end,
+      extendedProperties: { ...stored.extendedProperties, shared: merged } };
+    return Response.json(stored);
+  };
+  try {
+    const calendar = new GoogleCalendar({client_id:"id",client_secret:"secret",refresh_token:"refresh"},"home@example.test");
+    await calendar.ensureTaskCorrelation("event-1", "task-1");
+    assert.equal(patches.length, 1);
+    assert.equal(patches[0].extendedProperties.shared.syncSource, null);
+    assert.equal(patches[0].extendedProperties.shared.syncRecurrenceOwner, null);
+    assert.equal(patches[0].extendedProperties.shared.syncCalendarNative, null);
+    assert.equal(stored.extendedProperties.shared.humanKey, "preserve");
+    assert.equal(stored.extendedProperties.private.privateKey, "preserve");
+    assert.deepEqual(stored.start, { date: "2099-11-27" });
+    assert.deepEqual(stored.end, { date: "2099-11-28" });
+    await calendar.ensureTaskCorrelation("event-1", "task-1");
+    assert.equal(patches.length, 1, "second delivery must not write another Calendar echo");
+  } finally { globalThis.fetch = originalFetch; }
 });

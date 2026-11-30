@@ -79,7 +79,7 @@ test("all-profile evidence follows database/comment/provider aliases and recurri
             return {
             projects:[{id:`project-${profile}`}],comments,
           };},
-          async listAllTaskCommentsForErasureAudit(){taskCommentSnapshotsStarted++;return {fullSyncDateUtc:new Date(Date.now()+taskCommentSnapshotOffsetMs).toISOString(),tasks:activeTaskIds.map(id=>tasks.get(id)),comments:profile==="work"?[{
+          async listTodoistInventorySnapshot(){taskCommentSnapshotsStarted++;return {fullSyncDateUtc:new Date(Date.now()+taskCommentSnapshotOffsetMs).toISOString(),tasks:activeTaskIds.map(id=>tasks.get(id)),comments:profile==="work"?[{
             id:"legacy-comment",task_id:taskTwo,content:"todoist-calendar-sync\ncalendarEventId=legacy-event",
           }]:[]};},
           async listTaskComments(id){return profile==="work"&&id===taskTwo?[{
@@ -105,14 +105,15 @@ test("all-profile evidence follows database/comment/provider aliases and recurri
     "CalendarList cannot prove coverage of directly addressable calendars outside the user's list");
   assert.equal(report.knownIdentitiesAbsentFromCurrentProviders,false);
   assert.equal(report.identities.taskCount,2);
-  assert.ok(report.identities.eventCount>=5,"selected, mapped, recurring and legacy event aliases are retained");
+  assert.ok(report.identities.eventCount>=4,"selected, mapped and recurring event aliases are retained");
+  assert.ok(!calendarDirectReads.some(read=>read.id==="legacy-event"),"task notes cannot introduce Calendar identities");
   assert.equal(report.profiles.home.recurringMasters,1);
   assert.equal(report.profiles.home.recurrenceInstances,1);
   assert.equal(report.profiles.home.cancelledDirectEventReads,1);
   assert.equal(report.profiles.home.cancelledInventoryMatches,1);
   assert.equal(report.profiles.antonio.relatedProjectComments,1);
-  assert.ok(report.profiles.work.relatedLegacyComments>0);
-  assert.ok(report.profiles.work.taskCommentInventoryMatches>0);
+  assert.equal(report.profiles.work.relatedLegacyComments,undefined);
+  assert.equal(report.profiles.work.taskCommentInventoryMatches,undefined);
   assert.ok(report.stateScan.stronglyConsistent&&report.stateScan.allPagesReceived);
   assert.ok(report.stateScan.relatedRowCount>=2);
   assert.ok(report.missingProof.some(reason=>reason.includes("404/410")));
@@ -124,11 +125,11 @@ test("all-profile evidence follows database/comment/provider aliases and recurri
   taskCommentSnapshotsStarted=0;
   const repeated=await observe();
   assert.deepEqual(calls,profiles);
-  assert.notEqual(repeated.profiles.work.taskCommentInventorySnapshotAt,
-    report.profiles.work.taskCommentInventorySnapshotAt);
-  assert.equal(repeated.profiles.work.taskCommentInventoryFresh,true);
+  assert.notEqual(repeated.profiles.work.taskInventorySnapshotAt,
+    report.profiles.work.taskInventorySnapshotAt);
+  assert.equal(repeated.profiles.work.taskInventoryFresh,true);
   assert.equal(repeated.profiles.work.evidenceFingerprint,report.profiles.work.evidenceFingerprint,
-    "a refreshed but content-identical task-comment inventory keeps its per-profile evidence fingerprint");
+    "a refreshed but content-identical task inventory keeps its per-profile evidence fingerprint");
   assert.equal(repeated.evidenceFingerprint,report.evidenceFingerprint,
     "capture time does not make an unchanged all-profile inspection appear to drift");
   assert.equal(erasureProviderSnapshotFingerprint({taskId:taskOne,eventId:eventOne},repeated),
@@ -144,7 +145,7 @@ test("profile read failures and bounded identity overflow fail closed",async()=>
     calendar:{async listAllEventsForErasureAudit(){return[];},async listLinkedEventsByTodoistTaskId(){return[];},
       async getEvent(){throw missing();},async listEventInstances(){return[];}},
     todoist:{async listAllTasksForErasureAudit(){return[];},async getTask(){throw missing();},
-      async listAllTaskCommentsForErasureAudit(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
+      async listTodoistInventorySnapshot(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
       async listAllProjectCommentsForErasureAudit(){return{projects:[],comments:[]};},async listTaskComments(){return[];}},
   });
   await assert.rejects(observeCrossProfileErasureEvidence({taskId:"task-one",rows:[],fullRows:[],readerForProfile:async profile=>{
@@ -173,18 +174,18 @@ test("profile read failures and bounded identity overflow fail closed",async()=>
   assert.ok(overflow.missingProof.some(reason=>reason.includes("bounded observer capacity")));
 });
 
-test("stale Todoist task-comment full-sync snapshots cannot establish absence",async()=>{
+test("stale Todoist task full-sync snapshots cannot establish absence",async()=>{
   const reader=async()=>({
     calendar:{async listAllEventsForErasureAudit(){return[];},async listLinkedEventsByTodoistTaskId(){return[];},
       async getEvent(){throw missing();},async listEventInstances(){return[];}},
     todoist:{async listAllTasksForErasureAudit(){return[{id:taskOne,content:"task"}];},
       async getTask(id){return{id,content:"task"};},async listAllProjectCommentsForErasureAudit(){return{projects:[],comments:[]};},
-      async listAllTaskCommentsForErasureAudit(){return{comments:[],tasks:[{id:taskOne,content:"task"}],fullSyncDateUtc:new Date(Date.now()-6*60_000).toISOString()};},
+      async listTodoistInventorySnapshot(){return{comments:[],tasks:[{id:taskOne,content:"task"}],fullSyncDateUtc:new Date(Date.now()-6*60_000).toISOString()};},
       async listTaskComments(){return[];}},
   });
   const report=await observeCrossProfileErasureEvidence({taskId:taskOne,rows:[],fullRows:[],readerForProfile:reader});
-  assert.equal(report.profiles.home.taskCommentInventoryComplete,true);
-  assert.equal(report.profiles.home.taskCommentInventoryFresh,false);
+  assert.equal(report.profiles.home.taskInventoryComplete,true);
+  assert.equal(report.profiles.home.taskInventoryFresh,false);
   assert.equal(report.knownIdentitiesAbsentFromCurrentProviders,false);
   assert.ok(report.missingProof.some(reason=>reason.includes("older than five minutes")));
 });
@@ -195,7 +196,7 @@ test("Todoist 429/5xx direct identity reads fail the cross-profile audit closed"
       calendar:{async listAllEventsForErasureAudit(){return[];},async listLinkedEventsByTodoistTaskId(){return[];},
         async getEvent(){throw missing();},async listEventInstances(){return[];}},
       todoist:{async listAllTasksForErasureAudit(){return[];},
-        async listAllTaskCommentsForErasureAudit(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
+        async listTodoistInventorySnapshot(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
         async getTask(){throw missing(status);},async listAllProjectCommentsForErasureAudit(){return{projects:[],comments:[]};},
         async listTaskComments(){return[];}},
     });
@@ -205,20 +206,20 @@ test("Todoist 429/5xx direct identity reads fail the cross-profile audit closed"
   }
 });
 
-test("Todoist task-comment 404 is retained as incomplete provenance without aborting the capture",async()=>{
+test("Task-comment lookup is never invoked and cannot block audit closure",async()=>{
   const reader=async()=>({
     calendar:{async listAllEventsForErasureAudit(){return[];},async listLinkedEventsByTodoistTaskId(){return[];},
       async getEvent(){throw missing();},async listEventInstances(){return[];}},
     todoist:{async listAllTasksForErasureAudit(){return[];},async getTask(){throw missing();},
       async listAllProjectCommentsForErasureAudit(){return{projects:[],comments:[]};},
-      async listAllTaskCommentsForErasureAudit(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
+      async listTodoistInventorySnapshot(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
       async listTaskComments(){throw missing();}},
   });
   const report=await observeCrossProfileErasureEvidence({taskId:"deleted-task",rows:[],fullRows:[],readerForProfile:reader});
-  assert.equal(report.closureComplete,false);
+  assert.equal(report.closureComplete,true);
   assert.equal(report.eligibleForPostWriteRelease,false);
-  assert.equal(report.profiles.work.taskCommentReadFailures,1);
-  assert.ok(report.missingProof.some(reason=>reason.includes("task-comment reads returned 404")));
+  assert.equal(report.profiles.work.taskCommentReadFailures,undefined);
+  assert.ok(!report.missingProof.some(reason=>reason.includes("task-comment")));
 });
 
 test("Calendar 410 remains ambiguous while Calendar 429/5xx fail the cross-profile audit closed",async()=>{
@@ -226,7 +227,7 @@ test("Calendar 410 remains ambiguous while Calendar 429/5xx fail the cross-profi
     calendar:{async listAllEventsForErasureAudit(){return[];},async listLinkedEventsByTodoistTaskId(){return[];},
       async getEvent(){throw missing(status);},async listEventInstances(){return[];}},
     todoist:{async listAllTasksForErasureAudit(){return[];},async getTask(){throw missing();},
-      async listAllTaskCommentsForErasureAudit(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
+      async listTodoistInventorySnapshot(){return{comments:[],tasks:[],fullSyncDateUtc:new Date().toISOString()};},
       async listAllProjectCommentsForErasureAudit(){return{projects:[],comments:[]};},async listTaskComments(){return[];}},
   });
   const rows=[{pk:"EVENT#home#expired-event",sk:"MAP",profile:"home",eventId:"expired-event"}];
@@ -422,12 +423,12 @@ test("Todoist all-task inventory is unfiltered, paginated and rejects cursor loo
   } finally { globalThis.fetch=previous; }
 });
 
-test("Todoist all-task-comment audit uses a complete Sync notes snapshot and rejects partial sync",async()=>{
+test("Todoist inventory never requests or returns task comments and rejects partial sync",async()=>{
   const previous=globalThis.fetch,calls=[];
   globalThis.fetch=async(raw,init)=>{
     const url=new URL(String(raw));calls.push({url,init});
     return new Response(JSON.stringify({full_sync:true,sync_token:"opaque-sync-token",
-      full_sync_date_utc:new Date().toISOString(),items:[{id:"task-one",content:"task one"}],projects:[{id:"project-one"}],project_notes:[
+      full_sync_date_utc:new Date().toISOString(),items:[{id:"task-one",project_id:"project-one",content:"task one"}],projects:[{id:"project-one"}],project_notes:[
         {id:"project-note-one",project_id:"project-one",content:"calendarEventId=project-event"},
       ],notes:[
       {id:"note-one",item_id:"task-one",content:"todoist-calendar-sync\ncalendarEventId=event-one",is_deleted:false},
@@ -436,26 +437,21 @@ test("Todoist all-task-comment audit uses a complete Sync notes snapshot and rej
   };
   try {
     const todoist=new Todoist("test-token");
-    const audit=await todoist.listAllTaskCommentsForErasureAudit();
-    assert.deepEqual(audit.comments,[
-      {id:"note-one",task_id:"task-one",content:"todoist-calendar-sync\ncalendarEventId=event-one",is_deleted:false},
-      {id:"note-two",task_id:"task-two",content:"old mapping",is_deleted:true},
-    ]);
-    assert.deepEqual(audit.tasks,[{id:"task-one",content:"task one"}]);
+    const audit=await todoist.listTodoistInventorySnapshot();
+    assert.equal(audit.comments,undefined);
+    assert.deepEqual(audit.tasks,[{id:"task-one",project_id:"project-one",content:"task one"}]);
     assert.deepEqual(audit.projectIds,["project-one"]);
-    assert.deepEqual(audit.projectComments,[{
-      id:"project-note-one",project_id:"project-one",content:"calendarEventId=project-event",
-    }]);
+    assert.equal(audit.projectComments,undefined);
     assert.ok(Number.isFinite(Date.parse(audit.fullSyncDateUtc)));
     assert.equal(calls[0].url.pathname,"/api/v1/sync");
     assert.equal(calls[0].init.method,"POST");
     const body=new URLSearchParams(calls[0].init.body);
     assert.equal(body.get("sync_token"),"*");
-    assert.equal(body.get("resource_types"),'["items","notes","projects"]');
+    assert.equal(body.get("resource_types"),'["items","projects","user"]');
 
     globalThis.fetch=async()=>new Response(JSON.stringify({full_sync:false,sync_token:"partial",
       full_sync_date_utc:new Date().toISOString(),notes:[]}));
-    await assert.rejects(todoist.listAllTaskCommentsForErasureAudit(),/full sync was incomplete/);
+    await assert.rejects(todoist.listTodoistInventorySnapshot(),/full sync was incomplete/);
   } finally {globalThis.fetch=previous;}
 });
 
