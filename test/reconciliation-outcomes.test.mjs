@@ -215,7 +215,7 @@ test('stuck incidents persist structured generation diagnostics without exposing
   assert.equal(incident.context.progressCheckpoint.afterTaskId, 'task-25');
   assert.equal(incident.context.failureContext.taskId, 'task-7');
   assert.equal(incident.context.detail.includes('secret-bearing'), false);
-  assert.match(incident.context.queueStateNote, /not queried/);
+  assert.match(incident.context.queueStateNote, /reported separately by queue health monitoring/);
 });
 
 test('monitor-only stalls are labeled without inferring a worker failure or raw cause', async (t) => {
