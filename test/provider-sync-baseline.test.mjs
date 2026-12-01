@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sha256 } from "../dist/security.js";
 import { providerRecurrenceChanges, providerSyncBaseline } from "../dist/provider-sync-baseline.js";
+import { calendarRecurrenceRepairAuthority } from "../dist/recurrence-repair-authority.js";
 
 test("recurrence baselines treat natural-language aliases and RRULE field order as the same cadence", () => {
   const task = { id: "annual", due: { date: "2027-06-06", is_recurring: true, string: "every June 6" } };
@@ -33,6 +34,29 @@ test("historical v1 recurrence baseline uses its original Todoist text and Calen
     due: { ...task.due, string: "every 2 weeks" } }, master, baseline), {
     todoistChanged: true, calendarChanged: false,
   });
+});
+
+test("shared repair authority permits unchanged Calendar rule only with durable Calendar intent", () => {
+  const task = { id: "honda", content: "MOT Bike Expiry", project_id: "project",
+    due: { date: "2026-11-26", is_recurring: true, string: "every year" } };
+  const master = { id: "honda-master", start: { date: "2027-06-06" }, summary: "Honda MOT Bike Expiry",
+    recurrence: ["RRULE:FREQ=YEARLY"] };
+  const legacyHash = value => sha256(JSON.stringify(value));
+  const oldRule = task.due.string;
+  const dueHash = providerSyncBaseline(task, master).todoist.due;
+  const mapping = { syncBaseline: { version: 1,
+    todoist: { due: dueHash, recurrence: legacyHash(oldRule) },
+    calendar: { recurrence: legacyHash(master.recurrence) } }, calendarProgressVersion: 1 };
+
+  assert.equal(calendarRecurrenceRepairAuthority(mapping, task, master), "repair");
+  assert.equal(calendarRecurrenceRepairAuthority(mapping, { ...task,
+    due: { ...task.due, date: "2027-11-26" } }, { ...master,
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=6"] }), "ambiguous",
+  "a completion advance stays protected even when Calendar also changes");
+  assert.equal(calendarRecurrenceRepairAuthority({ ...mapping, calendarProgressVersion: undefined }, task, master), "ambiguous");
+  assert.equal(calendarRecurrenceRepairAuthority(mapping, { ...task, due: { ...task.due, string: "every 2 years" } }, master), "ambiguous");
+  assert.equal(calendarRecurrenceRepairAuthority(mapping, { ...task, due: { ...task.due, date: "2027-11-26" } }, master), "ambiguous");
+  assert.equal(calendarRecurrenceRepairAuthority({ ...mapping, syncBaseline: undefined }, task, master), "ambiguous");
 });
 
 test("projection boundaries normalize with Calendar cadence and preserve old v2 baselines", () => {
