@@ -2735,8 +2735,8 @@ export class ManualInterventionService {
       || normalizedDescription(repaired.description) !== normalizedDescription(active.description)
       || JSON.stringify(repaired.labels || []) !== JSON.stringify(task.labels || [])
       || !calendarOwnedRecurringTaskReadback(repaired, active, recurrence!, timeZone).matches) {
-      await pair.todoist.upsertTask(task, task.id);
-      throw new Error("Todoist did not verify the approved recurrence repair; the original task payload was restored");
+      // Todoist has no atomic compare-and-swap here; never overwrite a concurrent edit with stale state.
+      return this.markStale(decision, "Todoist did not verify the approved repair; refresh provider state before retrying. No rollback was attempted.", slackUserId);
     }
 
     const [verifiedTask, verifiedMaster, verifiedActive] = await Promise.all([
@@ -2756,8 +2756,7 @@ export class ManualInterventionService {
       || normalizedText(verifiedTask.content) !== normalizedText(verifiedActive.summary)
       || normalizedDescription(verifiedTask.description) !== normalizedDescription(verifiedActive.description)
       || !calendarOwnedRecurringTaskReadback(verifiedTask, verifiedActive, recurrence!, timeZone).matches) {
-      await pair.todoist.upsertTask(task, task.id);
-      throw new Error("Provider state changed during the approved repair; the original Todoist payload was restored");
+      return this.markStale(decision, "Provider state changed during the approved repair; refresh provider state before retrying. No rollback was attempted.", slackUserId);
     }
 
     const nextMapping: Mapping = {

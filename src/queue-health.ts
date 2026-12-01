@@ -6,124 +6,180 @@ import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { documentClient } from "./dynamodb-capacity.js";
 import { secureParameter } from "./config.js";
 
-const sqs = new SQSClient({});
-const logs = new CloudWatchLogsClient({});
-const cloudWatch = new CloudWatchClient({});
+const sqs = new SQSClient({ maxAttempts: 2 });
+const logs = new CloudWatchLogsClient({ maxAttempts: 2 });
+const cloudWatch = new CloudWatchClient({ maxAttempts: 2 });
 const SNAPSHOT_KEY = { pk: "HEALTH#QUEUES", sk: "STATE" };
 const QUEUES = [
   ["sync-source", "SYNC_QUEUE_URL"], ["sync-dlq", "DLQ_URL"],
   ["erasure-source", "ERASURE_OPERATION_QUEUE_URL"], ["erasure-dlq", "ERASURE_DLQ_URL"],
 ] as const;
-type QueueSnapshot = { name: string; visible: number; inFlight: number; delayed: number; oldestAgeSeconds: number; metricGaps: string[]; observedAt: string };
+const FAILURE_EVENTS = ["delivery_failed_for_dlq", "delivery_dlq_handoff_failed_source_retained", "operation_step_failed"];
+const INTERVAL_MS = 15 * 60_000;
+const OVERLAP_SECONDS = 300;
+type QueueSnapshot = { name: string; visible: number | null; inFlight: number | null; delayed: number | null; oldestAgeSeconds: number | null; metricGaps: string[]; observedAt: string };
+type Failure = { profile: string; workflow: string; error: string; firstSeen: string; lastSeen: string; count: number; messageCorrelation: "unavailable" };
+const classKey = (f: Failure) => JSON.stringify([f.profile, f.workflow, f.error]);
+const delta = (a: number | null, b: number | null) => a === null || b === null ? null : a - b;
 
 export function summarizeQueueTrend(current: QueueSnapshot[], previous?: QueueSnapshot[]) {
   const old = new Map((previous || []).map(q => [q.name, q]));
   return current.map(q => {
     const p = old.get(q.name);
-    return { ...q, trend: p ? { visible: q.visible - p.visible, oldestAgeSeconds: q.oldestAgeSeconds - p.oldestAgeSeconds } : null };
+    return { ...q, trend: p ? { visible: delta(q.visible, p.visible), inFlight: delta(q.inFlight, p.inFlight),
+      delayed: delta(q.delayed, p.delayed), oldestAgeSeconds: delta(q.oldestAgeSeconds, p.oldestAgeSeconds) } : null };
   });
 }
 
-export function queueHealthFingerprint(queues: QueueSnapshot[], findings: ReturnType<typeof classifyFailureRows>): string {
-  const stable = queues.map(({ observedAt: _observedAt, ...queue }) => queue);
-  return createHash("sha256").update(JSON.stringify({ queues: stable, findings })).digest("hex");
+// Compare material alert state, not the raw clock, timestamps, or rolling counts.
+// Below threshold, source queues are normal; DLQ depth changes are actionable.
+export function queueHealthFingerprint(queues: QueueSnapshot[], findings: Failure[], depthThreshold = 1, ageThresholdSeconds = 3600): string {
+  const stable = queues.map(q => {
+    const threshold = q.name.endsWith("-dlq") ? depthThreshold : Math.max(10, depthThreshold);
+    const depth = q.visible === null ? null : q.visible < threshold ? 0 : q.name.endsWith("-dlq") ? q.visible : Math.floor(q.visible / threshold);
+    const age = q.oldestAgeSeconds === null ? null : q.oldestAgeSeconds < ageThresholdSeconds ? 0
+      : 1 + Math.floor((q.oldestAgeSeconds - ageThresholdSeconds) / 86400);
+    return { name: q.name, depth, age, gaps: [...q.metricGaps].sort() };
+  }).sort((a,b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify({ queues: stable, classes: [...new Set(findings.map(classKey))].sort() })).digest("hex");
 }
 
-export function shouldAlert(queues: QueueSnapshot[], trends: ReturnType<typeof summarizeQueueTrend>, depthThreshold = 1, ageThresholdSeconds = 3600): boolean {
-  return queues.some(q => q.visible >= depthThreshold || q.oldestAgeSeconds >= ageThresholdSeconds)
-    || trends.some(q => q.trend && (q.trend.visible > 0 || q.trend.oldestAgeSeconds > 0));
+export function shouldAlert(queues: QueueSnapshot[], _trends: ReturnType<typeof summarizeQueueTrend>, depthThreshold = 1, ageThresholdSeconds = 3600): boolean {
+  return queues.some(q => (q.visible !== null && q.visible >= (q.name.endsWith("-dlq") ? depthThreshold : Math.max(10, depthThreshold)))
+    || (q.oldestAgeSeconds !== null && q.oldestAgeSeconds >= ageThresholdSeconds) || q.metricGaps.length > 0);
 }
-
+const safe = (value: unknown, fallback: string) => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,100}$/.test(value) ? value : fallback;
 export function classifyFailureRows(rows: Array<Record<string, unknown>>) {
-  const groups = new Map<string, { profile: string; workflow: string; error: string; firstSeen: string; lastSeen: string; count: number; messageCorrelation: "unavailable" }>();
+  const groups = new Map<string, Failure>();
   const seen = new Set<string>();
   for (const row of rows) {
-    const profile = String(row.profile || "unknown");
-    const workflow = String(row.workflow || row.kind || row.event || "unknown");
-    const rawError = String(row.errorType || row.error || row.status || "unknown");
-    const httpStatus = rawError.match(/\b(?:HTTP\s*)?(\d{3})\b/i)?.[1];
-    const error = /^[A-Za-z][A-Za-z0-9]{0,60}Error$/.test(rawError) ? rawError
-      : httpStatus ? `HTTP_${httpStatus}` : rawError === "unknown" ? "unknown" : "reported_failure";
-    const key = `${profile}|${workflow}|${error}`;
+    if (!FAILURE_EVENTS.includes(String(row.event))) continue;
+    const profile = safe(row["delivery.profile"] || row.profile, "unknown");
+    const workflow = safe(row["delivery.kind"] || row.kind || (row.event === "operation_step_failed" ? "erasure" : undefined), "unknown");
+    const status = String(row["error.status"] || row.providerStatus || row.status || "");
+    const error = /^[45]\d\d$/.test(status) ? "HTTP_" + status
+      : safe(row["error.code"] || row["error.name"] || row.errorType, "reported_failure");
     const at = String(row.timestamp || row["@timestamp"] || "unknown");
-    const eventKey = `${at}|${profile}|${workflow}|${error}`;
-    if (seen.has(eventKey)) continue;
-    seen.add(eventKey);
+    const id = String(row["@ptr"] || row.eventId || JSON.stringify([at,profile,workflow,error,row.event,row.messageId]));
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const item: Failure = { profile, workflow, error, firstSeen: at, lastSeen: at, count: 1, messageCorrelation: "unavailable" };
+    const key = classKey(item);
     const found = groups.get(key);
     if (found) { found.count++; if (at < found.firstSeen) found.firstSeen = at; if (at > found.lastSeen) found.lastSeen = at; }
-    else groups.set(key, { profile, workflow, error, firstSeen: at, lastSeen: at, count: 1, messageCorrelation: "unavailable" });
+    else groups.set(key, item);
   }
-  return [...groups.values()];
+  return [...groups.values()].sort((a,b) => classKey(a).localeCompare(classKey(b)));
+}
+export function metricAge(result: { StatusCode?: string; Values?: number[]; Timestamps?: Date[] } | undefined, now: number, empty: boolean): number | null {
+  if (result?.StatusCode !== "Complete") return null;
+  const at = result.Timestamps?.[0]?.getTime();
+  const value = result.Values?.[0];
+  if (at !== undefined && at >= now - 900_000 && at <= now && typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  // A genuinely empty queue may have no age metric. Never assume zero for a backlog.
+  if (empty && !result.Values?.length) return 0;
+  return null;
 }
 
-async function readQueue(name: string, envName: string, observedAt: string): Promise<QueueSnapshot> {
-  const QueueUrl = process.env[envName];
-  if (!QueueUrl) throw new Error(`${envName} is not configured`);
-  const result = await sqs.send(new GetQueueAttributesCommand({ QueueUrl, AttributeNames: [
-    "ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed",
-  ] }));
-  const a: Record<string, string | undefined> = result.Attributes || {};
-  const n = (key: string) => Math.max(0, Number(a[key] || 0));
-  const visible = n("ApproximateNumberOfMessages");
-  const metricGaps = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"]
-    .filter(key => a[key] === undefined);
-  const queueName = QueueUrl.slice(QueueUrl.lastIndexOf("/") + 1);
-  const metric = await cloudWatch.send(new GetMetricDataCommand({ StartTime: new Date(Date.now() - 3600_000), EndTime: new Date(), ScanBy: "TimestampDescending",
-    MaxDatapoints: 10, MetricDataQueries: [{ Id: "oldest", MetricStat: { Metric: { Namespace: "AWS/SQS", MetricName: "ApproximateAgeOfOldestMessage",
-      Dimensions: [{ Name: "QueueName", Value: queueName }] }, Period: 300, Stat: "Maximum" }, ReturnData: true }] }));
-  const ages = metric.MetricDataResults?.find(x => x.Id === "oldest")?.Values || [];
-  const oldestAgeSeconds = ages.length ? ages[0] : 0;
-  if (visible > 0 && !ages.length) metricGaps.push("ApproximateAgeOfOldestMessage");
-  return { name, visible, inFlight: n("ApproximateNumberOfMessagesNotVisible"), delayed: n("ApproximateNumberOfMessagesDelayed"),
-    oldestAgeSeconds, metricGaps, observedAt };
+async function readQueues(observedAt: string, signal: AbortSignal): Promise<QueueSnapshot[]> {
+  const urls = QUEUES.map(([name, env]) => {
+    const url = process.env[env];
+    if (!url) throw new Error(env + " is not configured");
+    return { name, url };
+  });
+  const now = Date.parse(observedAt);
+  const [attributes, metric] = await Promise.all([
+    Promise.all(urls.map(({url}) => sqs.send(new GetQueueAttributesCommand({ QueueUrl: url, AttributeNames: [
+      "ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed",
+    ] }), { abortSignal: signal }))),
+    cloudWatch.send(new GetMetricDataCommand({ StartTime: new Date(now - 1800_000), EndTime: new Date(now), ScanBy: "TimestampDescending",
+      MetricDataQueries: urls.map(({url},i) => ({ Id: "age" + i, MetricStat: { Metric: { Namespace: "AWS/SQS", MetricName: "ApproximateAgeOfOldestMessage",
+        Dimensions: [{ Name: "QueueName", Value: url.slice(url.lastIndexOf("/") + 1) }] }, Period: 300, Stat: "Maximum" }, ReturnData: true })) }), { abortSignal: signal }),
+  ]);
+  return urls.map(({name},i) => {
+    const a = attributes[i].Attributes || {};
+    const metricGaps: string[] = [];
+    const n = (key: string): number | null => {
+      const raw = a[key];
+      if (raw === undefined || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) { metricGaps.push(key); return null; }
+      return Number(raw);
+    };
+    const visible = n("ApproximateNumberOfMessages"), inFlight = n("ApproximateNumberOfMessagesNotVisible"), delayed = n("ApproximateNumberOfMessagesDelayed");
+    const oldestAgeSeconds = metricAge(metric.MetricDataResults?.find(x => x.Id === "age" + i), now, visible === 0 && inFlight === 0 && delayed === 0);
+    if (oldestAgeSeconds === null) metricGaps.push("ApproximateAgeOfOldestMessage");
+    return { name, visible, inFlight, delayed, oldestAgeSeconds, metricGaps, observedAt };
+  });
 }
 
-async function queryFailures(): Promise<Array<Record<string, unknown>>> {
-  const prefix = process.env.RESOURCE_NAME_PREFIX || "todoist-calendar-sync";
-  const logGroupNames = ["worker", "erasure-worker", "reconciler"].map(s => `/aws/lambda/${prefix}-${s}-production`);
-  const query = await logs.send(new StartQueryCommand({ logGroupNames, startTime: Math.floor(Date.now() / 1000) - 86400,
-    endTime: Math.floor(Date.now() / 1000), limit: 100,
-    queryString: 'fields @timestamp, profile, event, kind, error, errorType, status | filter @message like /failed|error|failure/i | sort @timestamp desc | limit 100' }));
-  if (!query.queryId) return [];
-  let result;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    result = await logs.send(new GetQueryResultsCommand({ queryId: query.queryId }));
-    if (result.status === "Complete" || result.status === "Failed" || result.status === "Cancelled" || result.status === "Timeout") break;
-    await new Promise(resolve => setTimeout(resolve, 250));
+async function queryFailures(start: number, end: number, signal: AbortSignal): Promise<Array<Record<string, unknown>>> {
+  const logGroupNames = [process.env.QUEUE_HEALTH_WORKER_LOG_GROUP, process.env.QUEUE_HEALTH_ERASURE_LOG_GROUP];
+  if (logGroupNames.some(name => !name)) throw new Error("Queue health log groups are not configured");
+  const query = await logs.send(new StartQueryCommand({ logGroupNames: logGroupNames as string[], startTime: start, endTime: end,
+    limit: 500, queryString: 'fields @timestamp, @ptr, event, profile, kind, delivery.profile, delivery.kind, error.name, error.code, error.status, errorType, providerStatus, status, messageId | filter event in ' + JSON.stringify(FAILURE_EVENTS) + ' | sort @timestamp asc | limit 500' }), { abortSignal: signal });
+  if (!query.queryId) throw new Error("Logs query did not return an ID");
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const result = await logs.send(new GetQueryResultsCommand({ queryId: query.queryId }), { abortSignal: signal });
+    if (result.status === "Complete") {
+      if ((result.results?.length || 0) >= 500) throw new Error("Failure query limit reached; evidence incomplete");
+      return (result.results || []).map(fields => Object.fromEntries(fields.map(f => [f.field || "", f.value || ""])));
+    }
+    if (result.status !== "Scheduled" && result.status !== "Running") throw new Error("Failure query " + result.status);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    signal.throwIfAborted();
   }
-  return (result?.results || []).map(fields => Object.fromEntries(fields.map(f => [f.field || "", f.value || ""])));
+  throw new Error("Failure query incomplete");
 }
 
-async function postSlack(text: string): Promise<void> {
+async function postSlack(text: string, signal: AbortSignal): Promise<void> {
   const token = await secureParameter(process.env.SLACK_BOT_TOKEN_PARAMETER || "/lambdas/shared/slack-bot-token");
-  const response = await fetch("https://slack.com/api/chat.postMessage", { method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
+  signal.throwIfAborted();
+  const response = await fetch("https://slack.com/api/chat.postMessage", { method: "POST", signal,
+    headers: { authorization: "Bearer " + token, "content-type": "application/json; charset=utf-8" },
     body: JSON.stringify({ channel: process.env.TODOIST_CALENDAR_SYNC_SLACK_CHANNEL || "#aws-slack-alerts", text }) });
   const payload = await response.json() as { ok?: boolean; error?: string };
-  if (!response.ok || !payload.ok) throw new Error(`Slack queue health alert failed: ${payload.error || response.status}`);
+  if (!response.ok || !payload.ok) throw new Error("Slack queue health alert failed: " + (payload.error || response.status));
 }
 
-/** Read-only SQS inspection; this code intentionally has no ReceiveMessage path. */
-export async function inspectQueueHealth(): Promise<void> {
-  const observedAt = new Date().toISOString();
-  const region = process.env.AWS_REGION || "unknown";
-  const queues = await Promise.all(QUEUES.map(([name, env]) => readQueue(name, env, observedAt)));
-  const rawRows = await queryFailures();
-  const findings = classifyFailureRows(rawRows);
-  const old = await documentClient.send(new GetCommand({ TableName: process.env.STATE_TABLE_NAME, Key: SNAPSHOT_KEY, ConsistentRead: true }));
+/** Read-only SQS inspection. At most four attribute calls and one batched metric read per accepted interval. */
+export async function inspectQueueHealth(signal: AbortSignal = AbortSignal.timeout(10_000)): Promise<void> {
+  const now = Date.now(), observedAt = new Date(now).toISOString(), region = process.env.AWS_REGION || "unknown";
+  const old = await documentClient.send(new GetCommand({ TableName: process.env.STATE_TABLE_NAME, Key: SNAPSHOT_KEY, ConsistentRead: true }), { abortSignal: signal });
+  if (old.Item?.updatedAt && now - Date.parse(old.Item.updatedAt) < INTERVAL_MS) return;
   const previous = old.Item?.queues as QueueSnapshot[] | undefined;
-  const reportedQueues = summarizeQueueTrend(queues, previous);
-  const hash = queueHealthFingerprint(queues, findings);
-  console.log(JSON.stringify({ service: "todoist-calendar-sync-health", event: "queue_health_snapshot", observedAt, region,
-    queues: reportedQueues, findings, failureLogWindowHours: 24, failureMessageCorrelation: "unavailable" }));
-  const priorHash = old.Item?.fingerprint;
-  if (hash !== priorHash) {
-    const depthThreshold = Math.max(1, Number(process.env.QUEUE_HEALTH_DEPTH_THRESHOLD || 1));
-    const ageThresholdSeconds = Math.max(1, Number(process.env.QUEUE_HEALTH_AGE_THRESHOLD_SECONDS || 3600));
-    const actionable = shouldAlert(queues, reportedQueues, depthThreshold, ageThresholdSeconds) || findings.length > 0;
-    if (actionable) await postSlack(`Todoist Calendar Sync queue health changed (${region}, ${observedAt}).\n${queues.map(q => `${q.name}: ${q.visible} visible, ${q.inFlight} in flight, ${q.delayed} delayed; oldest ${q.oldestAgeSeconds}s${q.metricGaps.length ? `; metric gaps: ${q.metricGaps.join(", ")}` : ""}`).join("\n")}\nFailures (24h): ${findings.length} classified groups. Check CloudWatch logs; records cannot be correlated to individual SQS messages.`);
-    await documentClient.send(new PutCommand({ TableName: process.env.STATE_TABLE_NAME, Item: { ...SNAPSHOT_KEY,
-      fingerprint: hash, queues, findings, updatedAt: observedAt }, ConditionExpression: "attribute_not_exists(fingerprint) OR fingerprint <> :fingerprint",
-      ExpressionAttributeValues: { ":fingerprint": hash } }));
+  const end = Math.floor(now / 1000) - 60;
+  const cursor = Number(old.Item?.logCursor || end - 3600);
+  const start = Math.max(end - 3600, Math.min(cursor, end) - OVERLAP_SECONDS);
+  const [queues, rawRows] = await Promise.all([readQueues(observedAt, signal), queryFailures(start, end, signal).catch(error => {
+    console.error(JSON.stringify({ event: "queue_health_log_gap", error: error instanceof Error ? error.message : String(error) }));
+    return null;
+  })]);
+  // Retain deduplicated evidence for 24h. Limit persisted size; never claim a truncated sample is complete.
+  const retained = (old.Item?.failureRows || []) as Array<Record<string, unknown>>;
+  const evidence = new Map<string, Record<string, unknown>>();
+  for (const row of [...retained, ...(rawRows || [])]) {
+    const at = Date.parse(String(row["@timestamp"] || ""));
+    if (at >= now - 86400_000 && row["@ptr"]) evidence.set(String(row["@ptr"]), row);
   }
+  const overflow = evidence.size > 500;
+  const failureRows = [...evidence.values()].sort((a,b) => String(b["@timestamp"]).localeCompare(String(a["@timestamp"]))).slice(0,500);
+  const findings = classifyFailureRows(failureRows);
+  const logGap = rawRows === null || overflow || cursor < end - 3600;
+  const reportedQueues = summarizeQueueTrend(queues, previous);
+  const depth = Math.max(1, Number(process.env.QUEUE_HEALTH_DEPTH_THRESHOLD || 1));
+  const age = Math.max(1, Number(process.env.QUEUE_HEALTH_AGE_THRESHOLD_SECONDS || 3600));
+  const hash = queueHealthFingerprint(queues, findings, depth, age) + ":" + logGap;
+  console.log(JSON.stringify({ service: "todoist-calendar-sync-health", event: "queue_health_snapshot", observedAt, region,
+    queues: reportedQueues, findings, logGap, failureLogWindowHours: 24, failureMessageCorrelation: "unavailable" }));
+  const actionable = shouldAlert(queues, reportedQueues, depth, age) || findings.length > 0 || logGap;
+  if (hash !== old.Item?.fingerprint && (actionable || old.Item?.actionable)) {
+    await postSlack("Todoist Calendar Sync queue health " + (actionable ? "changed" : "recovered") + " (" + region + ", " + observedAt + ").\n"
+      + queues.map(q => q.name + ": " + (q.visible ?? "unknown") + " visible, " + (q.inFlight ?? "unknown") + " in flight, " + (q.delayed ?? "unknown") + " delayed; oldest " + (q.oldestAgeSeconds ?? "unknown") + "s" + (q.metricGaps.length ? "; metric gaps: " + q.metricGaps.join(", ") : "")).join("\n")
+      + "\nFailure classes: " + (findings.slice(0,10).map(f => f.profile + "/" + f.workflow + "/" + f.error + " (" + f.count + ")").join(", ") || "none observed")
+      + (logGap ? "\nFailure evidence incomplete; check CloudWatch." : "")
+      + "\nInspect queue metrics and worker logs; log records cannot be correlated to individual queued messages.", signal);
+  }
+  await documentClient.send(new PutCommand({ TableName: process.env.STATE_TABLE_NAME, Item: { ...SNAPSHOT_KEY,
+    fingerprint: hash, actionable, queues, failureRows, updatedAt: observedAt, logCursor: rawRows === null ? cursor : end },
+    ConditionExpression: old.Item?.updatedAt ? "updatedAt = :previous" : "attribute_not_exists(pk)",
+    ...(old.Item?.updatedAt ? { ExpressionAttributeValues: { ":previous": old.Item.updatedAt } } : {}) }), { abortSignal: signal });
 }

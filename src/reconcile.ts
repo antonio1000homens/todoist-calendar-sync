@@ -168,16 +168,17 @@ export async function checkReconciliationHealth(
 
 export const handler: Handler = async (_event, context) => {
   log("reconciliation_health_check", { awsRequestId: context.awsRequestId, profiles: profileList });
-  try { await inspectQueueHealth(); }
-  catch (error) { console.error(JSON.stringify({ service: "todoist-calendar-sync-health", event: "queue_health_check_failed",
-    error: error instanceof Error ? error.message : String(error) })); }
   const remainingMs = typeof context.getRemainingTimeInMillis === "function" ? context.getRemainingTimeInMillis() : 25_000;
   const deadlineAtMs = Date.now() + Math.max(0, remainingMs - 4_000);
   const state = new StateRepository();
+  const queueHealth = inspectQueueHealth(AbortSignal.timeout(Math.max(1, Math.min(10_000, remainingMs - 4_000)))).catch(error => {
+    console.error(JSON.stringify({ service: "todoist-calendar-sync-health", event: "queue_health_check_failed", error: error instanceof Error ? error.message : String(error) }));
+  });
   await checkReconciliationHealth(state, new ManualInterventionService(), profileList, {
     deadlineAtMs,
     requestId: context.awsRequestId,
   }, acquireProfileAdmissionLease, async profile => requestReconciliation(state, profile, "scheduled", undefined, {
     requester: "scheduled",
   }));
+  await queueHealth;
 };

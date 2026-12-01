@@ -583,7 +583,8 @@ Resources:
           TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED: !Ref ManualInterventionEnabled
           TODOIST_CALENDAR_SYNC_SLACK_CHANNEL: !Ref TodoistCalendarSyncSlackChannel
           SLACK_BOT_TOKEN_PARAMETER: !Ref SlackBotTokenParameter
-          RESOURCE_NAME_PREFIX: !Ref ResourceNamePrefix
+          QUEUE_HEALTH_WORKER_LOG_GROUP: !Ref WorkerLogGroup
+          QUEUE_HEALTH_ERASURE_LOG_GROUP: !Ref ErasureWorkerLogGroup
           SYNC_QUEUE_URL: !Ref SyncQueue
           DLQ_URL: !Ref SyncDlq
           ERASURE_OPERATION_QUEUE_URL: !Ref ErasureOperationQueue
@@ -615,7 +616,6 @@ Resources:
               Resource:
                 - !GetAtt WorkerLogGroup.Arn
                 - !GetAtt ErasureWorkerLogGroup.Arn
-                - !GetAtt ReconcilerLogGroup.Arn
             - Effect: Allow
               Action: logs:GetQueryResults
               Resource: "*"
