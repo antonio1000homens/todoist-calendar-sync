@@ -149,8 +149,8 @@ export async function inspectQueueHealth(signal: AbortSignal = AbortSignal.timeo
   const end = Math.floor(now / 1000) - 60;
   const cursor = Number(old.Item?.logCursor || end - 3600);
   const start = Math.max(end - 3600, Math.min(cursor, end) - OVERLAP_SECONDS);
-  const [queues, rawRows] = await Promise.all([readQueues(observedAt, signal), queryFailures(start, end, signal).catch(error => {
-    console.error(JSON.stringify({ event: "queue_health_log_gap", error: error instanceof Error ? error.message : String(error) }));
+  const [queues, rawRows] = await Promise.all([readQueues(observedAt, signal), queryFailures(start, end, signal).catch(() => {
+    console.error(JSON.stringify({ event: "queue_health_log_gap" }));
     return null;
   })]);
   // Retain deduplicated evidence for 24h. Limit persisted size; never claim a truncated sample is complete.

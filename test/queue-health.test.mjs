@@ -97,3 +97,13 @@ test("failure count and ordering changes do not change alert class fingerprint",
   const a=classifyFailureRows(rows), b=classifyFailureRows([...rows,{...rows[0],timestamp:"2026-12-01T09:05:00Z"}]);
   assert.equal(queueHealthFingerprint([],a),queueHealthFingerprint([],b));
 });
+
+test("monitor failure logs never serialize raw SDK or Slack exceptions", async () => {
+  const reconciler = await readFile(new URL("../src/reconcile.ts", import.meta.url), "utf8");
+  const monitor = await readFile(new URL("../src/queue-health.ts", import.meta.url), "utf8");
+  for (const [source,event] of [[reconciler,"queue_health_check_failed"],[monitor,"queue_health_log_gap"]]) {
+    const line = source.split("\n").find(line => line.includes('event: "'+event+'"'));
+    assert.ok(line);
+    assert.doesNotMatch(line, /error\.message|String\(error\)|error:|\.stack/);
+  }
+});
