@@ -4,7 +4,7 @@ const files = process.argv.slice(2);
 const result = { full: false, unit: false, worker: false, sam: false, public: false, e2eSyntax: false };
 
 for (const file of files) {
-  if (/^(src\/|package\.json$|package-lock\.json$|tsconfig\.json$|test\/setup-env\.mjs$|scripts\/select-ci-checks\.mjs$|\.github\/workflows\/)/.test(file)) result.full = true;
+  if (/^(src\/|package\.json$|package-lock\.json$|tsconfig\.json$|test\/setup-env\.mjs$|scripts\/(select-ci-checks\.mjs|verify-ci-reuse\.cjs)$|\.github\/workflows\/)/.test(file)) result.full = true;
   if (/^test\/.*\.test\.mjs$/.test(file)) result.unit = true;
   else if (/^test\//.test(file)) result.full = true;
   if (/^cloudflare\/calendar-sync\//.test(file)) result.worker = true;
