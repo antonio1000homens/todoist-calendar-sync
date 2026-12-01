@@ -105,7 +105,7 @@ test("webhooks never start full reconciliation and the daily trigger queues boun
   assert.doesNotMatch(healthSource, /SCHEDULED_RECONCILIATION_INTERVAL_MS/);
   assert.doesNotMatch(healthSource, /listDelta|listTasks/);
   assert.match(template, /ScheduleExpression:\s*rate\(5 minutes\)/);
-  assert.ok(template.includes('Input: \'{"mode":"health"}\''));
+  assert.ok(template.includes('InputTemplate: \'{"mode":"health","scheduledAt":<scheduledAt>}\''));
   assert.ok(template.includes("ScheduleExpression: cron(0 7,8 * * ? *)"));
   assert.ok(template.includes("State: !If [RunDailyReconciliation, ENABLED, DISABLED]"));
   const healthBlock = template.match(/ReconcilerFunction:[\s\S]*?ReconcilerFunctionEveryFifteenMinutes:/)?.[0] || "";

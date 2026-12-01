@@ -650,7 +650,10 @@ Resources:
       Targets:
         - Arn: !GetAtt ReconcilerFunction.Arn
           Id: ReconcilerFunctionEveryFifteenMinutesLambdaTarget
-          Input: '{"mode":"health"}'
+          InputTransformer:
+            InputPathsMap:
+              scheduledAt: "$.time"
+            InputTemplate: '{"mode":"health","scheduledAt":<scheduledAt>}'
 
   ReconcilerFunctionEveryFifteenMinutesPermission:
     Type: AWS::Lambda::Permission
