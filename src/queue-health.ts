@@ -99,7 +99,7 @@ async function readQueues(observedAt: string, signal: AbortSignal): Promise<Queu
   return urls.map(({name},i) => {
     const a = attributes[i].Attributes || {};
     const metricGaps: string[] = [];
-    const n = (key: string): number | null => {
+    const n = (key: "ApproximateNumberOfMessages" | "ApproximateNumberOfMessagesNotVisible" | "ApproximateNumberOfMessagesDelayed"): number | null => {
       const raw = a[key];
       if (raw === undefined || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) { metricGaps.push(key); return null; }
       return Number(raw);
