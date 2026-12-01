@@ -7,6 +7,7 @@ import { ReviewStore } from "./review-store.js";
 import { acquireProfileAdmissionLease } from "./erasure-protocol.js";
 import type { Profile } from "./types.js";
 import { requestReconciliation } from "./queue.js";
+import { inspectQueueHealth } from "./queue-health.js";
 
 const profileList: Profile[] = ["home", "antonio", "work"];
 const QUEUED_ALERT_MS = 10 * 60_000;
@@ -167,6 +168,9 @@ export async function checkReconciliationHealth(
 
 export const handler: Handler = async (_event, context) => {
   log("reconciliation_health_check", { awsRequestId: context.awsRequestId, profiles: profileList });
+  try { await inspectQueueHealth(); }
+  catch (error) { console.error(JSON.stringify({ service: "todoist-calendar-sync-health", event: "queue_health_check_failed",
+    error: error instanceof Error ? error.message : String(error) })); }
   const remainingMs = typeof context.getRemainingTimeInMillis === "function" ? context.getRemainingTimeInMillis() : 25_000;
   const deadlineAtMs = Date.now() + Math.max(0, remainingMs - 4_000);
   const state = new StateRepository();
