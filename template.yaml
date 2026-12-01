@@ -58,6 +58,14 @@ Parameters:
     Type: String
     Default: "true"
     AllowedValues: ["true", "false"]
+  QueueHealthDepthThreshold:
+    Type: Number
+    Default: 1
+    MinValue: 1
+  QueueHealthAgeThresholdSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 1
   ErasureExecutionEnabled:
     Type: String
     Default: "false"
@@ -575,6 +583,14 @@ Resources:
           TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED: !Ref ManualInterventionEnabled
           TODOIST_CALENDAR_SYNC_SLACK_CHANNEL: !Ref TodoistCalendarSyncSlackChannel
           SLACK_BOT_TOKEN_PARAMETER: !Ref SlackBotTokenParameter
+          QUEUE_HEALTH_WORKER_LOG_GROUP: !Ref WorkerLogGroup
+          QUEUE_HEALTH_ERASURE_LOG_GROUP: !Ref ErasureWorkerLogGroup
+          SYNC_QUEUE_URL: !Ref SyncQueue
+          DLQ_URL: !Ref SyncDlq
+          ERASURE_OPERATION_QUEUE_URL: !Ref ErasureOperationQueue
+          ERASURE_DLQ_URL: !Ref ErasureOperationDlq
+          QUEUE_HEALTH_DEPTH_THRESHOLD: !Ref QueueHealthDepthThreshold
+          QUEUE_HEALTH_AGE_THRESHOLD_SECONDS: !Ref QueueHealthAgeThresholdSeconds
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref SyncState
@@ -586,6 +602,26 @@ Resources:
             - Effect: Allow
               Action: ssm:GetParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SlackBotTokenParameter}
+        - Statement:
+            - Effect: Allow
+              Action: sqs:GetQueueAttributes
+              Resource:
+                - !GetAtt SyncQueue.Arn
+                - !GetAtt SyncDlq.Arn
+                - !GetAtt ErasureOperationQueue.Arn
+                - !GetAtt ErasureOperationDlq.Arn
+            - Effect: Allow
+              Action:
+                - logs:StartQuery
+              Resource:
+                - !GetAtt WorkerLogGroup.Arn
+                - !GetAtt ErasureWorkerLogGroup.Arn
+            - Effect: Allow
+              Action: logs:GetQueryResults
+              Resource: "*"
+            - Effect: Allow
+              Action: cloudwatch:GetMetricData
+              Resource: "*"
     Metadata:
       BuildMethod: esbuild
       BuildProperties:
