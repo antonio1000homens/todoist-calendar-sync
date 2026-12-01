@@ -32,3 +32,13 @@ export function dailyReconciliationDue(current: {
   return ![current.requestedAt, current.lastRequestedAt, current.lastCompletedAt, current.lastFailedAt]
     .some(at => at && (londonDay(at) || "") >= today);
 }
+
+// The 5-minute EventBridge tick's scheduled timestamp is stable across delivery
+// jitter/retries. Exactly one of every three regular ticks is a maintenance tick.
+// Legacy/manual health payloads without a usable timestamp run the full sweep.
+export function healthMaintenanceDue(event: unknown): boolean {
+  const at = event && typeof event === "object" ? (event as { scheduledAt?: unknown }).scheduledAt : undefined;
+  if (typeof at !== "string") return true;
+  const ms = Date.parse(at);
+  return !Number.isFinite(ms) || Math.floor(ms / 300_000) % 3 === 0;
+}

@@ -8,7 +8,7 @@ import { acquireProfileAdmissionLease } from "./erasure-protocol.js";
 import type { Profile } from "./types.js";
 import { requestReconciliation } from "./queue.js";
 import { inspectQueueHealth } from "./queue-health.js";
-import { DAILY_RECONCILIATION_REQUESTER, dailyReconciliationDue, reconciliationTrigger } from "./reconciliation-schedule.js";
+import { DAILY_RECONCILIATION_REQUESTER, dailyReconciliationDue, reconciliationTrigger, healthMaintenanceDue } from "./reconciliation-schedule.js";
 
 const profileList: Profile[] = ["home", "antonio", "work"];
 const QUEUED_ALERT_MS = 10 * 60_000;
@@ -23,18 +23,24 @@ export async function checkReconciliationHealth(
   state: StateRepository, manual: ManualInterventionService, profiles: Profile[] = profileList,
   lookupBudget: { deadlineAtMs?: number; requestId?: string } = {},
   acquireWriteLease: (profile:Profile)=>Promise<()=>Promise<void>> = acquireProfileAdmissionLease,
+  maintenanceDue = true,
 ): Promise<void> {
   for (const profile of profiles) {
     let releaseLease:(()=>Promise<void>)|undefined;
     try {
-      // Health inspection may persist outcomes, retire incidents, and mark
-      // alerts. Fence admission before the first read/write and hold it across
-      // all provider/Slack delivery and the final state checkpoint.
+      // On light ticks the only unfenced operation is a strongly consistent,
+      // read-only preflight. Idle profiles need no lease or outbox/index query.
+      // Any admitted work must re-read under the fence before acting.
+      if (!maintenanceDue) {
+        const observed = await state.getReconciliationState(profile);
+        if (!observed?.pending && !observed?.notificationPending) continue;
+      }
       releaseLease=await acquireWriteLease(profile);
       const current = await state.getReconciliationState(profile);
+      const runMaintenance = maintenanceDue || Boolean(current?.notificationPending);
       // Notifications belong to generations, so a new run cannot hide an
       // undelivered outcome from an earlier one.
-      if (manual.enabled) {
+      if (manual.enabled && runMaintenance) {
         if (current?.notificationPending) await state.preserveReconciliationOutcome(current);
         const outcomes = await state.listPendingReconciliationOutcomes(profile);
         for (const outcome of outcomes) {
@@ -64,19 +70,20 @@ export async function checkReconciliationHealth(
         }
       }
       if (!current) continue;
-      // A stuck alert describes one run. Once a later generation replaces it,
-      // or the alerted run reaches a terminal state, it is stale; it must not
-      // remain actionable alongside the current run.
-      await manual.retireStaleReconciliationIncidents(profile,current.generation,current.pending,lookupBudget);
       const runStatus = reconciliationRunStatus(current);
-
-      if (!current.pending || !["queued", "running", "failed"].includes(runStatus)) continue;
+      const active = current.pending && ["queued", "running", "failed"].includes(runStatus);
       const last = runStatus === "running"
         ? current.lastProgressAt || current.lastStartedAt
         : current.lastEnqueuedAt || current.requestedAt;
       const ageMs = last ? Date.now() - Date.parse(last) : Number.POSITIVE_INFINITY;
       const threshold = runStatus === "running" ? RUNNING_ALERT_MS : QUEUED_ALERT_MS;
       const stale = runStatus === "failed" || ageMs >= threshold;
+      // Sweep older stuck incidents every maintenance tick and before a new
+      // alert; never delay a newly detected stall until the next sweep.
+      if (runMaintenance || (active && stale && !current.lastHealthAlertAt && manual.enabled)) {
+        await manual.retireStaleReconciliationIncidents(profile,current.generation,current.pending,lookupBudget);
+      }
+      if (!active) continue;
 
       if (!stale) {
         if (current.lastHealthAlertAt) await state.clearReconciliationHealthAlert(profile, current.generation);
@@ -189,6 +196,6 @@ export const handler: Handler = async (event, context) => {
   await checkReconciliationHealth(state, new ManualInterventionService(), profileList, {
     deadlineAtMs,
     requestId: context.awsRequestId,
-  }, acquireProfileAdmissionLease);
+  }, acquireProfileAdmissionLease, healthMaintenanceDue(event));
   await queueHealth;
 };

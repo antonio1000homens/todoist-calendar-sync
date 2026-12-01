@@ -356,3 +356,52 @@ test('daily reconciliation leaves an old pending failure alone and processes oth
     async profile => { queued.push(profile); return { queued: true }; });
   assert.deepEqual(queued, ['work']);
 });
+
+test('light health tick skips idle profiles without admission leases or outbox queries', async () => {
+  const reads=[];
+  const state={async getReconciliationState(profile){reads.push(profile);return profile==='home'?{pending:false,status:'succeeded'}:undefined;},
+    async listPendingReconciliationOutcomes(){assert.fail('idle outbox query');}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.fail('idle incident sweep');}};
+  await checkReconciliationHealth(state,manual,['home','work'],{},async()=>{assert.fail('idle admission lease');},false);
+  assert.deepEqual(reads,['home','work']);
+});
+test('light health tick detects a stalled run under admission without querying outboxes', async () => {
+  const current=run({status:'running',lastProgressAt:old});
+  let held=false,reads=0,alerts=0,sweeps=0;
+  const state={async getReconciliationState(){reads++;assert.equal(held,reads===2);return current;},
+    async listPendingReconciliationOutcomes(){assert.fail('light tick outbox query');},
+    async markReconciliationHealthAlert(){assert.equal(held,true);alerts++;}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.equal(held,true);sweeps++;},
+    async alertReconciliationNeeded(){assert.equal(held,true);return true;}};
+  await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
+  assert.equal(reads,2);assert.equal(alerts,1);assert.equal(sweeps,1);assert.equal(held,false);
+});
+test('light tick re-reads under admission and skips a generation that became idle', async () => {
+  let reads=0,held=false;
+  const state={async getReconciliationState(){reads++;return reads===1?run({status:'running'}):run({pending:false,status:'succeeded'});},
+    async listPendingReconciliationOutcomes(){assert.fail('idle outbox query');}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.fail('idle sweep');},
+    async alertReconciliationNeeded(){assert.fail('stale preflight alert');}};
+  await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
+  assert.equal(reads,2);assert.equal(held,false);
+});
+test('maintenance tick visits idle profiles and retries historical outbox even with no current run', async t => {
+  let held=false,outboxReads=0,repairReads=0,sweeps=0;
+  t.mock.method(ReviewStore.prototype,'pendingNotifications',async()=>{assert.equal(held,true);repairReads++;return [];});
+  const state={async getReconciliationState(profile){assert.equal(held,true);return profile==='home'?run({pending:false,status:'succeeded'}):undefined;},
+    async listPendingReconciliationOutcomes(){assert.equal(held,true);outboxReads++;return [];}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.equal(held,true);sweeps++;}};
+  await checkReconciliationHealth(state,manual,['home','work'],{},async()=>{held=true;return async()=>{held=false;};},true);
+  assert.equal(outboxReads,2);assert.equal(repairReads,2);assert.equal(sweeps,1);assert.equal(held,false);
+});
+test('current pending notification bypasses the light tick and retains prompt delivery', async t => {
+  let held=false,preserved=0,queried=0;
+  const current=run({pending:false,status:'succeeded',notificationPending:true});
+  t.mock.method(ReviewStore.prototype,'pendingNotifications',async()=>[]);
+  const state={async getReconciliationState(){return current;},
+    async preserveReconciliationOutcome(){assert.equal(held,true);preserved++;},
+    async listPendingReconciliationOutcomes(){assert.equal(held,true);queried++;return [];}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){}};
+  await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
+  assert.equal(preserved,1);assert.equal(queried,1);assert.equal(held,false);
+});
