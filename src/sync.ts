@@ -23,6 +23,7 @@ import {
 } from "./todoist-recurrence.js";
 import { protectUnmappedCompletedHistory } from "./completed-history-policy.js";
 import { providerRecurrenceChanges, providerSyncBaseline } from "./provider-sync-baseline.js";
+import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFingerprint } from "./cancelled-mapping-recovery-policy.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
@@ -3304,13 +3305,14 @@ export class Synchronizer {
       // Recurrence authority is a field-level comparison: Todoist must still
       // match the shared baseline while Calendar alone changed. Due alignment
       // only relaxes the separate due-anchor check for the active occurrence.
-      if (!baseline?.todoist.recurrence || !recurrenceChanges
-        || recurrenceChanges.todoistChanged || !recurrenceChanges.calendarChanged
+      const authority = calendarRecurrenceRepairAuthority(providerMapping, task, master);
+      if (!baseline?.todoist.recurrence || !recurrenceChanges || authority !== "repair"
         || !startsMatch(active, task) && (!baseline.todoist.due
           || observed.todoist.due !== baseline.todoist.due)) {
         await this.state.audit(delivery.profile, "calendar_snapshot_recurring_identity_conflict", {
           seriesId, masterEventId: master.id, eventId: active.id, candidateTaskIds: [task.id],
-          reason: "todoist_recurrence_changed_since_verified_baseline",
+          reason: recurrenceChanges?.todoistChanged ? "todoist_recurrence_changed_since_verified_baseline"
+            : "calendar_recurrence_authority_ambiguous",
         });
         return "blocked";
       }

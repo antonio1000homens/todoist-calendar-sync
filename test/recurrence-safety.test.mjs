@@ -7,6 +7,7 @@ import { mappingFromProjectMappingComment, parseMappingComment, serializeMapping
 import { nativeRecurrenceShape, Synchronizer, selectCalendarRecurrenceInstance, toCalendarEvent } from "../dist/sync.js";
 import { calendarRuleMatches, selectNextEffectiveTodoistInstance, todoistRecurrenceToRrule } from "../dist/todoist-recurrence.js";
 import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
+import { sha256 } from "../dist/security.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
 import { calendarOwnedRecurringTaskPayload, calendarOwnedTodoistRecurrence, verifiedCalendarOwnedRecurrence } from "../dist/calendar-owned-todoist-recurrence.js";
 
@@ -591,6 +592,43 @@ test("Calendar series rule edit updates the exact native Todoist task in place",
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_rule_updated_todoist"
     && entry.detail.taskId === task.id), true);
   assert.equal(state.audits.some((entry) => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
+});
+
+test("incremental sync repairs the Honda annual mismatch from an unchanged Calendar rule and genuine v1 baseline", async () => {
+  const active = instance("honda-current", "2027-06-06", "2027-06-07");
+  active.summary = "Honda MOT Bike Expiry";
+  const next = instance("honda-next", "2028-06-06", "2028-06-07");
+  next.summary = active.summary;
+  const task = { id: "honda-task", content: "MOT Bike Expiry", description: "",
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "todoist-v1",
+    due: { date: "2026-11-26", string: "every year", is_recurring: true } };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", summary: "Honda MOT Bike Expiry",
+    description: "", start: { date: "2027-06-06" }, end: { date: "2027-06-07" },
+    recurrence: ["RRULE:FREQ=YEARLY"], etag: "honda-calendar-v1" };
+  const baselineV2 = providerSyncBaseline(task, active, master);
+  const baselineV1 = { version: 1,
+    todoist: { ...baselineV2.todoist, recurrence: sha256(JSON.stringify("every year")) },
+    calendar: { ...baselineV2.calendar, recurrence: sha256(JSON.stringify(master.recurrence)) },
+    updatedAt: "2026-11-26T08:57:01.091Z" };
+  const link = { ...linkFor(active, task.id), syncBaseline: baselineV1 };
+  const state = new FakeState(link);
+  state.links[0].syncBaseline = baselineV1;
+  state.storeMapping({ ...mappingFromLink(link), projectId: profiles[PROFILE].todoistProjectId,
+    calendarId: profiles[PROFILE].calendarId, syncBaseline: baselineV1, syncedTitle: "MOT Bike Expiry" });
+  const tasks = new Map([[task.id, task]]);
+  const clients = fakeClients(state, [active, next], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.applyCalendarSeries({ id: "honda-incremental", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-11-30T09:10:23Z", headers: {}, body: "" }, master, clients.todoist);
+
+  assert.equal(clients.todoistUpserts.length, 1, JSON.stringify(state.audits));
+  assert.equal(clients.todoistUpserts[0].existingId, task.id);
+  assert.equal(tasks.get(task.id).content, master.summary);
+  assert.equal(tasks.get(task.id).due.date, "2027-06-06");
+  assert.equal(tasks.get(task.id).due.is_recurring, true);
+  assert.deepEqual(clients.calendarUpserts, []);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
 });
 
 test("scheduled reconciliation repairs a missing project mapping from the exact Calendar task ID", async () => {

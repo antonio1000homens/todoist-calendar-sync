@@ -1,0 +1,9 @@
+# CI exact-tree reuse (#580)
+
+PR CI still runs all selected checks. Before invoking repository code, the pinned checkout and a shell step record the synthetic merge commit and tree. The next step carries the PR number, base, head, checked-out commit/tree and attempt in GitHub job step metadata. It is not a build artifact, cache or credential.
+
+Master always checks out and selects its required checks. Reuse is limited to an unforced push with a unique merged same-repository PR, unchanged CI/build policy and lockfile, a current successful PR workflow attempt and successful individual required steps. The verifier fetches the immutable synthetic commit and requires its tree to equal master and its parents to be the exact pre-push master and merged PR head. Different commit SHAs are expected for squash/rebase merges; tree equality alone is not sufficient. Missing metadata (including an expired synthetic commit), incomplete lists, superseded attempts, changed policy, forks, direct pushes and API errors run the ordinary checks. No PR-generated binaries are used.
+
+The first rollout necessarily falls back because the workflow changes. Observe a later unchanged-policy eligible PR and compare master/PR job durations, npm installs, npm test and SAM validate/build steps. A fallback is not evidence of savings. The existing deployment workflow and independent manual validation remain unchanged; SAM artifact reuse and skipping non-deployable pushes are separate decisions requiring explicit safety proof. No production test or deployment is required to exercise the mocked verifier.
+
+The PR proof's dynamic step-name expansion and retention in the GitHub jobs API must be verified in the first real PR run; if unavailable, reuse safely falls back. Do not claim achieved savings until an eligible master run proves actual reuse.
