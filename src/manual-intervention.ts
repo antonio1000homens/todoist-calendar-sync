@@ -2656,6 +2656,11 @@ export class ManualInterventionService {
     return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
   }
 
+  private async markRecurrenceRepairUnverified(decision: ManualDecision, reason: string, slackUserId?: string): Promise<void> {
+    await this.store.finish(decision.decisionId, "stale", reason, slackUserId);
+    await this.notifier.updateResolution(decision, `⚠️ The repair write was attempted, but verification failed. No mapping was committed and no stale payload was restored.\n${reason}\nRefresh provider state and request a new approval before retrying.`);
+  }
+
   private async resolveCalendarRecurrenceConflict(
     decision: ManualDecision,
     action: string,
@@ -2722,6 +2727,8 @@ export class ManualInterventionService {
 
     const latestTask = await pair.todoist.getTask(task.id);
     if (latestTask.updated_at !== task.updated_at || latestTask.project_id !== task.project_id
+      || latestTask.is_deleted || latestTask.is_completed || latestTask.completed_at
+      || JSON.stringify(latestTask.labels || []) !== JSON.stringify(task.labels || [])
       || latestTask.due?.date !== task.due?.date || latestTask.due?.datetime !== task.due?.datetime
       || latestTask.due?.string !== task.due?.string || latestTask.content !== task.content
       || normalizedDescription(latestTask.description) !== normalizedDescription(task.description))
@@ -2736,7 +2743,7 @@ export class ManualInterventionService {
       || JSON.stringify(repaired.labels || []) !== JSON.stringify(task.labels || [])
       || !calendarOwnedRecurringTaskReadback(repaired, active, recurrence!, timeZone).matches) {
       // Todoist has no atomic compare-and-swap here; never overwrite a concurrent edit with stale state.
-      return this.markStale(decision, "Todoist did not verify the approved repair; refresh provider state before retrying. No rollback was attempted.", slackUserId);
+      return this.markRecurrenceRepairUnverified(decision, "Todoist did not verify the approved repair.", slackUserId);
     }
 
     const [verifiedTask, verifiedMaster, verifiedActive] = await Promise.all([
@@ -2750,13 +2757,14 @@ export class ManualInterventionService {
       || (verifiedActive.start?.dateTime || verifiedActive.start?.date) !== (active.start?.dateTime || active.start?.date)
       || normalizedText(verifiedActive.summary) !== normalizedText(active.summary)
       || normalizedDescription(verifiedActive.description) !== normalizedDescription(active.description)
-      || verifiedTask.id !== task.id
+      || verifiedTask.id !== task.id || verifiedTask.project_id !== task.project_id
+      || verifiedTask.is_deleted || verifiedTask.is_completed || verifiedTask.completed_at
       || verifiedTask.updated_at !== repaired.updated_at
       || JSON.stringify(verifiedTask.labels || []) !== JSON.stringify(task.labels || [])
       || normalizedText(verifiedTask.content) !== normalizedText(verifiedActive.summary)
       || normalizedDescription(verifiedTask.description) !== normalizedDescription(verifiedActive.description)
       || !calendarOwnedRecurringTaskReadback(verifiedTask, verifiedActive, recurrence!, timeZone).matches) {
-      return this.markStale(decision, "Provider state changed during the approved repair; refresh provider state before retrying. No rollback was attempted.", slackUserId);
+      return this.markRecurrenceRepairUnverified(decision, "Provider state changed during the approved repair.", slackUserId);
     }
 
     const nextMapping: Mapping = {
