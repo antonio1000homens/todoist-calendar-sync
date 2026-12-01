@@ -4,7 +4,7 @@ import { SSMClient } from '@aws-sdk/client-ssm';
 process.env.STATE_TABLE_NAME ||= 'test-reconciliation-state';
 const { StateRepository, reconciliationRunStatus } = await import('../dist/repository.js');
 const { ManualInterventionService, SlackManualNotifier, MANUAL_DECISION_CATALOG } = await import('../dist/manual-intervention.js');
-const { checkReconciliationHealth } = await import('../dist/reconcile.js');
+const { checkReconciliationHealth, requestDailyReconciliations } = await import('../dist/reconcile.js');
 const { deliverPendingReconciliationOutcome, formatReconciliationOutcome } = await import('../dist/reconciliation-outcomes.js');
 const { ReviewStore } = await import('../dist/review-store.js');
 const { reconciliationDatabase } = await import('./support/reconciliation-state.mjs');
@@ -142,12 +142,12 @@ test('health retries a failed alert post and only deduplicates confirmed deliver
   assert.equal(calls.length, 2);
 });
 
-test('scheduled health queues a full reconciliation when the profile has no prior run', async (t) => {
+test('daily reconciliation queues a full reconciliation when the profile has no prior run', async (t) => {
   reconciliationDatabase(t);
   const queued = [];
   let held = false;
   const state = { async getReconciliationState() { return undefined; } };
-  await checkReconciliationHealth(state, { enabled: false }, ['antonio', 'home'], {}, async () => {
+  await requestDailyReconciliations(state, ['antonio', 'home'], async () => {
     held = true;
     return async () => { held = false; };
   }, async profile => {
@@ -159,13 +159,12 @@ test('scheduled health queues a full reconciliation when the profile has no prio
   assert.equal(held, false);
 });
 
-test('scheduled health leaves an active or recently completed full run alone', async () => {
+test('daily reconciliation leaves an active or same-day completed run alone', async () => {
   const recent = { profile: 'home', pending: false, reason: 'scheduled', status: 'succeeded',
     lastCompletedAt: new Date().toISOString() };
   const queued = [];
   const state = { async getReconciliationState() { return recent; } };
-  const manual = { enabled: false, async retireStaleReconciliationIncidents() {} };
-  await checkReconciliationHealth(state, manual, ['home'], {}, async () => async () => {},
+  await requestDailyReconciliations(state, ['home'], async () => async () => {},
     async profile => { queued.push(profile); });
   assert.deepEqual(queued, []);
 });
@@ -216,7 +215,7 @@ test('stuck incidents persist structured generation diagnostics without exposing
   assert.equal(incident.context.progressCheckpoint.afterTaskId, 'task-25');
   assert.equal(incident.context.failureContext.taskId, 'task-7');
   assert.equal(incident.context.detail.includes('secret-bearing'), false);
-  assert.match(incident.context.queueStateNote, /not queried/);
+  assert.match(incident.context.queueStateNote, /reported separately by queue health monitoring/);
 });
 
 test('monitor-only stalls are labeled without inferring a worker failure or raw cause', async (t) => {
@@ -346,4 +345,14 @@ test('coalesced acknowledgements obtain the active Slack thread permalink', asyn
   const notifier = new SlackManualNotifier();
   assert.equal(await notifier.reconciliationLocation('CFIRST', '1.000'), '<https://example.slack.com/archives/CFIRST/p1000|active reconciliation thread>');
   assert.deepEqual(calls[0], { method: 'chat.getPermalink', payload: { channel: 'CFIRST', message_ts: '1.000' } });
+});
+
+test('daily reconciliation leaves an old pending failure alone and processes other profiles', async () => {
+  const queued = [];
+  const state = { async getReconciliationState(profile) {
+    return profile === 'home' ? { pending: true, lastFailedAt: '2026-10-01T10:00:00Z' } : undefined;
+  } };
+  await requestDailyReconciliations(state, ['home','work'], async () => async () => {},
+    async profile => { queued.push(profile); return { queued: true }; });
+  assert.deepEqual(queued, ['work']);
 });
