@@ -15,7 +15,7 @@ export function calendarRecurrenceRepairAuthority(
   master: CalendarEvent,
 ): RecurrenceRepairDecision {
   const baseline = mapping.syncBaseline;
-  const changes = providerRecurrenceChanges(task, master, baseline);
+  const changes = providerRecurrenceChanges(task, master, baseline, mapping);
   if (!changes || !baseline?.todoist.due || !baseline.todoist.recurrence) return "ambiguous";
   const taskBaseline = providerSyncBaseline(task, master).todoist.due;
   // A task due later than the mapped Calendar occurrence can be a legitimate

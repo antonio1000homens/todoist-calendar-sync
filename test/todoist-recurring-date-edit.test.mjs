@@ -117,6 +117,7 @@ class FakeState {
     return taskId === this.mapping?.taskId ? structuredClone(this.mapping) : undefined;
   }
   async mutationAllowed() { return true; }
+  async getSyncToken() { return "sync-token"; }
   async putMapping(next) { this.mapping = structuredClone(next); }
   async putRecurrenceLink(link) { this.links.push(structuredClone(link)); }
   async deleteRecurrenceLink() {}
@@ -128,8 +129,10 @@ class FakeState {
 
 let currentTodoistTask;
 
-function fixture({ unlinked = false, unmapped = false, timed = false, initialMapping = mapping() } = {}) {
-  const state = new FakeState(unlinked || unmapped ? undefined : initialMapping);
+function fixture({
+  unlinked = false, unmapped = false, timed = false, initialMapping = mapping(),
+  calendarOrigin = false, verifiedTask, legacyBaseline = false,
+} = {}) {
   const master = masterEvent();
   const instances = timed ? [
     timedInstance("instance-14", "2026-09-14T09:00:00+01:00"),
@@ -144,16 +147,27 @@ function fixture({ unlinked = false, unmapped = false, timed = false, initialMap
     master.start = { dateTime: "2026-09-07T09:00:00+01:00", timeZone: "Europe/London" };
     master.end = { dateTime: "2026-09-07T10:00:00+01:00", timeZone: "Europe/London" };
   }
+  if (calendarOrigin) {
+    delete master.extendedProperties.shared.todoistRecurrence;
+    delete master.extendedProperties.shared.syncRecurrenceOwner;
+  }
+  if (verifiedTask) {
+    initialMapping = { ...initialMapping, syncBaseline: providerSyncBaseline(verifiedTask,
+      legacyBaseline ? master : instances[0], master) };
+  }
+  const state = new FakeState(unlinked || unmapped ? undefined : initialMapping);
   const events = new Map(unlinked ? [] : [[MASTER_ID, master]]);
   for (const event of instances) events.set(event.id, event);
   const upserts = [];
   const deletes = [];
+  const todoistUpdates = [];
   const projectId = profiles[PROFILE].todoistProjectId;
   const projectComments = !unlinked && !unmapped && initialMapping ? [{
     id: "provider-mapping", project_id: projectId,
     content: serializeMappingComment({ ...initialMapping, projectId, mappingRevision: 1 }, projectId),
   }] : [];
   const calendar = {
+    async getTimeZone() { return "Europe/London"; },
     async getEvent(id) {
       const event = events.get(id);
       if (!event) {
@@ -170,7 +184,7 @@ function fixture({ unlinked = false, unmapped = false, timed = false, initialMap
       return instances.map((event) => structuredClone(event));
     },
     async listInstancesInWindow() {
-      return instances.map((event) => structuredClone(event));
+      return [...events.values()].filter(event => event.recurringEventId === MASTER_ID).map(event => structuredClone(event));
     },
     async listExplicitSeriesExceptions() { return []; },
     async upsertEvent(payload, existingId) {
@@ -189,11 +203,13 @@ function fixture({ unlinked = false, unmapped = false, timed = false, initialMap
     },
     async upsertEventIfUnchanged(payload, existingId, etag) {
       assert.equal(events.get(existingId)?.etag, etag);
-      return this.upsertEvent(payload, existingId);
+      const patch = Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined));
+      return this.upsertEvent({ ...events.get(existingId), ...patch }, existingId);
     },
     async deleteEvent(id) { deletes.push(id); },
   };
   const todoist = {
+    async getTimeZone() { return "Europe/London"; },
     async listProjectComments() { return projectComments.filter(comment => comment.is_deleted !== true).map(comment => structuredClone(comment)); },
     async upsertProjectComment(nextProjectId, content, existingId) {
       const id = existingId || "provider-mapping";
@@ -205,9 +221,16 @@ function fixture({ unlinked = false, unmapped = false, timed = false, initialMap
       return structuredClone(comment);
     },
     async getTask() { return structuredClone(currentTodoistTask); },
+    async updateRecurringOccurrence(task, occurrence) {
+      todoistUpdates.push(structuredClone(occurrence));
+      currentTodoistTask = { ...task, content: occurrence.content, description: occurrence.description,
+        due: { ...task.due, ...occurrence.due, is_recurring: true } };
+      return structuredClone(currentTodoistTask);
+    },
   };
+  if (verifiedTask) todoist.updateComment = async () => { throw new Error("unexpected generic comment update"); };
   const sync = new Synchronizer(state, undefined, async () => ({ calendar, todoist }));
-  return { state, sync, upserts, deletes, events, calendar, todoist };
+  return { state, sync, upserts, deletes, events, calendar, todoist, todoistUpdates };
 }
 
 function delivery(task, oldTask, updateIntent = "item_updated") {
@@ -474,4 +497,145 @@ test("Phase B never overwrites a Todoist-owned Calendar master when DynamoDB map
   const record = state.audits.at(-1);
   assert.equal(record.action, "todoist_recurrence_unsupported_rule");
   assert.equal(record.detail.eventId, MASTER_ID);
+});
+
+function calendarDelivery(calendar, snapshot) {
+  calendar.listDelta = async () => ({ items: [structuredClone(snapshot)] });
+  return { id: "calendar-delta", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-09-14T11:00:00Z", headers: {}, body: "" };
+}
+
+for (const calendarOrigin of [true, false]) {
+  const origin = calendarOrigin ? "Calendar" : "Todoist";
+  test(`a delayed Calendar delta preserves a newer timed ${origin}-origin due edit without old_item`, async () => {
+    const original = "2026-09-14T09:00:00+01:00";
+    const before = recurringTask("2026-09-14", "Water plants", undefined, "every Monday at 9am");
+    before.due = { ...before.due, datetime: "2026-09-14T08:00:00Z", timezone: "Europe/London" };
+    const moved = { ...before, updated_at: "2026-09-14T10:15:00Z",
+      due: { ...before.due, date: "2026-09-16", datetime: "2026-09-16T10:30:00Z", string: "every monday 09:00" } };
+    const initialMapping = { ...mapping(), seriesId: calendarOrigin ? MASTER_ID : TASK_ID,
+      ...(calendarOrigin ? { calendarProgressVersion: 1 } : {}),
+      syncedTitle: before.content, syncedDescription: before.description,
+      originalStart: original, activeEffectiveStart: original };
+    const { state, sync, upserts, events, calendar, todoistUpdates } = fixture({
+      calendarOrigin, timed: true, initialMapping, verifiedTask: before, legacyBaseline: true,
+    });
+    const active = events.get("instance-14");
+    const next = events.get("instance-21");
+    const masterRule = [...events.get(MASTER_ID).recurrence];
+    const todoistUpdate = delivery(moved, undefined, null);
+
+    await sync.process(calendarDelivery(calendar, active));
+    assert.deepEqual(todoistUpdates, []);
+    assert.ok(state.audits.some(entry => entry.action === "calendar_recurrence_active_todoist_due_preserved"));
+    await sync.process(todoistUpdate);
+    await sync.process(calendarDelivery(calendar, active));
+    await sync.process(delivery(moved, undefined, null));
+    assert.deepEqual(todoistUpdates, []);
+    assert.deepEqual(upserts.map(entry => entry.id), [active.id]);
+    assert.equal(events.get(active.id).start.dateTime, moved.due.datetime);
+    assert.equal(events.get(active.id).end.dateTime, "2026-09-16T11:30:00.000Z");
+    assert.deepEqual(events.get(active.id).originalStartTime, active.originalStartTime);
+    assert.deepEqual(events.get(next.id), next);
+    assert.deepEqual(events.get(MASTER_ID).recurrence, masterRule);
+    assert.equal(state.mapping.taskId, TASK_ID);
+    assert.equal(state.mapping.activeEffectiveStart, moved.due.datetime);
+    assert.equal(state.mapping.syncedDue, moved.due.datetime);
+  });
+}
+
+test("an omitted old_item cannot mistake a native completion advance for a moved Calendar occurrence", async () => {
+  const before = recurringTask("2026-09-14");
+  const advanced = recurringTask("2026-09-21", before.content, "2026-09-14T10:05:00Z");
+  const { sync, state, upserts } = fixture({ calendarOrigin: true, verifiedTask: before,
+    initialMapping: { ...mapping(), seriesId: MASTER_ID, calendarProgressVersion: 1 } });
+  await sync.process(delivery(advanced, undefined));
+  assert.deepEqual(upserts, []);
+  assert.equal(state.mapping.activeInstanceId, "instance-14");
+  assert.equal(state.audits.at(-1).detail.reason, "due_matches_another_occurrence");
+});
+
+for (const [name, calendarUpdated, expected] of [
+  ["newer Todoist edit wins", "2026-09-14T10:04:00Z", "2026-09-16"],
+  ["newer Calendar edit wins", "2026-09-14T10:06:00Z", "2026-09-17"],
+  ["Calendar wins equal timestamps", "2026-09-14T10:05:00Z", "2026-09-17"],
+  ["Calendar wins without comparable timestamps", undefined, "2026-09-17"],
+]) {
+  test(`simultaneous occurrence moves: ${name}`, async () => {
+    const before = recurringTask("2026-09-14");
+    const todoistEdit = recurringTask("2026-09-16", before.content, "2026-09-14T10:05:00Z");
+    const { sync, state, events, calendar } = fixture({ verifiedTask: before });
+    const calendarEdit = { ...events.get("instance-14"), updated: calendarUpdated,
+      start: { date: "2026-09-17" }, end: { date: "2026-09-18" } };
+    events.set(calendarEdit.id, calendarEdit);
+    await sync.process(delivery(todoistEdit, before));
+    await sync.process(calendarDelivery(calendar, calendarEdit));
+    assert.equal(events.get(calendarEdit.id).start.date, expected);
+    assert.equal(currentTodoistTask.due.date, expected);
+    assert.equal(state.mapping.activeEffectiveStart, expected);
+    assert.equal(state.mapping.originalStart, "2026-09-14");
+  });
+}
+
+test("a newer Todoist due is never replayed from an older webhook", async () => {
+  const before = recurringTask("2026-09-14");
+  const stale = recurringTask("2026-09-16", before.content, "2026-09-14T10:05:00Z");
+  const newer = recurringTask("2026-09-17", before.content, "2026-09-14T10:10:00Z");
+  const { sync, state, upserts } = fixture({ verifiedTask: before });
+  const admittedVersions = [];
+  state.acceptTaskVersion = async (_profile, _taskId, version) => {
+    if (admittedVersions.includes(version)) return false;
+    admittedVersions.push(version);
+    return true;
+  };
+  const staleDelivery = delivery(stale, before);
+  currentTodoistTask = newer;
+  await sync.process(staleDelivery);
+  assert.deepEqual(admittedVersions, []);
+  assert.deepEqual(upserts, []);
+  assert.equal(state.audits.at(-1).detail.reason, "webhook_due_superseded");
+  // The intervening Todoist value was never projected to Calendar.
+  await sync.process(delivery(newer, stale));
+  assert.deepEqual(upserts.map(entry => entry.payload.start.date), ["2026-09-17"]);
+});
+
+test("the same delivery retries the mapping commit after the Calendar write", async () => {
+  const before = recurringTask("2026-09-14");
+  const moved = recurringTask("2026-09-16", before.content, "2026-09-14T10:05:00Z");
+  const { sync, state, todoist, upserts } = fixture({ verifiedTask: before });
+  let admittedDelivery;
+  state.acceptTaskVersion = async (_profile, _taskId, version, id) => {
+    assert.equal(version, moved.updated_at);
+    if (admittedDelivery !== undefined) return Boolean(id && id === admittedDelivery);
+    admittedDelivery = id || "";
+    return true;
+  };
+  const upsertComment = todoist.upsertProjectComment;
+  todoist.upsertProjectComment = async () => { throw new Error("simulated project comment write failure"); };
+
+  const item = delivery(moved, undefined);
+  await assert.rejects(sync.process(item), { name: "SafeProviderReplayError" });
+  assert.equal(state.mapping.activeEffectiveStart, before.due.date);
+  todoist.upsertProjectComment = upsertComment;
+  await sync.process(item);
+  assert.equal(upserts.length, 1);
+  assert.equal(state.mapping.activeEffectiveStart, moved.due.date);
+  assert.equal(state.audits.at(-1).detail.recoveredAppliedWrite, true);
+});
+
+test("a floating Todoist due uses the occurrence's Calendar timezone and preserves elapsed duration", async () => {
+  const original = "2026-09-14T09:00:00+01:00";
+  const before = recurringTask("2026-09-14");
+  before.due = { ...before.due, datetime: "2026-09-14T08:00:00Z", timezone: "Europe/London" };
+  const task = { ...before, updated_at: "2026-09-14T10:05:00Z",
+    due: { ...before.due, date: "2026-10-24", datetime: "2026-10-24T19:30:00" } };
+  const { sync, upserts, state } = fixture({ timed: true, verifiedTask: before,
+    initialMapping: { ...mapping(), originalStart: original, activeEffectiveStart: original } });
+
+  await sync.process(delivery(task, before));
+
+  assert.equal(upserts.length, 1);
+  assert.deepEqual(upserts[0].payload.start, { dateTime: "2026-10-24T18:30:00.000Z", timeZone: "Europe/London" });
+  assert.deepEqual(upserts[0].payload.end, { dateTime: "2026-10-24T19:30:00.000Z", timeZone: "Europe/London" });
+  assert.equal(state.mapping.originalStart, original);
 });
