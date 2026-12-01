@@ -5,7 +5,7 @@ import { googleCredentials, profileForTodoistProject, profiles, todoistToken } f
 import { attachProjectCommentReference, deleteMappingComments } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
-import { hasCanonicalState, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
+import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
 import { hasGuardedRecoveryDispatchCandidate } from "./guarded-recovery-dispatch.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { executePhaseBNativeMove } from "./todoist-phase-b-native-move-executor.js";
@@ -156,12 +156,9 @@ export function todoistOccurrenceProjection(task: TodoistTask, existing: Calenda
   };
 }
 
-function todoistTaskChangedAgainstOldItem(task: TodoistTask, oldTask: TodoistTask | undefined): boolean {
+function todoistTaskMetadataChanged(task: TodoistTask, oldTask: TodoistTask | undefined): boolean {
   if (!oldTask) return true;
-  const due = task.due?.datetime || task.due?.date || "";
-  const oldDue = oldTask.due?.datetime || oldTask.due?.date || "";
-  return due !== oldDue
-    || (task.content || "") !== (oldTask.content || "")
+  return (task.content || "") !== (oldTask.content || "")
     || (task.description || "") !== (oldTask.description || "");
 }
 
@@ -262,7 +259,7 @@ export class ProjectAwareSynchronizer {
     return true;
   }
 
-  private async applyActiveTodoistExceptionEdit(
+  private async applyActiveTodoistExceptionMetadata(
     delivery: Delivery,
     task: TodoistTask,
     lifecycle: TodoistLifecycle,
@@ -278,7 +275,7 @@ export class ProjectAwareSynchronizer {
       // Google->Todoist propagation may itself cause a Todoist item:updated
       // webhook. Only a real Todoist field change is allowed to write back to
       // the active exception, otherwise the echo would become a false edit.
-      || !todoistTaskChangedAgainstOldItem(task, oldTask)) return false;
+      || !todoistTaskMetadataChanged(task, oldTask)) return false;
 
     const { calendar, todoist } = await this.clients(profile);
     let master: CalendarEvent;
@@ -293,14 +290,27 @@ export class ProjectAwareSynchronizer {
     // exception edit.
     if (!master.recurrence?.length || !calendarRecurrenceMatchesTodoist(master, task)) return false;
 
-    const instances = await calendar.listInstances(master.id);
-    const active = instances.find((instance) => instance.id === mapping.activeInstanceId && instance.status !== "cancelled");
-    // Only intercept when Google already has an exception. Ordinary Todoist
-    // edits on a normal occurrence continue to update the Todoist-owned series
-    // template/master as before.
-    if (!active || !todoistOwnedOccurrenceIsException(master, active)) return false;
+    let active: CalendarEvent;
+    try {
+      active = await calendar.getEvent(mapping.activeInstanceId);
+    } catch (error) {
+      if ([404, 410].includes(Number((error as { status?: number }).status))) return false;
+      throw error;
+    }
+    // This path only handles metadata on an already synchronized exception.
+    // Due changes and partially applied timing writes go through the guarded
+    // occurrence handler with the original webhook evidence.
+    if (active.id !== mapping.activeInstanceId || active.status !== "confirmed" || !active.etag
+      || active.recurringEventId !== master.id
+      || !mapping.originalStart || normalizedOccurrenceStart(eventStart(active)) !== normalizedOccurrenceStart(mapping.originalStart)
+      || !mapping.activeEffectiveStart
+      || normalizedOccurrenceStart(eventEffectiveStart(active)) !== normalizedOccurrenceStart(mapping.activeEffectiveStart)
+      || !startsMatch(active, task) || !todoistOwnedOccurrenceIsException(master, active)
+      || ((active.summary || "") === (task.content || "") && (active.description || "") === (task.description || ""))) return false;
+    const liveTask = await todoist.getTask(task.id);
+    if (!sameCalendarDeltaTaskEvidence(task, liveTask)) return false;
 
-    const versionAccepted = await this.state.acceptTaskVersion(profile, task.id, task.updated_at, delivery.id);
+    const versionAccepted = await this.state.acceptTaskVersion(profile, task.id, liveTask.updated_at, delivery.id);
     if (!versionAccepted) {
       await this.state.audit(profile, "todoist_recurrence_active_exception_stale_version_suppressed", {
         taskId: task.id,
@@ -319,7 +329,9 @@ export class ProjectAwareSynchronizer {
       return true;
     }
 
-    const stored = await calendar.upsertEvent(todoistOccurrenceProjection(task, active), active.id);
+    const stored = await calendar.upsertEventIfUnchanged({
+      ...active, summary: liveTask.content, description: liveTask.description || "",
+    }, active.id, active.etag);
     const nextMapping: Mapping = {
       ...mapping,
       eventId: master.id,
@@ -734,7 +746,7 @@ export class ProjectAwareSynchronizer {
     if (!destinationProfile) return;
     const releaseDestinationWriter = await acquireMoveWriterLeases([destinationProfile], delivery.profile);
     try {
-    if (await this.applyActiveTodoistExceptionEdit(
+    if (await this.applyActiveTodoistExceptionMetadata(
       delivery,
       task,
       lifecycle,
@@ -746,7 +758,8 @@ export class ProjectAwareSynchronizer {
     const routed: Delivery = {
       ...delivery,
       profile: destinationProfile,
-      body: JSON.stringify(payload),
+      body: lifecycle.action === "upsert" && mapping?.activeInstanceId && mapping.masterEventId
+        ? delivery.body : JSON.stringify(payload),
     };
     return await this.delegate.process(routed);
     } finally { await releaseDestinationWriter(); }

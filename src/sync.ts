@@ -1055,7 +1055,8 @@ export class Synchronizer {
     const master = await calendar.getEvent(masterEventId);
     const changes = providerRecurrenceChanges(task, master, mapping.syncBaseline, mapping);
     const oldCadenceMatches = oldTask && sameTodoistOccurrenceCadence(oldTask, task, master, originalStart);
-    if ((oldTask?.due?.string && !oldCadenceMatches) || oldTask?.due?.is_recurring === false) return false;
+    if ((oldTask?.due?.string && !oldCadenceMatches) || oldTask?.due?.is_recurring === false
+      || oldTask?.is_completed || oldTask?.completed_at || oldTask?.is_deleted) return false;
     const masterShared = master.extendedProperties?.shared;
     const legacyTextMatches = Boolean(masterShared?.todoistRecurrence
       && masterShared.todoistRecurrence === todoistRecurrenceKey(task));
@@ -1159,6 +1160,7 @@ export class Synchronizer {
         : await calendar.upsertEventIfUnchanged({
           ...current, start, end, summary: undefined, description: undefined,
         }, current.id, current.etag);
+      if (!alreadyApplied) await this.state.recordMutation(delivery.profile);
       const [readback, masterReadback] = await Promise.all([
         calendar.getEvent(current.id), calendar.getEvent(master.id),
       ]);
@@ -1174,7 +1176,11 @@ export class Synchronizer {
       const nextMapping = { ...mapping, activeEffectiveStart: effectiveStart, syncedDue: effectiveStart,
         updatedAt: new Date().toISOString() };
       await this.persistProviderMapping(nextMapping, todoist);
-      if (!alreadyApplied) await this.state.recordMutation(delivery.profile);
+      if (isCalendarNativeSeries(mapping) && mapping.syncBaseline
+        && (normalizedText(masterReadback.summary) !== normalizedText(task.content)
+          || normalizedDescription(masterReadback.description) !== normalizedDescription(task.description))) {
+        await this.reconcileCalendarOwnedMetadata(delivery.profile, nextMapping, masterReadback, task, calendar, todoist);
+      }
       await this.state.audit(delivery.profile, "todoist_recurring_occurrence_rescheduled", {
         taskId: task.id, masterEventId, eventId: current.id, originalStart,
         effectiveStart, recoveredAppliedWrite: alreadyApplied,

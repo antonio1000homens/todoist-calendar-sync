@@ -4,6 +4,7 @@ import { profiles } from "../dist/config.js";
 import { mappingFromProjectMappingComment, parseMappingComment, serializeMappingComment } from "../dist/mapping-comments.js";
 import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { Synchronizer } from "../dist/sync.js";
+import { OrphanRecoveringSynchronizer } from "../dist/orphan-recovery.js";
 
 const PROFILE = "home";
 const TASK_ID = "task-recurring";
@@ -131,7 +132,7 @@ let currentTodoistTask;
 
 function fixture({
   unlinked = false, unmapped = false, timed = false, initialMapping = mapping(),
-  calendarOrigin = false, verifiedTask, legacyBaseline = false,
+  calendarOrigin = false, verifiedTask, legacyBaseline = false, workerEntry = false,
 } = {}) {
   const master = masterEvent();
   const instances = timed ? [
@@ -229,7 +230,8 @@ function fixture({
     },
   };
   if (verifiedTask) todoist.updateComment = async () => { throw new Error("unexpected generic comment update"); };
-  const sync = new Synchronizer(state, undefined, async () => ({ calendar, todoist }));
+  const Writer = workerEntry ? OrphanRecoveringSynchronizer : Synchronizer;
+  const sync = new Writer(state, undefined, async () => ({ calendar, todoist }));
   return { state, sync, upserts, deletes, events, calendar, todoist, todoistUpdates };
 }
 
@@ -518,7 +520,7 @@ for (const calendarOrigin of [true, false]) {
       syncedTitle: before.content, syncedDescription: before.description,
       originalStart: original, activeEffectiveStart: original };
     const { state, sync, upserts, events, calendar, todoistUpdates } = fixture({
-      calendarOrigin, timed: true, initialMapping, verifiedTask: before, legacyBaseline: true,
+      calendarOrigin, timed: true, initialMapping, verifiedTask: before, legacyBaseline: true, workerEntry: true,
     });
     const active = events.get("instance-14");
     const next = events.get("instance-21");
@@ -638,4 +640,55 @@ test("a floating Todoist due uses the occurrence's Calendar timezone and preserv
   assert.deepEqual(upserts[0].payload.start, { dateTime: "2026-10-24T18:30:00.000Z", timeZone: "Europe/London" });
   assert.deepEqual(upserts[0].payload.end, { dateTime: "2026-10-24T19:30:00.000Z", timeZone: "Europe/London" });
   assert.equal(state.mapping.originalStart, original);
+});
+
+test("worker routing sends a second move of an existing exception through the guarded occurrence writer", async () => {
+  const before = recurringTask("2026-09-16", "Water plants", undefined, "every day");
+  const task = recurringTask("2026-09-17", before.content, "2026-09-14T10:05:00Z", before.due.string);
+  const { sync, state, events, upserts } = fixture({ workerEntry: true, verifiedTask: before,
+    initialMapping: { ...mapping(), activeEffectiveStart: before.due.date } });
+  const master = events.get(MASTER_ID);
+  master.recurrence = ["RRULE:FREQ=DAILY"];
+  master.extendedProperties.shared.todoistRecurrence = before.due.string;
+  const active = events.get("instance-14");
+  active.start = { date: before.due.date };
+  active.end = { date: "2026-09-17" };
+
+  await sync.process(delivery(task, before));
+
+  assert.deepEqual(upserts.map(entry => entry.id), [active.id]);
+  assert.equal(events.get(active.id).start.date, task.due.date);
+  assert.equal(state.mapping.originalStart, active.originalStartTime.date);
+  assert.equal(state.audits.at(-1).action, "todoist_recurring_occurrence_rescheduled");
+});
+
+test("a Calendar-origin occurrence move merges independent series metadata edits", async () => {
+  const before = recurringTask("2026-09-14");
+  const task = { ...recurringTask("2026-09-16", before.content, "2026-09-14T10:05:00Z"),
+    description: "New Todoist notes" };
+  const initialMapping = { ...mapping(), seriesId: MASTER_ID, calendarProgressVersion: 1,
+    syncedTitle: before.content, syncedDescription: before.description };
+  const { sync, state, calendar, todoist, events, upserts } = fixture({
+    calendarOrigin: true, initialMapping, verifiedTask: before, workerEntry: true,
+  });
+  const master = events.get(MASTER_ID);
+  master.summary = "New Calendar title";
+  calendar.patchEventMetadataIfUnchanged = async (id, etag, metadata) =>
+    calendar.upsertEventIfUnchanged(metadata, id, etag);
+  todoist.updateTaskMetadata = async (id, metadata) => {
+    assert.equal(id, task.id);
+    currentTodoistTask = { ...currentTodoistTask, ...metadata };
+    return structuredClone(currentTodoistTask);
+  };
+
+  await sync.process(delivery(task, before));
+
+  assert.deepEqual(upserts.map(entry => entry.id), ["instance-14", MASTER_ID]);
+  assert.deepEqual(events.get(MASTER_ID).recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=MO"]);
+  assert.equal(events.get(MASTER_ID).summary, "New Calendar title");
+  assert.equal(events.get(MASTER_ID).description, "New Todoist notes");
+  assert.equal(currentTodoistTask.content, "New Calendar title");
+  assert.equal(currentTodoistTask.description, "New Todoist notes");
+  assert.equal(currentTodoistTask.due.date, "2026-09-16");
+  assert.equal(state.mapping.activeEffectiveStart, "2026-09-16");
 });
