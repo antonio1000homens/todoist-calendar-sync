@@ -1433,3 +1433,54 @@ test("historical completed one-off cannot reclaim a moved occurrence linked to a
   assert.deepEqual({ master, moved, historical: clients.tasks.get(historical.id), current: clients.tasks.get(current.id),
     comments: clients.projectComments }, before);
 });
+
+
+test("missing-comment recovery never advances an overdue outstanding occurrence or chooses metadata authority", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T10:00:00Z") });
+  const profile = PROFILE, projectId = profiles[profile].todoistProjectId;
+  const task = { id: "outstanding-task", project_id: projectId, content: "Recurring reminder", description: "",
+    due: { date: "2026-12-01", is_recurring: true, string: "every Tuesday" } };
+  const shared = { taskId: task.id, syncTaskId: task.id, syncProfile: profile,
+    syncCalendarId: profiles[profile].calendarId, syncMasterEventId: MASTER, syncSeriesId: task.id,
+    syncProgressVersion: "1" };
+  const master = { ...masterEvent(), etag: "master-1", start: { date: "2026-09-01" }, end: { date: "2026-09-02" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"], extendedProperties: { shared } };
+  const overdue = { ...instance("overdue", "2026-12-01", "2026-12-02"), etag: "overdue-1" };
+  const future = { ...instance("future", "2026-12-08", "2026-12-09"), etag: "future-1" };
+  const delivery = { id: "recovery", kind: "todoist", mode: "aws", profile, receivedAt: new Date().toISOString(), headers: {}, body: "" };
+  for (const variant of ["matching", "metadata", "missing-due", "duplicate-due", "master-race", "active-race", "foreign-alias"]) {
+    const state = new FakeState();
+    const clients = fakeClients(state, [overdue, future], undefined, undefined, undefined);
+    const liveTask = { ...structuredClone(task), ...(variant === "metadata" ? { content: "User edited title" } : {}) };
+    clients.tasks.set(task.id, liveTask);
+    const liveMaster = { ...master, etag: variant === "master-race" ? "master-2" : master.etag };
+    clients.calendar.listLinkedEventsByTodoistTaskId = async () => [structuredClone(liveMaster)];
+    clients.calendar.getEvent = async id => structuredClone(id === MASTER ? liveMaster : id === overdue.id
+      ? { ...overdue, etag: variant === "active-race" ? "overdue-2" : overdue.etag } : future);
+    clients.calendar.listInstancesInWindow = async () => variant === "missing-due" ? [future] : variant === "duplicate-due"
+      ? [overdue, { ...overdue, id: "duplicate" }, future] : [overdue, future];
+    const sync = new Synchronizer(state, undefined, async p => p === profile ? clients : {
+      todoist: clients.todoist, calendar: { async listLinkedEventsByTodoistTaskId() { return variant === "foreign-alias" ? [master, future] : []; } },
+    });
+    const mappings = [];
+    sync.persistProviderMapping = async (mapping, _client, guard) => { mappings.push({ mapping, guard }); return mapping; };
+    for (const [provider, names] of [[clients.calendar, ["upsertEvent", "deleteEvent"]],
+      [clients.todoist, ["upsertTask", "updateRecurringOccurrence", "deleteTask"]]]) {
+      for (const name of names) provider[name] = async () => { throw new Error("unexpected provider write: " + name); };
+    }
+    const outcome = await sync.recoverUnmappedLinkedCalendarSeries(profile, master, liveTask, clients.calendar, clients.todoist, delivery);
+    if (variant === "matching") {
+      assert.equal(outcome, "repaired", JSON.stringify(state.audits));
+      assert.equal(mappings.length, 1);
+      assert.equal(mappings[0].mapping.activeInstanceId, overdue.id);
+      assert.equal(mappings[0].mapping.calendarProgressVersion, 1);
+      assert.equal(mappings[0].guard.masterEtag, master.etag);
+      assert.equal(mappings[0].guard.occurrence.id, overdue.id);
+      assert.equal(mappings[0].guard.previous, undefined);
+    } else {
+      assert.equal(outcome, "blocked", variant);
+      assert.equal(mappings.length, 0, variant);
+    }
+    assert.deepEqual(clients.tasks.get(task.id), liveTask);
+  }
+});
