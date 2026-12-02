@@ -176,13 +176,18 @@ test("mapping retirement reservation atomically checks mapping revision, ownersh
   const original = documentClient.send;
   let transaction;
   documentClient.send = async command => {
-    if (command instanceof GetCommand) return command.input.Key.pk.startsWith("COMPLETED_EVENT#")
-      ? { Item: completion({ completedAt: retirementTime }) } : {};
+    if (command instanceof GetCommand) {
+      const key = command.input.Key;
+      if (key.sk === "MAP") return { Item: { ...mapping({ projectId: "synthetic-project",
+        projectCommentId: "synthetic-comment", mappingRevision: 3 }), updatedAt: "2026-12-01T00:00:00.000Z" } };
+      return key.pk.startsWith("COMPLETED_EVENT#")
+        ? { Item: completion({ completedAt: retirementTime }) } : {};
+    }
     if (command instanceof TransactWriteCommand) { transaction = command.input.TransactItems; return {}; }
     throw new Error("Unexpected operation: " + command.constructor.name);
   };
   try {
-    const m = mapping({ projectId: "synthetic-project" });
+    const m = mapping({ projectId: "synthetic-project", projectCommentId: "synthetic-comment", mappingRevision: 3 });
     const token = await state.beginMappingRetirement(m, { kind: "completed", completedAt: retirementTime });
     assert.equal(typeof token, "string");
     assert.equal(transaction.filter(item => item.ConditionCheck?.Key.sk === "MAP"

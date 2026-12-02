@@ -187,24 +187,35 @@ test("TTL disappearance after a consistent read defers instead of recreating an 
 
 test("verified standalone retirement conditionally clears only its exact indexes and optional history rows", async t => {
   const mapping = { profile: "home", taskId: "synthetic-task", eventId: "synthetic-event",
-    projectId: "synthetic-project", updatedAt: "2026-09-01T00:00:00.000Z" };
+    projectId: "synthetic-project", projectCommentId: "synthetic-comment", mappingRevision: 3,
+    updatedAt: "2026-09-01T00:00:00.000Z" };
   const completedAt = "2026-09-02T00:00:00.000Z";
+  const reservationToken = "synthetic-reservation";
+  const persistedSnapshot = JSON.stringify({ eventUpdatedAt: "2026-09-01T00:01:00.000Z",
+    taskUpdatedAt: "2026-09-01T00:02:00.000Z", ownerUpdatedAt: "2026-09-01T00:03:00.000Z" });
   let transaction;
   t.mock.method(documentClient, "send", async command => {
     if (command instanceof TransactWriteCommand) transaction = command.input.TransactItems;
+    if (command instanceof GetCommand && command.input.Key.pk === "MAPPING_RETIREMENT#synthetic-task")
+      return { Item: { token: reservationToken, profile: mapping.profile, taskId: mapping.taskId,
+        eventId: mapping.eventId, projectId: mapping.projectId, projectCommentId: mapping.projectCommentId,
+        mappingRevision: mapping.mappingRevision, persistedSnapshot } };
     if (command instanceof GetCommand && command.input.Key.pk.startsWith("COMPLETED_EVENT#"))
       return { Item: { profile: mapping.profile, taskId: mapping.taskId, eventId: mapping.eventId, completedAt } };
     return {};
   });
   assert.equal(await state.retireVerifiedCompletedStandaloneMapping(mapping, completedAt,
-    "2026-09-01T12:00:00.000Z"), true);
-  assert.equal(transaction.length, 14);
+    "2026-09-01T12:00:00.000Z", reservationToken), true);
+  assert.equal(transaction.length, 15);
   const deletes = transaction.filter(item => item.Delete);
-  assert.equal(deletes.length, 6, "three mappings, two optional completion rows, and one baseline");
-  for (const item of deletes.filter(item => item.Delete.Key.sk === "MAP")) {
+  assert.equal(deletes.length, 7, "three mappings, two optional completion rows, the reservation, and one baseline");
+  const mapDeletes = deletes.filter(item => item.Delete.Key.sk === "MAP");
+  for (const item of mapDeletes) {
     assert.match(item.Delete.ConditionExpression, /updatedAt = :updated/);
     assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(seriesId\)/);
   }
+  assert.deepEqual(mapDeletes.map(item => item.Delete.ExpressionAttributeValues[":updated"]),
+    ["2026-09-01T00:01:00.000Z", "2026-09-01T00:02:00.000Z", "2026-09-01T00:03:00.000Z"]);
   for (const item of deletes.filter(item => item.Delete.Key.pk.startsWith("COMPLETED_")))
     assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(pk\) OR/);
   assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "CALENDAR_WRITE#synthetic-task"));
