@@ -73,6 +73,7 @@ const cases = [
   ['selector change', f => { f.changed = 'scripts/select-ci-checks.mjs\0'; }],
   ['test runner change', f => { f.changed = 'scripts/run-tests.mjs\0'; }],
   ['verifier change', f => { f.changed = 'scripts/verify-ci-reuse.cjs\0'; }],
+  ['shared suite classification change', f => { f.changed = 'scripts/ci-test-suites.mjs\0'; }],
   ['non-master', f => { f.args.context.ref = 'refs/heads/other'; }]
 ];
 for (const [label, mutate] of cases) test(`fallback: ${label}`, async () => {
@@ -87,7 +88,27 @@ test('changed test selection requires targeted test step rather than a generic s
   assert.ok(requiredSteps({ ...selection, full: false }).includes('Build and run changed tests'));
   assert.equal(requiredSteps({ ...selection, unit: false }), null);
 });
+test('operator-only execution rejects missing or skipped setup and installation steps', async () => {
+  const operatorOnly = { ...selection, full: false, unit: false, operator: true, sam: false, public: false };
+  const required = requiredSteps(operatorOnly);
+  assert.ok(required.includes('Set up Node'));
+  assert.ok(required.includes('Install dependencies'));
+  assert.ok(required.includes('Run operator and audit tests'));
+  for (const stepName of ['Set up Node', 'Install dependencies']) {
+    for (const mode of ['missing', 'skipped']) {
+      const f = fixture();
+      f.args.env.CI_FULL = 'false'; f.args.env.CI_UNIT = 'false'; f.args.env.CI_OPERATOR = 'true';
+      f.args.env.CI_SAM = 'false'; f.args.env.CI_PUBLIC = 'false';
+      f.job.steps = ['Check out source', 'Record checked-out source', marker,
+        ...required.filter(name => name !== 'Record checked-out source')]
+        .map((name, i) => ({ name, number: i + 1, status: 'completed', conclusion: 'success' }));
+      if (mode === 'missing') f.job.steps = f.job.steps.filter(step => step.name !== stepName);
+      else f.job.steps.find(step => step.name === stepName).conclusion = 'skipped';
+      assert.equal((await verifyReuse(f.args)).reusable, false, `${stepName} ${mode} must reject reuse`);
+    }
+  }
+});
 test('policy files never qualify for reuse', () => {
-  for (const path of ['.github/workflows/ci.yml', 'package-lock.json', 'scripts/verify-ci-reuse.cjs', 'scripts/run-tests.mjs', 'scripts/check-public-source.sh', 'template.yaml']) assert.ok(policyPath.test(path));
+  for (const path of ['.github/workflows/ci.yml', 'package-lock.json', 'scripts/verify-ci-reuse.cjs', 'scripts/run-tests.mjs', 'scripts/ci-test-suites.mjs', 'scripts/check-public-source.sh', 'template.yaml', '.npmrc', '.nvmrc', '.node-version', 'tsconfig.build.json']) assert.ok(policyPath.test(path));
   assert.equal(policyPath.test('src/sync.ts'), false);
 });

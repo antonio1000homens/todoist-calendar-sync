@@ -4,13 +4,13 @@ const { execFileSync } = require('node:child_process');
 const SHA = /^[a-f0-9]{40}$/;
 const proofPattern = /^CI proof v1 pr=(\d+) base=([a-f0-9]{40}) head=([a-f0-9]{40}) commit=([a-f0-9]{40}) tree=([a-f0-9]{40}) attempt=(\d+)$/;
 const refuse = reason => ({ reusable: false, reason });
-const policyPath = /^(\.github\/|scripts\/(select-ci-checks\.mjs|run-tests\.mjs|verify-ci-reuse\.cjs)$|scripts\/check-public-source\.sh$|package(-lock)?\.json$|\.npmrc$|\.nvmrc$|\.node-version$|tsconfig.*\.json$|template\.yaml$|samconfig\.toml$|infrastructure\/)/;
+const policyPath = /^(\.github\/|scripts\/(select-ci-checks\.mjs|run-tests\.mjs|verify-ci-reuse\.cjs|ci-test-suites\.mjs)$|scripts\/check-public-source\.sh$|package(-lock)?\.json$|\.npmrc$|\.nvmrc$|\.node-version$|tsconfig.*\.json$|template\.yaml$|samconfig\.toml$|infrastructure\/)/;
 
 function requiredSteps(selection) {
   const { full, unit, operator, worker, sam, public: publicCheck, e2e } = selection;
   if (![full, unit, operator, worker, sam, publicCheck, e2e].every(v => typeof v === 'boolean') || (full && !unit)) return null;
   const names = ['Record checked-out source', 'Select checks for changed files', 'Stable CI result'];
-  if (unit || worker || sam) names.push('Set up Node', 'Install dependencies');
+  if (unit || operator || worker || sam) names.push('Set up Node', 'Install dependencies');
   if (full) names.push('Build and test');
   else if (unit) names.push('Build and run changed tests');
   if (operator) names.push('Run operator and audit tests');
