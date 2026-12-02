@@ -278,6 +278,8 @@ export interface CompletedCalendarProjection {
   seriesId?: string;
   masterEventId?: string;
   originalStart?: string;
+  /** DynamoDB TTL timestamp retained with immutable completion identity. */
+  expiresAt?: number;
 }
 
 export interface RecurrenceLink {

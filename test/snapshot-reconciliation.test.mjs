@@ -117,6 +117,13 @@ class FakeState {
     if (retired) this.operations.push(`retire-completed:${mapping.taskId}`);
     return retired;
   }
+  async readCompletedSeriesRetirementEvidence() { return this.seriesEvidence; }
+  async retireVerifiedCompletedSeriesMapping(input) {
+    this.seriesRetirement = input;
+    const retired = this.retirementResult ?? true;
+    if (retired && this.mapping?.taskId === input.mapping.taskId) this.mapping = undefined;
+    return retired;
+  }
   async putCompletedCalendarProjection(projection) {
     this.completedProjections.set(`${projection.profile}:${projection.eventId}`, projection);
     this.operations.push(`completed:${projection.eventId}`);
@@ -361,6 +368,35 @@ test("completed recurring mappings without terminal-series proof are preserved",
   assert.equal(result.counts.recurrence_unverified + result.counts.recurrence_blocked + result.counts.blocked > 0, true);
   assert.equal(state.mapping.taskId, m.taskId);
   assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
+test("a verified finite-series certificate permits retirement after grace with exact completed reads", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), calendarId: profiles.home.calendarId, projectCommentId: "comment-1",
+    mappingRevision: 4, seriesId: "finite-series", masterEventId: "event-1" };
+  const completed = task({ is_completed: true, completed_at: completedAt, due: { date: "2026-09-10", is_recurring: false } });
+  const e = event();
+  const expiry = Math.ceil((Date.parse(completedAt) + 7 * 24 * 60 * 60_000) / 1000);
+  const projection = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt,
+    seriesId: m.seriesId, masterEventId: m.masterEventId, terminalVerified: true,
+    originalStart: "2026-09-10T09:00:00Z", expiresAt: expiry };
+  const certificate = { profile: "home", seriesId: m.seriesId, masterEventId: m.masterEventId,
+    terminalCompletedAt: completedAt, terminalEventId: m.eventId, expiresAt: expiry };
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  state.seriesEvidence = { projections: [projection], certificate };
+  const store = new FakeStore(m);
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+
+  assert.equal(result.counts.completed_retired, 1);
+  assert.equal(state.mapping, undefined);
+  assert.equal(state.seriesRetirement.certificate.terminalEventId, m.eventId);
+  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
 });
 
 test("a completion flag without a trustworthy completion timestamp cannot fall back to updated_at", async () => {
