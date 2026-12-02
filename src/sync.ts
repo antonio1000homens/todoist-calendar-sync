@@ -245,6 +245,41 @@ function isMappedOccurrence(mapping: Mapping, event: CalendarEvent): boolean {
 }
 
 /**
+ * A mapped, incomplete native recurring task owns its outstanding due,
+ * including after the corresponding Calendar event has elapsed. Require the
+ * exact existing occurrence and both provider identities; never infer a
+ * historical occurrence merely from a matching title/date. Legacy completion
+ * watermarks still fence previously consumed occurrences.
+ */
+export function selectMappedOutstandingOccurrence(
+  instances: CalendarEvent[], task: TodoistTask | undefined, mapping: Mapping | undefined,
+  master: CalendarEvent, profile: Profile,
+): CalendarEvent | undefined {
+  if (!task?.due?.is_recurring || task.is_deleted || task.is_completed || task.completed_at
+    || !mapping || mapping.profile !== profile || mapping.taskId !== task.id
+    || task.project_id !== profiles[profile].todoistProjectId
+    || (mapping.projectId && mapping.projectId !== task.project_id)
+    || (mapping.calendarId && mapping.calendarId !== profiles[profile].calendarId)
+    || mapping.masterEventId !== master.id || master.status !== "confirmed"
+    || !(mapping.seriesId === task.id || mapping.seriesId === (master.iCalUID || master.id))
+    || !(mapping.eventId === master.id || mapping.eventId === mapping.activeInstanceId)
+    || !mapping.activeEffectiveStart || !mapping.originalStart
+    || (mapping.completedThroughOriginalStart
+      && compareLogicalStarts(mapping.originalStart, mapping.completedThroughOriginalStart) <= 0)) return undefined;
+  const matching = instances.filter(event => event.recurringEventId === master.id
+    && event.status === "confirmed" && startsMatch(event, task));
+  if (matching.length !== 1) return undefined;
+  const active = matching[0];
+  if (!isMappedOccurrence(mapping, active)
+    || !sameOccurrenceStart(eventEffectiveStart(active), mapping.activeEffectiveStart)) return undefined;
+  const sharedIds = [master, active].flatMap(event => [
+    event.extendedProperties?.shared?.taskId, event.extendedProperties?.shared?.syncTaskId,
+  ]).filter(Boolean);
+  if (sharedIds.some(id => id !== task.id)) return undefined;
+  return active;
+}
+
+/**
  * Select the single confirmed successor matching Todoist's outstanding due.
  * This is correlation only, not proof that an occurrence was completed.
  * Do not use wall-clock time (an outstanding task may be overdue), or infer
@@ -3514,14 +3549,6 @@ export class Synchronizer {
       });
     }
     let active = selectCalendarRecurrenceInstance(instances, existing, Date.now(), calendarTimeZone);
-    if (active && await this.state.syncBlocked(delivery.profile, { eventId: active.id }, true)) {
-      await this.state.audit(delivery.profile, "calendar_deleted_conflict_review_blocked", { masterEventId: master.id, eventId: active.id });
-      return this.recurrenceControlOutcome(delivery.profile, { eventId: active.id });
-    }
-    if (active && await this.state.syncBlocked(delivery.profile, { taskId:existing?.taskId, eventId:active.id })) {
-      await this.state.audit(delivery.profile, "calendar_event_sync_control_blocked", { eventId:active.id, taskId:existing?.taskId, masterEventId:master.id });
-      return this.recurrenceControlOutcome(delivery.profile, { taskId: existing?.taskId, eventId: active.id });
-    }
     if (!modeAllowsMutations(delivery, await this.state.mutationAllowed(delivery.profile))) {
       await this.state.audit(delivery.profile, "calendar_recurrence_mutation_suppressed", { seriesId, mode: delivery.mode });
       return "blocked";
@@ -3551,6 +3578,17 @@ export class Synchronizer {
         });
         return "stale";
       }
+    }
+    const outstanding = nativeRecurrence
+      ? selectMappedOutstandingOccurrence(instances, task, existing, master, delivery.profile) : undefined;
+    if (outstanding && calendarEventHasElapsed(outstanding, Date.now(), calendarTimeZone)) active = outstanding;
+    if (active && await this.state.syncBlocked(delivery.profile, { eventId: active.id }, true)) {
+      await this.state.audit(delivery.profile, "calendar_deleted_conflict_review_blocked", { masterEventId: master.id, eventId: active.id });
+      return this.recurrenceControlOutcome(delivery.profile, { eventId: active.id });
+    }
+    if (active && await this.state.syncBlocked(delivery.profile, { taskId:existing?.taskId, eventId:active.id })) {
+      await this.state.audit(delivery.profile, "calendar_event_sync_control_blocked", { eventId:active.id, taskId:existing?.taskId, masterEventId:master.id });
+      return this.recurrenceControlOutcome(delivery.profile, { taskId: existing?.taskId, eventId: active.id });
     }
     const sharedTaskIds = [...new Set([
       master.extendedProperties?.shared?.taskId, master.extendedProperties?.shared?.syncTaskId,

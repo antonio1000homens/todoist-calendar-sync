@@ -28,7 +28,7 @@ import { providerRecurrenceChanges, providerSyncBaseline } from "./provider-sync
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { ReconciliationItemError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
-import { calendarEventHasElapsed, calendarOwnedMetadataResolution, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
+import { calendarEventHasElapsed, calendarOwnedMetadataResolution, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist } from "./todoist-recurrence.js";
 import type { CalendarEvent, Mapping, Profile, ReconciliationContinuation, TodoistTask } from "./types.js";
 
@@ -616,8 +616,27 @@ export async function reconcileUnmappedCalendar(
         return;
       }
     }
-    const active = selectCalendarRecurrenceInstance(instances, existingLink, now, seriesTimeZone);
-    if (!active || active.status === "cancelled" || calendarEventHasElapsed(active, now, seriesTimeZone)) {
+    let active = selectCalendarRecurrenceInstance(instances, existingLink, now, seriesTimeZone);
+    // The wall clock only selects an initial/unmapped projection. An exact
+    // native task that is still outstanding on its mapped elapsed occurrence
+    // must not be compared to the next future Calendar instance.
+    let preservedOverdue = false;
+    const mappedInstance = existingLink?.activeInstanceId
+      ? instances.find(instance => instance.id === existingLink.activeInstanceId) : undefined;
+    if (nativeRecurrence && existingLink && mappedInstance
+      && calendarEventHasElapsed(mappedInstance, now, seriesTimeZone)) {
+      let outstanding: TodoistTask | undefined;
+      try { outstanding = await pair.todoist.getTask(existingLink.taskId); }
+      catch (error) {
+        if (![404, 410].includes(Number((error as {status?: number}).status))) throw error;
+      }
+      const exact = selectMappedOutstandingOccurrence(instances, outstanding, existingLink, master, profile);
+      if (exact) {
+        active = exact;
+        preservedOverdue = true;
+      }
+    }
+    if (!active || active.status === "cancelled" || (!preservedOverdue && calendarEventHasElapsed(active, now, seriesTimeZone))) {
       summary.skipped += 1;
       return;
     }
@@ -706,6 +725,16 @@ export async function reconcileUnmappedCalendar(
           return;
         }
         throw error;
+      }
+      // A completion or edit may have occurred between selecting the overdue
+      // occurrence and re-reading the task. Defer to fresh reconciliation
+      // rather than applying Calendar's old due to the changed task.
+      if (preservedOverdue && !selectMappedOutstandingOccurrence(instances, currentTask, existingMapping, master, profile)) {
+        summary.skipped += 1;
+        await state.audit(profile, "calendar_snapshot_outstanding_occurrence_changed", {
+          seriesId, masterEventId: master.id, taskId: currentTask.id, eventId: active.id,
+        });
+        return;
       }
       if (currentTask.due?.is_recurring) {
         // Native recurrence belongs to this exact link, including after

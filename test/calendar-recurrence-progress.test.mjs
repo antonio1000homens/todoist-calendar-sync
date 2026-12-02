@@ -8,6 +8,7 @@ import {
   Synchronizer,
   selectCalendarRecurrenceInstance,
   selectNativeOutstandingSuccessor,
+  selectMappedOutstandingOccurrence,
   suppressedLegacyCalendarRecurrenceCandidate,
 } from "../dist/sync.js";
 
@@ -1352,4 +1353,30 @@ test("Christmas exception: if Todoist already advances to 22 Jan, only repair co
   assert.equal(f.clients.recurringUpdates.length, 0, "native due already correct");
   assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
   assertChristmasSchedulePreserved(f, before, januaryNext, f.next.id);
+});
+
+
+test("mapped outstanding selector preserves overdue native due but rejects unproven historical occurrences", () => {
+  const old = instance("overdue", "2026-12-01", "2026-12-02");
+  const next = instance("future", "2026-12-08", "2026-12-09");
+  const master = { ...masterEvent(), iCalUID: SERIES, recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"],
+    extendedProperties: { shared: { taskId: "task-current" } } };
+  const mapping = { ...mappingFromLink(linkFor(old, { calendarProgressVersion: 1 })),
+    projectId: profiles[PROFILE].todoistProjectId, calendarId: profiles[PROFILE].calendarId };
+  const task = { id: mapping.taskId, project_id: mapping.projectId,
+    due: { date: "2026-12-01", string: "every Tuesday", is_recurring: true } };
+  const choose = (events = [old, next], candidate = task, link = mapping, series = master) =>
+    selectMappedOutstandingOccurrence(events, candidate, link, series, PROFILE);
+  assert.equal(choose()?.id, old.id);
+  assert.equal(choose([next]), undefined);
+  assert.equal(choose([old, { ...old, id: "duplicate" }]), undefined);
+  assert.equal(choose([{ ...old, status: "cancelled" }, next]), undefined);
+  assert.equal(choose([old, next], { ...task, is_completed: true }), undefined);
+  assert.equal(choose([old, next], { ...task, due: { ...task.due, date: "2026-12-08" } }), undefined);
+  assert.equal(choose([old, next], { ...task, due: { ...task.due, is_recurring: false } }), undefined);
+  assert.equal(choose([old, next], task, { ...mapping, completedThroughOriginalStart: "2026-12-01" }), undefined);
+  assert.equal(choose([old, next], task, { ...mapping, activeInstanceId: next.id }), undefined);
+  assert.equal(choose([old, next], task, { ...mapping, calendarId: "wrong-calendar" }), undefined);
+  assert.equal(choose([old, next], task, mapping, { ...master,
+    extendedProperties: { shared: { taskId: "other-task" } } }), undefined);
 });
