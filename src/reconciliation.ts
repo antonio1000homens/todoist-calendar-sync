@@ -1178,28 +1178,21 @@ export class SnapshotReconciler {
       || certificate.seriesId !== mapping.seriesId || certificate.masterEventId !== mapping.masterEventId
       || certificate.terminalEventId !== mapping.eventId) return undefined;
     const task = await this.currentTask(clients.todoist, mapping.taskId);
-    if (!task) {
-      const event = await this.currentEvent(clients.calendar, mapping.eventId);
-      if (event && event.status !== "cancelled") {
-        await this.state.audit(profile, "todoist_snapshot_reconcile_completed_retirement_deferred", {
-          taskId: mapping.taskId, eventId: mapping.eventId,
-          reason: "exact_completed_task_and_terminal_series_evidence_unavailable",
-        });
-        return "blocked";
-      }
-      return undefined;
-    }
-    if (task.is_completed !== true && task.completed_at == null) return undefined;
-    const completedAt = typeof task.completed_at === "string" ? task.completed_at : "";
+    const taskMissing = !task && await this.exactTask404(clients.todoist, mapping.taskId);
+    if (!task && !taskMissing) return "blocked";
+    if (task && task.is_completed !== true) return undefined;
+    const completedAt = typeof task?.completed_at === "string"
+      ? task.completed_at : String(certificate.terminalCompletedAt || "");
     const completedAtMs = Date.parse(completedAt);
     const expectedProjectId = profiles[profile].todoistProjectId;
     const calendarId = profiles[profile].calendarId;
     const event = await this.currentEvent(clients.calendar, mapping.eventId);
-    if (task.id !== mapping.taskId || task.is_completed !== true || task.is_deleted
-      || task.due?.is_recurring === true || !Number.isFinite(completedAtMs) || completedAtMs > Date.now()
-      || task.project_id !== expectedProjectId || mapping.profile !== profile
+    if (task && (task.id !== mapping.taskId || task.is_completed !== true || task.is_deleted
+      || task.due?.is_recurring === true || task.project_id !== expectedProjectId)
+      || !Number.isFinite(completedAtMs) || completedAtMs > Date.now() || mapping.profile !== profile
       || mapping.projectId !== expectedProjectId || mapping.calendarId && mapping.calendarId !== calendarId
-      || event?.id !== mapping.eventId || event.status !== "confirmed") {
+      || event?.id !== mapping.eventId || event.status !== "confirmed"
+      || event.extendedProperties?.shared?.taskId !== mapping.taskId) {
       await this.state.audit(profile, "todoist_snapshot_reconcile_completion_evidence_deferred", {
         taskId: mapping.taskId, eventId: mapping.eventId,
         reason: "completed_finite_series_identity_or_provider_state_mismatch",
@@ -1217,6 +1210,10 @@ export class SnapshotReconciler {
       return "blocked";
     }
     const rows = evidence.projections;
+    if (taskMissing && !rows.some(row => row.profile === profile && row.taskId === mapping.taskId
+      && row.eventId === mapping.eventId && row.completedAt === completedAt
+      && row.seriesId === mapping.seriesId && row.masterEventId === mapping.masterEventId
+      && row.terminalVerified === true)) return "blocked";
     const seriesDecision = rows.length
       ? terminalCompletionDecision(rows, Date.now(), certificate as never)
       : Date.now() - completedAtMs >= COMPLETED_TASK_GRACE_MS ? "eligible" : "too_recent";
@@ -1285,10 +1282,13 @@ export class SnapshotReconciler {
       const [freshTask, freshEvent] = await Promise.all([
         this.currentTask(clients.todoist, mapping.taskId), this.currentEvent(clients.calendar, mapping.eventId),
       ]);
-      return Boolean(freshTask?.id === mapping.taskId && freshTask.is_completed === true && !freshTask.is_deleted
-        && freshTask.due?.is_recurring !== true && freshTask.completed_at === completedAt
-        && freshTask.project_id === expectedProjectId && freshEvent?.id === mapping.eventId
-        && freshEvent.status === "confirmed");
+      const exactAbsence = !freshTask && await this.exactTask404(clients.todoist, mapping.taskId);
+      return Boolean((freshTask
+        ? freshTask.id === mapping.taskId && freshTask.is_completed === true && !freshTask.is_deleted
+          && freshTask.due?.is_recurring !== true && freshTask.completed_at === completedAt
+          && freshTask.project_id === expectedProjectId
+        : exactAbsence) && freshEvent?.id === mapping.eventId
+        && freshEvent.status === "confirmed" && freshEvent.extendedProperties?.shared?.taskId === mapping.taskId);
     };
     if (!await verify()) return "blocked";
     if (comment && comment.is_deleted !== true) {
@@ -1306,7 +1306,8 @@ export class SnapshotReconciler {
     if (!retired) return "blocked";
     await this.state.audit(profile, "todoist_snapshot_reconcile_completed_mapping_retired", {
       taskId: mapping.taskId, eventId: mapping.eventId, seriesId: mapping.seriesId, completedAt,
-      reason: "fresh_exact_task_calendar_pair_and_verified_terminal_series_after_grace",
+      reason: taskMissing ? "durable_terminal_series_proof_and_active_only_task_absence_after_grace"
+        : "fresh_exact_task_calendar_pair_and_verified_terminal_series_after_grace",
     });
     return "completed_retired";
   }

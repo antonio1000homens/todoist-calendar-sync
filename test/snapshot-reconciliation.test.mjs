@@ -455,6 +455,33 @@ test("a verified finite-series certificate permits retirement after grace with e
   assert.deepEqual(clients.metrics.todoistDeletes, []);
 });
 
+test("durable terminal-series proof permits metadata retirement after active-only GET 404", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), calendarId: profiles.home.calendarId, projectCommentId: "comment-1",
+    mappingRevision: 4, seriesId: "finite-series", masterEventId: "event-1" };
+  const e = event();
+  const projection = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt,
+    seriesId: m.seriesId, masterEventId: m.masterEventId, terminalVerified: true,
+    originalStart: "2026-09-10T09:00:00Z" };
+  const certificate = { profile: "home", seriesId: m.seriesId, masterEventId: m.masterEventId,
+    terminalCompletedAt: completedAt, terminalEventId: m.eventId };
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  state.seriesEvidence = { projections: [projection], certificate };
+  state.completedPair = { event: projection, task: projection };
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+
+  assert.equal(result.counts.completed_retired, 1);
+  assert.equal(state.mapping, undefined);
+  assert.equal(state.seriesRetirement.certificate.terminalEventId, m.eventId);
+  assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
 test("a completion flag without a trustworthy completion timestamp cannot fall back to updated_at", async () => {
   const m = mapping();
   const claimed = task({ is_completed: true, updated_at: new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString() });
