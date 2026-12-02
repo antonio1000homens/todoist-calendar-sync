@@ -278,7 +278,7 @@ export interface CompletedCalendarProjection {
   seriesId?: string;
   masterEventId?: string;
   originalStart?: string;
-  /** DynamoDB TTL timestamp retained with immutable completion identity. */
+  /** Legacy DynamoDB TTL timestamp; newly captured completion proof is non-expiring. */
   expiresAt?: number;
 }
 

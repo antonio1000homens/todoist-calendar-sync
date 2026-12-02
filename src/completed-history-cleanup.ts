@@ -76,6 +76,9 @@ async function processTask(
   ];
   const ownedRows = await Promise.all(ownedKeys.map((k) => strongGet(table, k.pk, k.sk)));
   const ownPresent = ownedRows.some(Boolean);
+  // Standalone mappings require exact Todoist comment cleanup and active-only
+  // absence checks; this provider-free maintenance worker cannot perform them.
+  if (apply && standalone && ownPresent) return "skipped_active";
   if (ownPresent && (!standalone || ownedRows.some((row) =>
     !row || row.profile !== profile || row.taskId !== taskId || row.eventId !== rows[0].eventId
     || !row.updatedAt || typeof row.updatedAt !== "string"

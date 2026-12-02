@@ -1378,6 +1378,35 @@ export class Todoist {
       projectIds:[...projectIds],fullSyncDateUtc:snapshot.full_sync_date_utc,...(timeZone?{timeZone}:{})};
   }
 
+  /** Read active-item changes from the Sync API without requesting task notes.
+   * This is a candidate source for capturing future completion transitions;
+   * callers must still validate `checked`, completion time and exact mapping. */
+  async readTodoistItemChanges(syncToken: string): Promise<{
+    fullSync: boolean; syncToken: string; tasks: TodoistTask[];
+  }> {
+    if (typeof syncToken !== "string" || !syncToken.trim())
+      throw new Error("Todoist incremental Sync API requires a sync token");
+    const body = new URLSearchParams({ sync_token: syncToken,
+      resource_types: JSON.stringify(["items"]) });
+    const response = await this.syncRequest<{ full_sync?: unknown; sync_token?: unknown; items?: unknown }>(
+      body, MAX_TODOIST_INVENTORY_RESPONSE_BYTES);
+    if (typeof response.full_sync !== "boolean" || typeof response.sync_token !== "string"
+      || !response.sync_token || !Array.isArray(response.items))
+      throw new Error("Todoist item Sync API response was incomplete");
+    const tasks: TodoistTask[] = [];
+    for (const item of response.items) {
+      if (!item || typeof item !== "object") throw new Error("Todoist item Sync API returned an invalid item");
+      const task = item as TodoistTask & { checked?: unknown };
+      if (typeof task.id !== "string" || !task.id || typeof task.checked !== "boolean")
+        throw new Error("Todoist item Sync API returned an item without exact identity or checked state");
+      if (task.is_completed !== undefined && task.is_completed !== task.checked)
+        throw new Error("Todoist item Sync API returned conflicting completion fields");
+      tasks.push({ ...task, is_completed: task.checked });
+      if (tasks.length > 100000) throw new Error("Todoist item Sync API exceeded the bounded item limit");
+    }
+    return { fullSync: response.full_sync, syncToken: response.sync_token, tasks };
+  }
+
   private async readTasks(projectId?:string): Promise<TodoistTask[]> {
     const tasks=new Map<string,TodoistTask>();
     const seenCursors=new Set<string>();

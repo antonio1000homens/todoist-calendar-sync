@@ -81,6 +81,8 @@ class FakeState {
     this.otherProfileMappings = new Map();
     this.audits = [];
     this.operations = [];
+    this.orphanCandidates = new Map();
+    this.todoistSyncCursor = undefined;
   }
   async getMode() { return "aws"; }
   async getMappingByTask(profile, taskId) {
@@ -111,6 +113,33 @@ class FakeState {
     return this.completedProjections.get(`${profile}:${eventId}`);
   }
   async readCompletedCalendarProjectionPair() { return this.completedPair || {}; }
+  async invalidateReopenedStandaloneCompletion(profile, taskId, eventId, completedAt, reopenedAt) {
+    for (const row of [this.completedPair?.event, this.completedPair?.task]) {
+      if (row?.profile === profile && row.taskId === taskId && row.eventId === eventId
+        && row.completedAt === completedAt) row.reopenedAt = reopenedAt;
+    }
+  }
+  async recordOrphanRetirementCandidate(m, calendarVersion) {
+    const key = `${m.profile}:${m.taskId}:${m.eventId}`;
+    if (!this.orphanCandidates.has(key)) this.orphanCandidates.set(key,
+      { firstAbsentAt: new Date().toISOString(), mappingUpdatedAt: m.updatedAt, calendarVersion });
+  }
+  async getOrphanRetirementCandidate(profile, taskId, eventId) {
+    return this.orphanCandidates.get(`${profile}:${taskId}:${eventId}`);
+  }
+  async clearOrphanRetirementCandidate(profile, taskId, eventId) {
+    this.orphanCandidates.delete(`${profile}:${taskId}:${eventId}`);
+  }
+  async getTodoistSyncCursor() { return this.todoistSyncCursor; }
+  async saveTodoistSyncCursor(_profile, expected, next) {
+    assert.equal(this.todoistSyncCursor, expected);
+    this.todoistSyncCursor = next;
+  }
+  async retireConfirmedOrphanStandaloneMapping(m, firstAbsentAt, calendarVersion) {
+    this.orphanRetirement = { mapping: m, firstAbsentAt, calendarVersion };
+    this.mapping = undefined;
+    return true;
+  }
   async retireVerifiedCompletedStandaloneMapping(mapping, completedAt, baselineUpdatedAt) {
     this.retirement = { mapping, completedAt, baselineUpdatedAt };
     const retired = this.retirementResult ?? true;
@@ -127,6 +156,7 @@ class FakeState {
   }
   async putCompletedCalendarProjection(projection) {
     this.completedProjections.set(`${projection.profile}:${projection.eventId}`, projection);
+    this.completedPair ||= { event: { ...projection }, task: { ...projection } };
     this.operations.push(`completed:${projection.eventId}`);
   }
   async recordMutation(profile) { this.operations.push(`mutation:${profile}`); }
@@ -148,7 +178,7 @@ class FakeStore {
   async deleteBaseline(profile, taskId) { this.baselines.delete(`${profile}:${taskId}`); }
 }
 
-function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, projectComment }) {
+function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, projectComment, syncChanges }) {
   const todoistUpdates = [];
   const calendarUpdates = [];
   const calendarDeletes = [];
@@ -164,6 +194,10 @@ function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, p
       return {
         todoist: {
           async listTasks() { return listedTasks; },
+          ...(syncChanges ? { async readTodoistItemChanges(token) {
+            assert.equal(token, "previous-cursor");
+            return syncChanges;
+          } } : {}),
           async getTask(taskId) {
             const value = taskById.get(taskId);
             if (value) return value;
@@ -508,6 +542,114 @@ test("an exact active-only Todoist 404 defers a mapped pair before missing-basel
   assert.equal(state.mapping?.eventId, m.eventId);
   assert.equal(store.baselines.size, 0);
   assert.ok(state.audits.some(audit => audit.action === "todoist_snapshot_reconcile_exact_task_missing_deferred"));
+});
+
+test("durable completion proof permits metadata retirement after an active-only 404 without deleting Calendar history", async () => {
+  const completedAt = "2026-09-02T00:00:00.000Z";
+  const m = { ...mapping(), projectCommentId: "comment-1" };
+  const oldEvent = event();
+  const marker = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt };
+  const state = new FakeState(m);
+  state.completedPair = { event: marker, task: marker };
+  const store = new FakeStore(m);
+  const projectComment = { id: m.projectCommentId, project_id: HOME,
+    content: serializeMappingComment(m, HOME) };
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(),
+    calendarEvents: new Map([[oldEvent.id, oldEvent]]), projectComment });
+
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+
+  assert.equal(result.counts.completed_retired, 1);
+  assert.equal(state.mapping, undefined);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+  assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+  assert.equal(state.audits.some(a => a.action === "todoist_snapshot_reconcile_completed_mapping_retired"
+    && a.detail.reason === "durable_completion_proof_and_active_only_task_absence_after_grace"), true);
+});
+
+test("incremental Sync checked=true update is durably captured before its cursor advances", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1" };
+  const oldEvent = event();
+  const state = new FakeState(m);
+  state.todoistSyncCursor = "previous-cursor";
+  const comment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(),
+    calendarEvents: new Map([[oldEvent.id, oldEvent]]), projectComment: comment,
+    syncChanges: { fullSync: false, syncToken: "next-cursor", tasks: [task({
+      is_completed: true, completed_at: completedAt,
+    })] } });
+
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+
+  assert.equal(result.counts.completed_retired, 1);
+  assert.equal(state.todoistSyncCursor, "next-cursor");
+  assert.equal(state.completedPair.event.completedAt, completedAt);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
+test("a reopened unchecked task invalidates durable completion proof and keeps its mapping", async () => {
+  const completedAt = "2026-09-02T00:00:00.000Z";
+  const m = mapping();
+  const reopened = task({ is_completed: false, completed_at: completedAt, updated_at: "2026-11-01T00:00:00Z" });
+  const e = event();
+  const state = new FakeState(m);
+  state.completedPair = {
+    event: { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt },
+    task: { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt },
+  };
+  const clients = fakeClients({ listedTasks: [reopened], taskById: new Map([[m.taskId, reopened]]),
+    calendarEvents: new Map([[e.id, e]]) });
+
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+
+  assert.equal(result.counts.blocked, 1);
+  assert.equal(state.mapping?.taskId, m.taskId);
+  assert.equal(state.completedPair.event.reopenedAt, reopened.updated_at);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
+test("legacy orphan retirement waits seven days of exact absence and keeps the historical Calendar event", async () => {
+  const m = { ...mapping(), projectCommentId: "comment-1" };
+  const oldEvent = event({ start: { date: "2026-09-10" }, updated: "2026-09-01T00:00:00Z" });
+  const state = new FakeState(m);
+  state.orphanCandidates.set(`home:${m.taskId}:${m.eventId}`, {
+    firstAbsentAt: new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString(), mappingUpdatedAt: m.updatedAt,
+    calendarVersion: oldEvent.updated,
+  });
+  const comment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(),
+    calendarEvents: new Map([[oldEvent.id, oldEvent]]), projectComment: comment });
+
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+
+  assert.equal(result.counts.orphan_retired, 1);
+  assert.equal(state.orphanRetirement.mapping.taskId, m.taskId);
+  assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
+test("a returning task resets the legacy orphan absence interval", async () => {
+  const m = { ...mapping(), projectCommentId: "comment-1" };
+  const oldEvent = event({ start: { date: "2026-09-10" }, updated: "2026-09-01T00:00:00Z" });
+  const state = new FakeState(m);
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(),
+    calendarEvents: new Map([[oldEvent.id, oldEvent]]) });
+  await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+  assert.equal(state.orphanCandidates.has(`home:${m.taskId}:${m.eventId}`), true);
+
+  const reopened = task({ is_completed: false, completed_at: "2026-09-02T00:00:00Z" });
+  const activeClients = fakeClients({ listedTasks: [reopened], taskById: new Map([[m.taskId, reopened]]),
+    calendarEvents: new Map([[oldEvent.id, oldEvent]]) });
+  await makeReconciler({ state, store: new FakeStore(m), clients: activeClients }).reconcile("home");
+
+  assert.equal(state.orphanCandidates.has(`home:${m.taskId}:${m.eventId}`), false);
+  assert.equal(state.mapping?.taskId, m.taskId);
+  assert.deepEqual(activeClients.metrics.calendarDeletes, []);
 });
 
 test("a mapped live Calendar event is deferred when exact Todoist GET cannot disambiguate completion", async () => {

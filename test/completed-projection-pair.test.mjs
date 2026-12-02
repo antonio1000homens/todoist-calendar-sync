@@ -15,7 +15,7 @@ test("matching completion pair is an idempotent no-op", async () => {
   const p = projection();
   let writes = 0;
   documentClient.send = async command => {
-    if (command instanceof GetCommand) return { Item: row(p) };
+    if (command instanceof GetCommand) return { Item: p };
     if (command instanceof TransactWriteCommand) writes++;
     throw new Error("Unexpected command " + command.constructor.name);
   };
@@ -25,7 +25,7 @@ test("matching completion pair is an idempotent no-op", async () => {
   } finally { documentClient.send = original; }
 });
 
-test("one matching survivor can repair its missing peer without changing its expiry", async () => {
+test("one matching legacy survivor is upgraded to durable proof while repairing its peer", async () => {
   const original = documentClient.send;
   const p = projection();
   const survivor = row(p);
@@ -40,10 +40,10 @@ test("one matching survivor can repair its missing peer without changing its exp
     await state.putCompletedCalendarProjection(p);
     assert.equal(writes.length, 3);
     const repair = writes.find(item => item.Put?.Item.pk.startsWith("COMPLETED_TASK#")).Put;
-    assert.equal(repair.Item.expiresAt, survivor.expiresAt);
+    assert.equal(repair.Item.expiresAt, undefined);
     assert.match(repair.ConditionExpression, /attribute_not_exists\(pk\)/);
-    const guardedSurvivor = writes.find(item => item.ConditionCheck?.Key.pk.startsWith("COMPLETED_EVENT#")).ConditionCheck;
-    assert.match(guardedSurvivor.ConditionExpression, /expiresAt = :expires/);
+    const upgradedSurvivor = writes.find(item => item.Update?.Key.pk.startsWith("COMPLETED_EVENT#")).Update;
+    assert.equal(upgradedSurvivor.UpdateExpression, "REMOVE expiresAt");
   } finally { documentClient.send = original; }
 });
 
@@ -59,23 +59,49 @@ test("conflicting surviving history stops the write", async () => {
   } finally { documentClient.send = original; }
 });
 
-test("expired one-sided completion history is not recreated", async () => {
+test("a later verified completion replaces only a matching reopened standalone proof", async () => {
+  const original = documentClient.send;
+  const previous = projection(new Date(Date.now() - 14 * 24 * 60 * 60_000).toISOString());
+  const next = projection(new Date(Date.now() - 60_000).toISOString());
+  const priorRows = [
+    { ...previous, reopenedAt: new Date(Date.now() - 2 * 24 * 60 * 60_000).toISOString() },
+    { ...previous, reopenedAt: new Date(Date.now() - 2 * 24 * 60 * 60_000).toISOString() },
+  ];
+  let writes;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) return { Item: command.input.Key.pk.startsWith("COMPLETED_EVENT#")
+      ? priorRows[0] : priorRows[1] };
+    if (command instanceof TransactWriteCommand) { writes = command.input.TransactItems; return {}; }
+    throw new Error("Unexpected command " + command.constructor.name);
+  };
+  try {
+    await state.putCompletedCalendarProjection(next);
+    const replacements = writes.filter(item => item.Put?.Item.eventId === next.eventId);
+    assert.equal(replacements.length, 2);
+    assert.ok(replacements.every(item => item.Put.Item.completedAt === next.completedAt
+      && item.Put.Item.expiresAt === undefined && /reopenedAt = :reopened/.test(item.Put.ConditionExpression)));
+  } finally { documentClient.send = original; }
+});
+
+test("a surviving legacy proof can be upgraded after its old TTL date", async () => {
   const original = documentClient.send;
   const p = projection(new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString());
   let writes = 0;
+  let transaction;
   documentClient.send = async command => {
     if (command instanceof GetCommand) return command.input.Key.pk.startsWith("COMPLETED_EVENT#")
       ? { Item: row(p) } : {};
-    if (command instanceof TransactWriteCommand) writes++;
+    if (command instanceof TransactWriteCommand) { writes++; transaction = command.input.TransactItems; return {}; }
     throw new Error("Unexpected command " + command.constructor.name);
   };
   try {
     await state.putCompletedCalendarProjection(p);
-    assert.equal(writes, 0);
+    assert.equal(writes, 1);
+    assert.equal(transaction.some(item => item.Update?.UpdateExpression === "REMOVE expiresAt"), true);
   } finally { documentClient.send = original; }
 });
 
-test("new markers keep full millisecond grace and the exact boundary writes nothing", async () => {
+test("new proof has no TTL, including when an exact completion is first observed after grace", async () => {
   const original = documentClient.send;
   const grace = 7 * 24 * 60 * 60_000;
   let writes = 0;
@@ -90,12 +116,16 @@ test("new markers keep full millisecond grace and the exact boundary writes noth
     await state.putCompletedCalendarProjection(justBefore);
     assert.equal(writes, 1);
     const eventPut = writtenItems.find(item => item.Put?.Item.pk.startsWith("COMPLETED_EVENT#")).Put;
-    assert.equal(eventPut.Item.expiresAt, Math.ceil((Date.parse(justBefore.completedAt) + grace) / 1000));
+    assert.equal(eventPut.Item.expiresAt, undefined);
+    const taskPut = writtenItems.find(item => item.Put?.Item.pk.startsWith("COMPLETED_TASK#")).Put;
+    assert.equal(taskPut.Item.expiresAt, undefined);
 
     writes = 0;
     const atBoundary = projection(new Date(Date.now() - grace).toISOString());
     await state.putCompletedCalendarProjection(atBoundary);
-    assert.equal(writes, 0);
+    assert.equal(writes, 1);
+    const boundaryEvent = writtenItems.find(item => item.Put?.Item.eventId === "synthetic-event").Put;
+    assert.equal(boundaryEvent.Item.expiresAt, undefined);
   } finally { documentClient.send = original; }
 });
 
@@ -151,6 +181,8 @@ test("verified standalone retirement conditionally clears only its exact indexes
   let transaction;
   t.mock.method(documentClient, "send", async command => {
     if (command instanceof TransactWriteCommand) transaction = command.input.TransactItems;
+    if (command instanceof GetCommand && command.input.Key.pk.startsWith("COMPLETED_EVENT#"))
+      return { Item: { profile: mapping.profile, taskId: mapping.taskId, eventId: mapping.eventId, completedAt } };
     return {};
   });
   assert.equal(await state.retireVerifiedCompletedStandaloneMapping(mapping, completedAt,

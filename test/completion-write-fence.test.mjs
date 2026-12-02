@@ -131,7 +131,7 @@ test("Calendar write lease release aliases the reserved DynamoDB token field", a
   }
 });
 
-test("completed recurrence retention stores exact IDs without a permanent recurrence owner label", async () => {
+test("completed recurrence proof stores exact IDs without a TTL or permanent recurrence owner label", async () => {
   const original = documentClient.send;
   let writes;
   documentClient.send = async (command) => {
@@ -148,8 +148,8 @@ test("completed recurrence retention stores exact IDs without a permanent recurr
     assert.ok(persistedItems.length >= 3, "completion history and terminal series retain their exact provider IDs");
     for (const item of persistedItems) {
       assert.equal(Object.hasOwn(item, "recurrenceOwner"), false);
-      assert.equal(item.expiresAt, Math.ceil((Date.parse(completedAt) + 7 * 24 * 60 * 60_000) / 1000),
-        "terminal provider identity expires after the seven-day retention window");
+      assert.equal(item.expiresAt, undefined,
+        "terminal proof remains durable until verified mapping retirement");
     }
   } finally { documentClient.send = original; }
 });
