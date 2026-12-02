@@ -6,7 +6,7 @@ import { otherProfileCalendarOrganizer } from "./calendar-profile-ownership.js";
 import { attachProjectCommentReference, buildProjectMappingIndex,
   deleteExactTaskProjectMappingComments, deleteMappingComments, mappingFromProjectMappingComment,
   upsertProjectMappingComment, serializeMappingComment } from "./mapping-comments.js";
-import { GoogleCalendar, Todoist, withTodoistInventoryScope, readScopedExactState, invalidateScopedExactState } from "./providers.js";
+import { GoogleCalendar, Todoist, withTodoistInventoryScope, readScopedExactState, invalidateScopedExactState, resolveLiveRecurringCalendarAlias, AmbiguousCalendarLinkError } from "./providers.js";
 import { StateRepository } from "./repository.js";
 import { ReconciliationItemError } from "./reconciliation-diagnostics.js";
 import { normalizedDescription, normalizedStart, normalizedText } from "./security.js";
@@ -1061,7 +1061,7 @@ export class Synchronizer {
   }
 
   async persistProviderMapping(mapping: Mapping, todoist?: Todoist, guard?: {
-    masterEtag: string; task: TodoistTask; occurrence: CalendarEvent; previous: Mapping;
+    masterEtag: string; task: TodoistTask; occurrence: CalendarEvent; previous?: Mapping;
   }): Promise<Mapping> {
     const projectId = mapping.projectId || profiles[mapping.profile].todoistProjectId;
     let next: Mapping = { ...mapping, projectId, calendarId: profiles[mapping.profile].calendarId };
@@ -1097,7 +1097,7 @@ export class Synchronizer {
         || (active || event).etag !== guard.occurrence.etag
         || (active || event).status !== "confirmed"
         || (!startsMatch(active || event, baselineTask)
-          && !taskDueMatchesMappedOriginalButNotEffective(baselineTask, guard.previous)))) {
+          && !(guard.previous && taskDueMatchesMappedOriginalButNotEffective(baselineTask, guard.previous))))) {
         throw new SafeProviderReplayError("Native outstanding occurrence changed before correlation write");
       }
       next = { ...next, syncBaseline: providerSyncBaseline(baselineTask, active || event, master || event) };
@@ -1108,6 +1108,11 @@ export class Synchronizer {
         && entry.payload.projectId === projectId
         && (entry.payload.taskId === next.taskId || entry.payload.masterEventId === next.masterEventId
           || entry.payload.seriesId === next.seriesId));
+      if (!guard.previous) {
+        if (matching.length || projectIndex.malformed.some(entry =>
+          [next.taskId, next.masterEventId, next.activeInstanceId, next.seriesId].some(id => id && entry.comment.content?.includes(id))))
+          throw new SafeProviderReplayError("Native recovery correlation appeared or is malformed");
+      } else {
       if (matching.length !== 1) throw new SafeProviderReplayError("Native outstanding correlation is not unique");
       const current = mappingFromProjectMappingComment(matching[0]);
       if (current.taskId !== guard.previous.taskId || current.masterEventId !== guard.previous.masterEventId
@@ -1117,6 +1122,7 @@ export class Synchronizer {
         || current.activeEffectiveStart !== guard.previous.activeEffectiveStart
         || current.mappingRevision !== guard.previous.mappingRevision || current.updatedAt !== guard.previous.updatedAt) {
         throw new SafeProviderReplayError("Native outstanding project mapping changed before correlation write");
+      }
       }
       if (typeof clients.calendar.ensureTaskCorrelation !== "function")
         throw new SafeProviderReplayError("Guarded native correlation API unavailable");
@@ -2398,7 +2404,24 @@ export class Synchronizer {
         if (!task.due?.is_recurring || task.is_deleted || task.is_completed || task.completed_at
           || profileForTodoistProject(task.project_id) !== profile || mappedTaskIds.has(task.id)) continue;
         const linked = await calendar.listLinkedEventsByTodoistTaskId(task.id);
-        const masterIds = [...new Set(linked
+        // The native recurrence pass must use the same proof as the ordinary
+        // linked-event lookup, including cancelled aliases: never discard an
+        // independent cancelled projection merely to make a live one unique.
+        let proven = linked;
+        if (linked.length) {
+          try {
+            const resolved = await resolveLiveRecurringCalendarAlias(task.id, linked, profile, id => calendar.getEvent(id));
+            proven = resolved ? [resolved] : [];
+          } catch (error) {
+            if (!(error instanceof AmbiguousCalendarLinkError)) throw error;
+            await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {
+              taskId: task.id, candidateEventIds: error.eventIds,
+            });
+            recordOutcome("blocked");
+            continue;
+          }
+        }
+        const masterIds = [...new Set(proven
           .filter(event => event.extendedProperties?.shared?.taskId === task.id && event.status !== "cancelled")
           .map(event => event.recurringEventId || event.id))].sort();
         if (!masterIds.length) {
@@ -2426,8 +2449,16 @@ export class Synchronizer {
         }
         if (master.status === "cancelled" || !master.recurrence?.length
           || master.extendedProperties?.shared?.taskId !== task.id) { recordOutcome("stale"); continue; }
+        const proof = proven[0];
+        if (!proof?.etag || master.id !== proof.id || master.etag !== proof.etag) {
+          await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {
+            taskId: task.id, masterEventId: master.id, reason: "master_changed_after_alias_lookup",
+          });
+          recordOutcome("blocked"); continue;
+        }
         const receivedAt = new Date().toISOString();
-        if (master.extendedProperties.shared.syncSeriesId === task.id) {
+        if (master.extendedProperties.shared.syncSeriesId === task.id
+          && master.extendedProperties.shared.syncProgressVersion !== "1") {
           const delivery: Delivery = {
             id: `snapshot-reconcile:${profile}:todoist-series:${task.id}:${task.updated_at || receivedAt}`,
             kind: "todoist", profile, mode: "aws", receivedAt,
@@ -2445,7 +2476,7 @@ export class Synchronizer {
             kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
             body: JSON.stringify({ kind: "calendar", event: master }),
           };
-          recordOutcome(await this.applyCalendarSeries(delivery, master, todoist));
+          recordOutcome(await this.recoverUnmappedLinkedCalendarSeries(profile, master, task, calendar, todoist, delivery));
         }
       }
     }
@@ -3079,7 +3110,71 @@ export class Synchronizer {
     let task: TodoistTask | undefined;
     const mappedTaskId = mapping?.taskId;
     if (mapping) {
-      try { task = await todoist.getTask(mapping.taskId, false); } catch (error) { if ((error as { status?: number }).status !== 404) throw error; mapping = undefined; }
+      try { task = await todoist.getTask(mapping.taskId, false); }
+      catch (error) {
+        if ((error as { status?: number }).status !== 404) throw error;
+        // Active-only GET cannot establish that a legacy occurrence task was
+        // deleted rather than completed. Keep its identity until direct
+        // readback and bounded completed-task evidence have been considered.
+        if (event.recurringEventId && !mapping.seriesId && !mapping.masterEventId
+          && mapping.eventId === event.id && typeof todoist.findCompletedTaskById === "function"
+          && Number.isFinite(Date.parse(mapping.updatedAt))) {
+          task = await todoist.findCompletedTaskById(mapping.taskId, mapping.updatedAt);
+        }
+        if (!task && !(event.recurringEventId && !mapping.seriesId && !mapping.masterEventId
+          && mapping.eventId === event.id)) mapping = undefined;
+      }
+    }
+    if (mapping && !mapping.seriesId && !mapping.masterEventId && mapping.eventId === event.id
+      && event.recurringEventId && (!task || !task.due?.is_recurring && (task.is_completed || task.completed_at))) {
+      const liveEvent = await calendar.getEvent(event.id);
+      const liveMaster = await calendar.getEvent(event.recurringEventId);
+      const activeTaskId = liveMaster.extendedProperties?.shared?.taskId;
+      const original = recurrenceOriginalStart(liveEvent);
+      const sharedMatches = (e: CalendarEvent) => {
+        const p = e.extendedProperties?.shared || {};
+        return (!p.taskId || p.taskId === activeTaskId) && (!p.syncTaskId || p.syncTaskId === activeTaskId)
+          && (!p.syncProfile || p.syncProfile === delivery.profile)
+          && (!p.syncCalendarId || p.syncCalendarId === profiles[delivery.profile].calendarId)
+          && (!p.syncSchemaVersion || p.syncSchemaVersion === "2")
+          && (!p.syncMasterEventId || p.syncMasterEventId === liveMaster.id)
+          && (!p.syncSeriesId || [liveMaster.id, liveMaster.iCalUID, activeTaskId].includes(p.syncSeriesId));
+      };
+      if (activeTaskId && activeTaskId !== mapping.taskId) {
+        // A competing live series is never a fallback target for an
+        // unresolved historical mapping. Only positive completion evidence
+        // may classify it as retained history.
+        const zone = liveEvent.end?.date && !liveEvent.end.dateTime && calendar.getTimeZone
+          ? await calendar.getTimeZone() : liveEvent.start?.timeZone;
+        if (task?.id === mapping.taskId && task.project_id === inventoryProjectId
+          && !task.is_deleted && !task.due?.is_recurring && (task.is_completed || task.completed_at)
+          && liveEvent.id === event.id && liveEvent.status === "confirmed"
+          && liveEvent.recurringEventId === liveMaster.id && liveMaster.id === event.recurringEventId
+          && liveMaster.status === "confirmed" && !liveMaster.recurringEventId && liveMaster.recurrence?.length
+          && !originProfile && original && calendarEventHasElapsed(liveEvent, Date.now(), zone)
+          && startsMatch(liveEvent, task) && sharedMatches(liveEvent) && sharedMatches(liveMaster)) {
+          let activeTask: TodoistTask | undefined;
+          try { activeTask = await todoist.getTask(activeTaskId); }
+          catch (error) { if (!calendarEventGoneOnDirectRead(error)) throw error; }
+          const due = activeTask && (taskDateTime(activeTask) || activeTask.due?.date);
+          const effective = eventEffectiveStart(liveEvent);
+          const dueInstant = due ? occurrenceDueInstant(due, activeTask?.due?.timezone) : NaN;
+          const historicalInstant = effective ? occurrenceDueInstant(effective, liveEvent.start?.timeZone || zone) : NaN;
+          if (activeTask?.id === activeTaskId && activeTask.project_id === inventoryProjectId
+            && activeTask.due?.is_recurring && !activeTask.is_deleted && !activeTask.is_completed && !activeTask.completed_at
+            && Number.isFinite(dueInstant) && Number.isFinite(historicalInstant)
+            && dueInstant > historicalInstant) {
+            return this.state.audit(delivery.profile, "calendar_legacy_completed_occurrence_retained", {
+              eventId: liveEvent.id, masterEventId: liveMaster.id, taskId: task.id, activeTaskId,
+            });
+          }
+        }
+        return this.state.audit(delivery.profile, "calendar_task_link_ambiguous_conflict", {
+          eventId: event.id, taskId: mapping.taskId, ownerTaskId: activeTaskId,
+          reason: "historical_completion_or_lineage_unverified",
+        });
+      }
+      if (!task) mapping = undefined;
     }
     if (!task && linkedTaskId && linkedTaskId !== mappedTaskId) {
       try { task = await todoist.getTask(linkedTaskId, false); } catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
@@ -3475,6 +3570,99 @@ export class Synchronizer {
       taskId: task.id, oldMasterEventId: oldId, masterEventId: current.id, eventId: occurrence.id,
     });
     return true;
+  }
+
+  /** Missing-comment recovery is correlation-only. Without a baseline,
+   * neither provider may win a metadata or due disagreement by default. */
+  private async recoverUnmappedLinkedCalendarSeries(
+    profile: Profile, proof: CalendarEvent, observedTask: TodoistTask, calendar: GoogleCalendar,
+    todoist: Todoist, delivery: Delivery,
+  ): Promise<RecurrenceReconciliationOutcome> {
+    const decline = async (reason: string): Promise<RecurrenceReconciliationOutcome> => {
+      await this.state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
+        taskId: observedTask.id, masterEventId: proof.id, reason,
+      });
+      return "blocked";
+    };
+    if (!proof.etag || typeof calendar.listLinkedEventsByTodoistTaskId !== "function"
+      || typeof calendar.listInstancesInWindow !== "function") return decline("native_recovery_evidence_unavailable");
+    const [task, aliases] = await Promise.all([
+      todoist.getTask(observedTask.id), calendar.listLinkedEventsByTodoistTaskId(observedTask.id),
+    ]);
+    let master: CalendarEvent | undefined;
+    try { master = await resolveLiveRecurringCalendarAlias(task.id, aliases, profile, id => calendar.getEvent(id)); }
+    catch (error) { if (error instanceof AmbiguousCalendarLinkError) return decline("native_recovery_alias_conflict"); throw error; }
+    if (!master || master.id !== proof.id || master.etag !== proof.etag
+      || master.status !== "confirmed" || !master.recurrence?.length || master.recurringEventId
+      || !sameCalendarDeltaTaskEvidence(observedTask, task)
+      || task.project_id !== profiles[profile].todoistProjectId
+      || !task.due?.is_recurring || task.is_completed || task.completed_at || task.is_deleted)
+      return decline("native_recovery_provider_changed");
+    for (const other of (Object.keys(profiles) as Profile[]).filter(p => p !== profile)) {
+      const otherCalendar = (await this.clients(other)).calendar;
+      if (typeof otherCalendar.listLinkedEventsByTodoistTaskId !== "function"
+        || (await otherCalendar.listLinkedEventsByTodoistTaskId(task.id)).length)
+        return decline("native_recovery_cross_profile_identity_unverified");
+    }
+    const shared = master.extendedProperties?.shared || {};
+    const calendarProgress = shared.syncProgressVersion === "1"
+      || (shared.syncSeriesId !== task.id && !shared.todoistRecurrence);
+    const seriesId = shared.syncSeriesId || (calendarProgress ? master.iCalUID || master.id : task.id);
+    const due = taskDateTime(task) || task.due?.date;
+    const instances = await listBoundedRecurrenceInstances(calendar, master.id, due);
+    const matches = instances.filter(e => e.status === "confirmed" && e.recurringEventId === master!.id && startsMatch(e, task));
+    if (matches.length !== 1) return decline("native_recovery_outstanding_occurrence_unverified");
+    const active = await calendar.getEvent(matches[0].id);
+    const p = active.extendedProperties?.shared || {};
+    const original = recurrenceOriginalStart(active), effective = eventEffectiveStart(active);
+    if (!active.etag || active.etag !== matches[0].etag || active.status !== "confirmed"
+      || active.recurringEventId !== master.id || !original || !effective || !startsMatch(active, task)
+      || [p.taskId, p.syncTaskId].some(id => id && id !== task.id)
+      || p.syncProfile && p.syncProfile !== profile
+      || p.syncCalendarId && p.syncCalendarId !== profiles[profile].calendarId
+      || p.syncMasterEventId && p.syncMasterEventId !== master.id
+      || p.syncSeriesId && p.syncSeriesId !== seriesId
+      || shared.syncCompletedThrough && compareLogicalStarts(original, shared.syncCompletedThrough) <= 0
+      || normalizedText(master.summary) !== normalizedText(task.content)
+      || normalizedDescription(master.description) !== normalizedDescription(task.description)
+      || !candidateTextMatches(active, task)) return decline("native_recovery_due_or_metadata_authority_unverified");
+    const zone = await this.verifiedCalendarRecurrenceTimeZone(profile, calendar, todoist, master, {
+      seriesId, masterEventId: master.id, taskId: task.id,
+    });
+    const rule = zone && await verifiedCalendarOwnedRecurrence(master, instances, zone,
+      calendar.listExplicitSeriesExceptions?.bind(calendar));
+    if (!rule || !matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, rule, zone!))
+      return decline("native_recovery_rule_unverified");
+    const claims = await this.providerMappingsForCalendarIdentity(profile, [master.id, active.id], todoist);
+    const byTask = await this.providerMappingByTaskAnyProfile(task.id);
+    const sameLegacy = (m: Mapping) => m.profile === profile && m.taskId === task.id
+      && (!m.projectId || m.projectId === task.project_id)
+      && (!m.calendarId || m.calendarId === profiles[profile].calendarId)
+      && m.masterEventId === master!.id && m.seriesId === seriesId
+      && (m.eventId === master!.id || m.eventId === active.id)
+      && m.activeInstanceId === active.id
+      && Boolean(m.originalStart && sameOccurrenceStart(m.originalStart, original))
+      && Boolean(m.activeEffectiveStart && sameOccurrenceStart(m.activeEffectiveStart, effective))
+      && (!m.completedThroughOriginalStart || compareLogicalStarts(original, m.completedThroughOriginalStart) > 0)
+      && !m.projectCommentId;
+    if (claims.some(m => !sameLegacy(m)) || byTask && !sameLegacy(byTask))
+      return decline("native_recovery_competing_mapping");
+    if (await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id }, true)
+      || await this.state.syncBlocked(profile, { taskId: task.id, eventId: active.id }, true)
+      || !modeAllowsMutations(delivery, await this.state.mutationAllowed(profile))) return decline("native_recovery_control_blocked");
+    if (await this.getCompletedProjection(profile, active.id)) return decline("native_recovery_completed_occurrence");
+    await this.persistProviderMapping({
+      profile, taskId: task.id, projectId: task.project_id, eventId: calendarProgress ? active.id : master.id, seriesId,
+      masterEventId: master.id, activeInstanceId: active.id, originalStart: original, activeEffectiveStart: effective,
+      ...(calendarProgress ? { calendarProgressVersion: 1 as const } : {}),
+      completedThroughOriginalStart: shared.syncCompletedThrough,
+      updatedAt: new Date().toISOString(),
+    }, todoist, { masterEtag: master.etag!, task, occurrence: active });
+    await this.state.recordMutation(profile);
+    await this.state.audit(profile, "calendar_recurrence_active_occurrence_mapping_repaired", {
+      taskId: task.id, masterEventId: master.id, eventId: active.id,
+    });
+    return "repaired";
   }
 
   private async applyCalendarSeries(delivery: Delivery, master: CalendarEvent, todoist: Todoist): Promise<RecurrenceReconciliationOutcome> {
@@ -5305,7 +5493,20 @@ export class Synchronizer {
       }
     }
     if (!mapping && !pendingAnnualRecovery) {
-      const linkedEvent = nativeDeleteAlias || await calendar.findByTodoistTaskId(task.id);
+      const linkedEvent = nativeDeleteAlias || await calendar.findByTodoistTaskId(task.id,
+        lifecycle.action === "upsert" && task.due?.is_recurring ? delivery.profile : undefined);
+      // A linked live series with no project comment belongs to the native
+      // recurrence recovery path, never the ordinary one-off writer.
+      if (lifecycle.action === "upsert" && task.due?.is_recurring
+        && linkedEvent?.status === "confirmed" && linkedEvent.recurrence?.length
+        && !linkedEvent.recurringEventId && linkedEvent.extendedProperties?.shared?.taskId === task.id
+        && (linkedEvent.extendedProperties.shared.syncProgressVersion === "1"
+          || linkedEvent.extendedProperties.shared.syncSeriesId !== task.id
+            && !linkedEvent.extendedProperties.shared.todoistRecurrence
+            && linkedEvent.extendedProperties.shared.todoistPhaseBVersion !== "1")) {
+        await this.recoverUnmappedLinkedCalendarSeries(delivery.profile, linkedEvent, task, calendar, todoist, delivery);
+        return;
+      }
       const retainedLinkedEvent = linkedEvent
         ? await this.getCompletedProjection(delivery.profile, linkedEvent.id)
         : undefined;
@@ -5396,6 +5597,12 @@ export class Synchronizer {
     }
     if (!existingEvent && !cancelledCalendarLink && !pendingAnnualRecovery) {
       const linkedEvent = await calendar.findByTodoistTaskId(task.id);
+      if (lifecycle.action === "upsert" && task.due?.is_recurring
+        && linkedEvent?.recurrence?.length && !linkedEvent.recurringEventId) {
+        return this.state.audit(delivery.profile, "calendar_recurrence_provider_correlation_ambiguous", {
+          taskId: task.id, masterEventId: linkedEvent.id, reason: "stale_mapping_requires_native_recovery",
+        });
+      }
       if (linkedEvent?.status === "cancelled") {
         if (!readdingDue) {
           return this.state.audit(delivery.profile, "todoist_update_suppressed_cancelled_calendar", { taskId: task.id, event: payload.event_name });

@@ -261,6 +261,54 @@ export function selectLinkedCalendarEvent(taskId: string, candidates: CalendarEv
   return distinct[0];
 }
 
+/** Read-only lineage resolution for live recurring task upserts. Ordinary
+ * standalone and deletion lookups retain the strict unique-ID selector. */
+export async function resolveLiveRecurringCalendarAlias(
+  taskId: string, candidates: CalendarEvent[], profile: Profile,
+  getEvent: (id: string) => Promise<CalendarEvent>,
+): Promise<CalendarEvent | undefined> {
+  const distinct = [...new Map(candidates.map(event => [event.id, event])).values()];
+  if (!distinct.length || distinct.length === 1 && !distinct[0].recurringEventId
+    && (!distinct[0].recurrence?.length || distinct[0].status === "cancelled"))
+    return selectLinkedCalendarEvent(taskId, distinct);
+  const reject = (): never => { throw new AmbiguousCalendarLinkError(taskId, distinct); };
+  const parents = new Set(distinct.map(event => event.recurringEventId
+    || (event.recurrence?.length ? event.id : undefined)).filter(Boolean));
+  if (parents.size !== 1) return reject();
+  const masterId = [...parents][0]!;
+  if (distinct.some(event => event.id === masterId
+    ? Boolean(event.recurringEventId) || event.status !== "confirmed" || !event.recurrence?.length
+    : event.recurringEventId !== masterId || !["confirmed", "cancelled"].includes(event.status || "")
+      || !event.originalStartTime?.date && !event.originalStartTime?.dateTime)) return reject();
+  let master: CalendarEvent;
+  try { master = await getEvent(masterId); }
+  catch (error) {
+    if ([404, 410].includes(Number((error as {status?: number}).status))) return reject();
+    throw error;
+  }
+  if (master.id !== masterId || master.recurringEventId || master.status !== "confirmed"
+    || !master.recurrence?.length || !master.etag) return reject();
+  const listedMaster = distinct.find(event => event.id === masterId);
+  if (listedMaster && (!listedMaster.etag || listedMaster.etag !== master.etag)) return reject();
+  const compatible = (event: CalendarEvent): boolean => {
+    const shared = event.extendedProperties?.shared || {};
+    return shared.taskId === taskId
+      && (!shared.syncTaskId || shared.syncTaskId === taskId)
+      && (!shared.syncProfile || shared.syncProfile === profile)
+      && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+      && (!shared.syncSchemaVersion || shared.syncSchemaVersion === "2")
+      && (!shared.syncMasterEventId || shared.syncMasterEventId === masterId)
+      && (!shared.syncEventId || shared.syncEventId === masterId || shared.syncEventId === event.id)
+      && (!shared.syncSeriesId || [masterId, taskId, master.iCalUID].includes(shared.syncSeriesId))
+      && (!event.iCalUID || !master.iCalUID || event.iCalUID === master.iCalUID)
+      && shared.syncHistoryOnly !== "true" && !shared.syncHistorySuccessorId;
+  };
+  if (!compatible(master) || distinct.some(event => !compatible(event))) return reject();
+  const seriesIds = new Set([master, ...distinct].map(event => event.extendedProperties?.shared?.syncSeriesId).filter(Boolean));
+  if (seriesIds.size > 1) return reject();
+  return master;
+}
+
 /** Deletion-only exception to strict alias selection. A cancelled occurrence
  * is not an independent projection if its provider-native parent is proven
  * cancelled too. Never use this exception for ordinary upserts. */
@@ -625,9 +673,13 @@ export class GoogleCalendar {
     throw new Error("Calendar full inventory exceeded the page limit");
   }
 
-  async findByTodoistTaskId(taskId: string): Promise<CalendarEvent | undefined> {
-    // Existing sync uses an exact UNIQUE candidate, never the first result.
-    return selectLinkedCalendarEvent(taskId, await this.listLinkedEventsByTodoistTaskId(taskId));
+  async findByTodoistTaskId(taskId: string, liveRecurringProfile?: Profile): Promise<CalendarEvent | undefined> {
+    const candidates = await this.listLinkedEventsByTodoistTaskId(taskId);
+    // Opt in only for ordinary upserts of an independently verified live
+    // recurring task. Destructive paths must keep strict alias selection.
+    return liveRecurringProfile && profiles[liveRecurringProfile].calendarId === this.calendarId
+      ? resolveLiveRecurringCalendarAlias(taskId, candidates, liveRecurringProfile, id => this.getEvent(id))
+      : selectLinkedCalendarEvent(taskId, candidates);
   }
 
   /**

@@ -1206,7 +1206,7 @@ export class SnapshotReconciler {
     let existing: CalendarEvent | undefined;
     let discoveredCandidate: Awaited<ReturnType<typeof discoverCompatibleCalendarCandidates>>[number] | undefined;
     try {
-      existing = await clients.calendar.findByTodoistTaskId(task.id);
+      existing = await clients.calendar.findByTodoistTaskId(task.id, task.due?.is_recurring ? profile : undefined);
     } catch (error) {
       if (!(error instanceof AmbiguousCalendarLinkError)) throw error;
       await this.state.audit(profile, "todoist_snapshot_reconcile_unmapped_ambiguous", {
@@ -1214,6 +1214,17 @@ export class SnapshotReconciler {
         candidateEventIds: error.eventIds,
       });
       return "conflict";
+    }
+    // A native linked series is reconciled by the recurrence pass. Never
+    // compare its historical DTSTART to today's outstanding Todoist due
+    // or run the standalone baseline/repair path on the series master.
+    if (task.due?.is_recurring && existing?.status === "confirmed"
+      && existing.recurrence?.length && !existing.recurringEventId
+      && existing.extendedProperties?.shared?.taskId === task.id) {
+      await this.state.audit(profile, "todoist_snapshot_recurring_series_deferred_to_native_reconciliation", {
+        taskId: task.id, masterEventId: existing.id,
+      });
+      return "blocked";
     }
     if (!existing && typeof clients.calendar.listDelta === "function") {
       const inventory = calendarInventory || (await clients.calendar.listDelta()).items;

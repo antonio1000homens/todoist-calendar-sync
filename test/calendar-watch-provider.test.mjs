@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { GoogleCalendar } from "../dist/providers.js";
+import { GoogleCalendar, resolveLiveRecurringCalendarAlias, selectLinkedCalendarEvent, AmbiguousCalendarLinkError } from "../dist/providers.js";
 import { CalendarCorrelationConflictError } from "../dist/reconciliation-diagnostics.js";
 
 function isGoogleOAuthUrl(value) {
@@ -301,4 +301,44 @@ test("legacy shared-property cleanup converges with Google PATCH merge semantics
     await calendar.ensureTaskCorrelation("event-1", "task-1");
     assert.equal(patches.length, 1, "second delivery must not write another Calendar echo");
   } finally { globalThis.fetch = originalFetch; }
+});
+
+
+test("live recurring lookup collapses one proven series with moved and cancelled historical instances", async () => {
+  const taskId = "live-task", masterId = "retro-master";
+  const shared = { taskId, syncTaskId: taskId, syncProfile: "work", syncMasterEventId: masterId, syncSeriesId: "retro-series@example.test" };
+  const master = { id: masterId, status: "confirmed", etag: "master-v1", iCalUID: shared.syncSeriesId,
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4"], start: { dateTime: "2026-04-23T09:00:00Z" },
+    extendedProperties: { shared } };
+  const occurrence = (id, original, effective, status) => ({ id, recurringEventId: masterId, status,
+    iCalUID: master.iCalUID, originalStartTime: { dateTime: original }, start: { dateTime: effective },
+    extendedProperties: { shared: { ...shared } } });
+  const moved = occurrence("moved", "2026-04-23T09:00:00Z", "2026-04-29T09:30:00Z", "confirmed");
+  const cancelled = occurrence("cancelled", "2026-08-13T09:00:00Z", "2026-08-13T09:00:00Z", "cancelled");
+  const historical = occurrence("historical", "2026-10-08T09:00:00Z", "2026-10-08T09:00:00Z", "confirmed");
+  const candidates = [cancelled, moved, master, historical];
+  const before = structuredClone(candidates);
+  const read = async id => { assert.equal(id, masterId); return structuredClone(master); };
+  assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, candidates, "work", read), master);
+  assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, [moved, historical, cancelled], "work", read), master);
+  assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, [master], "work", read), master);
+  assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, [moved], "work", read), master);
+  assert.deepEqual(candidates, before);
+  assert.throws(() => selectLinkedCalendarEvent(taskId, candidates), AmbiguousCalendarLinkError, "deletion lookup remains strict");
+  for (const [label, altered, reader] of [
+    ["singleton foreign profile", [{ ...master, extendedProperties: { shared: { ...shared, syncProfile: "home" } } }], read],
+    ["singleton missing parent", [moved], async () => { throw Object.assign(new Error("missing"), { status: 404 }); }],
+    ["independent master", [...candidates, { ...master, id: "other-master" }], read],
+    ["standalone", [...candidates, { id: "standalone", status: "confirmed", extendedProperties: { shared } }], read],
+    ["foreign parent", [master, { ...moved, recurringEventId: "other-parent" }, historical], read],
+    ["conflicting task", [master, { ...moved, extendedProperties: { shared: { ...shared, syncTaskId: "different-task" } } }], read],
+    ["conflicting profile", [master, { ...moved, extendedProperties: { shared: { ...shared, syncProfile: "home" } } }], read],
+    ["conflicting series", [master, { ...moved, extendedProperties: { shared: { ...shared, syncSeriesId: taskId } } }], read],
+    ["missing original occurrence", [master, { ...moved, originalStartTime: undefined }], read],
+    ["missing parent", candidates, async () => { throw Object.assign(new Error("missing"), { status: 404 }); }],
+    ["cancelled parent", candidates, async () => ({ ...master, status: "cancelled" })],
+    ["concurrent change", candidates, async () => ({ ...master, etag: "master-v2" })],
+  ]) {
+    await assert.rejects(resolveLiveRecurringCalendarAlias(taskId, altered, "work", reader), AmbiguousCalendarLinkError, label);
+  }
 });
