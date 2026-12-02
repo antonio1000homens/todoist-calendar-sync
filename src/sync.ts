@@ -259,12 +259,44 @@ export function selectNativeOutstandingSuccessor(
   const exact = instances.filter(instance => instance.recurringEventId === mapping.masterEventId
     && instance.status === "confirmed" && Boolean(instance.originalStartTime)
     && startsMatch(instance, task));
-  if (exact.length !== 1) return undefined;
-  const candidate = exact[0];
-  const original = recurrenceOriginalStart(candidate);
-  if (!original || candidate.id === mapping.activeInstanceId
-    || compareLogicalStarts(original, mapping.originalStart) <= 0) return undefined;
-  return candidate;
+  if (exact.length === 1) {
+    const candidate = exact[0];
+    const original = recurrenceOriginalStart(candidate);
+    if (!original || candidate.id === mapping.activeInstanceId
+      || compareLogicalStarts(original, mapping.originalStart) <= 0) return undefined;
+    return candidate;
+  }
+  if (exact.length > 1 || !taskDueMatchesMappedOriginalButNotEffective(task, mapping)) return undefined;
+
+  // A moved exception can leave Todoist's native recurrence pointing at the
+  // exception's original slot after its effective date has passed. In that
+  // case the due equals the mapped occurrence's original start, while the
+  // next real Calendar instance is later. Accept only the unique earliest
+  // confirmed, unmoved instance after that original slot.
+  const successors = instances.filter(instance => {
+    const original = recurrenceOriginalStart(instance);
+    return instance.recurringEventId === mapping.masterEventId && instance.status === "confirmed"
+      && Boolean(original) && instance.id !== mapping.activeInstanceId
+      && compareLogicalStarts(original!, mapping.originalStart!) > 0
+      && sameOccurrenceStart(original, eventEffectiveStart(instance));
+  });
+  if (!successors.length) return undefined;
+  const firstStart = successors.reduce((first, event) => {
+    const start = recurrenceOriginalStart(event)!;
+    return compareLogicalStarts(start, first) < 0 ? start : first;
+  }, recurrenceOriginalStart(successors[0])!);
+  const first = successors.filter(event => sameOccurrenceStart(recurrenceOriginalStart(event), firstStart));
+  return first.length === 1 ? first[0] : undefined;
+}
+
+function taskDueMatchesMappedOriginalButNotEffective(task: TodoistTask, mapping: Mapping): boolean {
+  const due = taskDateTime(task) || task.due?.date;
+  if (!due || !mapping.originalStart || !mapping.activeEffectiveStart) return false;
+  const zone = task.due?.timezone;
+  const dueMs = occurrenceDueInstant(due, zone);
+  const originalMs = occurrenceDueInstant(mapping.originalStart, zone);
+  const effectiveMs = occurrenceDueInstant(mapping.activeEffectiveStart, zone);
+  return Number.isFinite(dueMs) && dueMs === originalMs && dueMs !== effectiveMs;
 }
 
 /** Resolve timing using the exact occurrence's last synchronized effective start. */
@@ -1029,7 +1061,8 @@ export class Synchronizer {
         || (active || event).id !== guard.occurrence.id
         || (active || event).etag !== guard.occurrence.etag
         || (active || event).status !== "confirmed"
-        || !startsMatch(active || event, baselineTask))) {
+        || (!startsMatch(active || event, baselineTask)
+          && !taskDueMatchesMappedOriginalButNotEffective(baselineTask, guard.previous)))) {
         throw new SafeProviderReplayError("Native outstanding occurrence changed before correlation write");
       }
       next = { ...next, syncBaseline: providerSyncBaseline(baselineTask, active || event, master || event) };
@@ -1281,9 +1314,9 @@ export class Synchronizer {
 
   /**
    * Rebind a verified provider series to Todoist's live outstanding due.
-   * No completion history, task mutation or Calendar schedule mutation.
-   * A changed rule, moved/cancelled or ambiguous date remains on the existing
-   * guarded reconciliation path; never guess which occurrence was completed.
+   * If a moved exception leaves Todoist on its phantom original slot, advance
+   * the same recurring task to the unique next active Calendar occurrence.
+   * Never create completion history or mutate the Calendar schedule.
    */
   private async reconcileNativeOutstandingSuccessor(
     profile: Profile, task: TodoistTask, master: CalendarEvent, previous: CalendarEvent,
@@ -1324,8 +1357,9 @@ export class Synchronizer {
     const dueMs = occurrenceDueInstant(due, master.start?.timeZone || task.due.timezone);
     if (!Number.isFinite(dueMs)) return false;
     const day = 86_400_000;
+    const phantomDue = taskDueMatchesMappedOriginalButNotEffective(task, mapping);
     const candidates = await calendar.listInstancesInWindow(master.id,
-      new Date(dueMs - day).toISOString(), new Date(dueMs + day).toISOString());
+      new Date(dueMs - day).toISOString(), new Date(dueMs + (phantomDue ? 366 : 1) * day).toISOString());
     const next = selectNativeOutstandingSuccessor(candidates, task, mapping);
     if (!next || !next.etag || !sameOccurrenceStart(recurrenceOriginalStart(next), eventEffectiveStart(next))
       || normalizedText(task.content) !== normalizedText(next.summary)
@@ -1353,12 +1387,25 @@ export class Synchronizer {
       || liveNext.id !== next.id || liveNext.etag !== next.etag || liveNext.recurringEventId !== master.id || liveNext.status !== "confirmed"
       || !sameOccurrenceStart(recurrenceOriginalStart(liveNext), recurrenceOriginalStart(next))
       || !sameOccurrenceStart(eventEffectiveStart(liveNext), eventEffectiveStart(next))
-      || !startsMatch(liveNext, liveTask)
+      || (!taskDueMatchesMappedOriginalButNotEffective(liveTask, mapping) && !startsMatch(liveNext, liveTask))
       || normalizedText(liveTask.content) !== normalizedText(liveNext.summary)
       || normalizedDescription(liveTask.description) !== normalizedDescription(liveNext.description)
       || liveMapping?.activeInstanceId !== mapping.activeInstanceId
       || liveMapping?.mappingRevision !== mapping.mappingRevision || liveMapping?.updatedAt !== mapping.updatedAt) {
       return false;
+    }
+    let taskForMapping = liveTask;
+    if (phantomDue) {
+      taskForMapping = await todoist.updateRecurringOccurrence(liveTask, toTodoistTask(liveNext));
+      if (taskForMapping.id !== liveTask.id || taskForMapping.project_id !== liveTask.project_id
+        || taskForMapping.is_deleted || taskForMapping.is_completed || taskForMapping.completed_at
+        || !taskForMapping.due?.is_recurring || taskForMapping.due.string !== liveTask.due?.string
+        || !startsMatch(liveNext, taskForMapping)
+        || normalizedText(taskForMapping.content) !== normalizedText(liveNext.summary)
+        || normalizedDescription(taskForMapping.description) !== normalizedDescription(liveNext.description)
+        || !todoistMatchesCalendarCadence(taskForMapping, master)) {
+        throw new SafeProviderReplayError("Todoist did not retain the verified native successor due");
+      }
     }
     const persisted = await this.persistProviderMapping({
       ...mapping,
@@ -1367,7 +1414,7 @@ export class Synchronizer {
       originalStart: recurrenceOriginalStart(liveNext),
       activeEffectiveStart: eventEffectiveStart(liveNext),
       updatedAt: new Date().toISOString(),
-    }, todoist, { masterEtag: master.etag, task: liveTask, occurrence: liveNext, previous: mapping });
+    }, todoist, { masterEtag: master.etag, task: taskForMapping, occurrence: liveNext, previous: mapping });
     const [finalMaster, finalNext, finalTask, finalComments] = await Promise.all([
       calendar.getEvent(master.id), calendar.getEvent(liveNext.id), todoist.getTask(task.id),
       todoist.listProjectComments(mapping.projectId!, true),
@@ -1384,7 +1431,7 @@ export class Synchronizer {
       || finalNext.id !== liveNext.id || finalNext.recurringEventId !== master.id
       || schedule(finalNext) !== schedule(liveNext)
       || !sameOccurrenceStart(recurrenceOriginalStart(finalNext), recurrenceOriginalStart(liveNext))
-      || !sameCalendarDeltaTaskEvidence(liveTask, finalTask)
+      || !sameCalendarDeltaTaskEvidence(taskForMapping, finalTask)
       || !finalMapping || finalMapping.taskId !== task.id || finalMapping.masterEventId !== master.id
       || finalMapping.seriesId !== mapping.seriesId || finalMapping.eventId !== persisted.eventId
       || finalMapping.activeInstanceId !== liveNext.id
