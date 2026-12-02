@@ -5369,6 +5369,7 @@ export class Synchronizer {
         && linkedEvent?.status === "confirmed" && linkedEvent.recurrence?.length
         && !linkedEvent.recurringEventId && linkedEvent.extendedProperties?.shared?.taskId === task.id
         && linkedEvent.extendedProperties.shared.syncSeriesId !== task.id
+        && !linkedEvent.extendedProperties.shared.todoistRecurrence
         && linkedEvent.extendedProperties.shared.todoistPhaseBVersion !== "1") {
         await this.applyCalendarSeries(delivery, linkedEvent, todoist);
         return;
