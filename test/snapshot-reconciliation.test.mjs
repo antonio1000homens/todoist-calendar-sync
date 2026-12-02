@@ -3,6 +3,7 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
+import { Todoist } from "../dist/providers.js";
 
 const HOME = profiles.home.todoistProjectId;
 const WORK = profiles.work.todoistProjectId;
@@ -287,6 +288,27 @@ test("a missing baseline retains an exact Calendar projection when Todoist repor
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
   assert.equal(state.mapping.eventId, e.id);
+});
+
+test("v1 checked completion reaches reconciliation through the real exact-read adapter", async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const m = mapping();
+  const completedAt = new Date(Date.now() - 60_000).toISOString();
+  const raw = task({ checked: true, completed_at: completedAt, is_deleted: false });
+  const e = event();
+  globalThis.fetch = async url => {
+    assert.equal(url, "https://api.todoist.com/api/v1/tasks/task-1");
+    return Response.json(raw);
+  };
+  const state = new FakeState(m);
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: new Map([[e.id, e]]) });
+  const pair = await clients.factory("home");
+  pair.todoist = new Todoist("v1-reconciliation-test");
+  const reconciler = makeReconciler({ state, store: new FakeStore(m), clients });
+  assert.equal(await reconciler.reconcileMapping("home", m, undefined, pair), "completed_retained");
+  assert.equal(state.completedProjections.get(`home:${e.id}`).completedAt, completedAt);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
 });
 
 test("a fresh exact completed standalone pair retires its mapping after seven full days", async () => {

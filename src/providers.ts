@@ -1437,9 +1437,17 @@ export class Todoist {
       const pending = scope?.exactTasks.get(key);
       if (pending) return structuredClone(await pending);
     }
-    const loading = this.request<TodoistTask>(`/tasks/${encodeURIComponent(taskId)}`).then(task => {
+    const loading = this.request<TodoistTask & { checked?: unknown }>(`/tasks/${encodeURIComponent(taskId)}`).then(task => {
       if (!task || task.id !== taskId) throw new Error("Todoist task readback did not match the exact task ID");
-      return task;
+      // REST v1 calls this field `checked`; the synchronizer's internal model
+      // uses `is_completed`. A disagreement is unsafe to interpret as either
+      // an active task or a terminal completion.
+      if (task.checked !== undefined && typeof task.checked !== "boolean")
+        throw new Error("Todoist task readback has an invalid checked field");
+      if (typeof task.checked === "boolean" && task.is_completed !== undefined
+        && task.is_completed !== task.checked)
+        throw new Error("Todoist task readback has conflicting completion fields");
+      return typeof task.checked === "boolean" ? { ...task, is_completed: task.checked } : task;
     });
     if (scope) {
       scope.exactTasks.set(key, loading);

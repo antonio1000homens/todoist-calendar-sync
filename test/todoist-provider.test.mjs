@@ -2,6 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Todoist, withTodoistInventoryScope } from "../dist/providers.js";
 
+test("exact Todoist v1 reads normalize checked and preserve active-only 404", async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let response = { id: "task-1", content: "fixture", checked: false, completed_at: null, is_deleted: false };
+  globalThis.fetch = async url => {
+    assert.equal(url, "https://api.todoist.com/api/v1/tasks/task-1");
+    return response ? Response.json(response) : new Response("Not found", { status: 404 });
+  };
+  const todoist = new Todoist("v1-schema-test");
+  assert.equal((await todoist.getTask("task-1")).is_completed, false);
+  response = { ...response, checked: true, completed_at: "2026-09-17T08:08:17.598Z" };
+  assert.equal((await todoist.getTask("task-1")).is_completed, true);
+  response = { ...response, is_completed: false };
+  await assert.rejects(todoist.getTask("task-1"), /conflicting completion fields/);
+  response = null;
+  await assert.rejects(todoist.getTask("task-1"), { status: 404 });
+});
+
 test("Todoist completion rereads the exact task and issues one idempotent close command",async()=>{
   const originalFetch=globalThis.fetch,calls=[];
   globalThis.fetch=async(url,init={})=>{
