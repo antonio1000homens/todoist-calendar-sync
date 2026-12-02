@@ -244,6 +244,29 @@ function isMappedOccurrence(mapping: Mapping, event: CalendarEvent): boolean {
     && event.status === "confirmed" && sameOccurrenceStart(recurrenceOriginalStart(event), mapping.originalStart);
 }
 
+/**
+ * Select the single confirmed successor matching Todoist's outstanding due.
+ * This is correlation only, not proof that an occurrence was completed.
+ * Do not use wall-clock time (an outstanding task may be overdue), or infer
+ * a successor from the calendar's next future date.
+ */
+export function selectNativeOutstandingSuccessor(
+  instances: CalendarEvent[], task: TodoistTask, mapping: Mapping,
+): CalendarEvent | undefined {
+  if (!task.due?.is_recurring || task.is_completed || task.is_deleted || task.completed_at
+    || !mapping.masterEventId || !mapping.activeInstanceId || !mapping.originalStart
+    || mapping.taskId !== task.id) return undefined;
+  const exact = instances.filter(instance => instance.recurringEventId === mapping.masterEventId
+    && instance.status === "confirmed" && Boolean(instance.originalStartTime)
+    && startsMatch(instance, task));
+  if (exact.length !== 1) return undefined;
+  const candidate = exact[0];
+  const original = recurrenceOriginalStart(candidate);
+  if (!original || candidate.id === mapping.activeInstanceId
+    || compareLogicalStarts(original, mapping.originalStart) <= 0) return undefined;
+  return candidate;
+}
+
 /** Resolve timing using the exact occurrence's last synchronized effective start. */
 function occurrenceTimingWinner(mapping: Mapping, event: CalendarEvent, task: TodoistTask): "calendar" | "todoist" | undefined {
   if (!mapping.activeEffectiveStart || !isMappedOccurrence(mapping, event) || !taskHasDue(task)
@@ -1228,6 +1251,78 @@ export class Synchronizer {
     return latest;
   }
 
+  /**
+   * Rebind a verified provider series to Todoist's live outstanding due.
+   * No completion history, task mutation or Calendar schedule mutation.
+   * A changed rule, moved/cancelled or ambiguous date remains on the existing
+   * guarded reconciliation path; never guess which occurrence was completed.
+   */
+  private async reconcileNativeOutstandingSuccessor(
+    profile: Profile, task: TodoistTask, master: CalendarEvent, previous: CalendarEvent,
+    mapping: Mapping, calendar: GoogleCalendar, todoist: Todoist,
+  ): Promise<boolean> {
+    const shared = master.extendedProperties?.shared;
+    const due = taskDateTime(task) || task.due?.date;
+    if (!due || !task.due?.is_recurring || !mapping.activeEffectiveStart
+      || mapping.profile !== profile || mapping.projectId !== profiles[profile].todoistProjectId
+      || mapping.calendarId !== profiles[profile].calendarId || task.project_id !== mapping.projectId
+      || mapping.taskId !== task.id || mapping.masterEventId !== master.id
+      || shared?.taskId !== task.id || shared.syncTaskId !== task.id
+      || shared.syncProfile !== profile || shared.syncCalendarId !== mapping.calendarId
+      || shared.syncMasterEventId !== master.id || shared.syncActiveInstanceId !== mapping.activeInstanceId
+      || !isMappedOccurrence(mapping, previous)
+      || !sameOccurrenceStart(eventEffectiveStart(previous), mapping.activeEffectiveStart)
+      || !todoistMatchesCalendarCadence(task, master)
+      || typeof calendar.listInstancesInWindow !== "function") return false;
+    const dueMs = occurrenceDueInstant(due, master.start?.timeZone || task.due.timezone);
+    if (!Number.isFinite(dueMs)) return false;
+    const day = 86_400_000;
+    const candidates = await calendar.listInstancesInWindow(master.id,
+      new Date(dueMs - day).toISOString(), new Date(dueMs + day).toISOString());
+    const next = selectNativeOutstandingSuccessor(candidates, task, mapping);
+    if (!next || !sameOccurrenceStart(recurrenceOriginalStart(next), eventEffectiveStart(next))
+      || normalizedText(task.content) !== normalizedText(next.summary)
+      || normalizedDescription(task.description) !== normalizedDescription(next.description)) return false;
+    if (await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id })
+      || await this.state.syncBlocked(profile, { taskId: task.id, eventId: next.id })
+      || !await this.state.mutationAllowed(profile)) return false;
+    const [liveTask, liveMaster, liveNext, livePrevious, liveMapping] = await Promise.all([
+      todoist.getTask(task.id), calendar.getEvent(master.id), calendar.getEvent(next.id),
+      calendar.getEvent(previous.id), this.providerMappingByTask(profile, task.id, todoist),
+    ]);
+    if (!sameCalendarDeltaTaskEvidence(task, liveTask)
+      || liveMaster.updated !== master.updated || liveMaster.etag !== master.etag
+      || liveMaster.status !== "confirmed" || JSON.stringify(liveMaster.recurrence) !== JSON.stringify(master.recurrence)
+      || liveMaster.extendedProperties?.shared?.syncActiveInstanceId !== mapping.activeInstanceId
+      || liveMaster.extendedProperties?.shared?.taskId !== task.id
+      || !isMappedOccurrence(mapping, livePrevious)
+      || !sameOccurrenceStart(eventEffectiveStart(livePrevious), mapping.activeEffectiveStart)
+      || liveNext.id !== next.id || liveNext.recurringEventId !== master.id || liveNext.status !== "confirmed"
+      || !sameOccurrenceStart(recurrenceOriginalStart(liveNext), recurrenceOriginalStart(next))
+      || !sameOccurrenceStart(eventEffectiveStart(liveNext), eventEffectiveStart(next))
+      || !startsMatch(liveNext, liveTask)
+      || normalizedText(liveTask.content) !== normalizedText(liveNext.summary)
+      || normalizedDescription(liveTask.description) !== normalizedDescription(liveNext.description)
+      || liveMapping?.activeInstanceId !== mapping.activeInstanceId
+      || liveMapping?.mappingRevision !== mapping.mappingRevision || liveMapping?.updatedAt !== mapping.updatedAt) {
+      return false;
+    }
+    await this.persistProviderMapping({
+      ...mapping,
+      eventId: mapping.eventId === master.id ? master.id : liveNext.id,
+      activeInstanceId: liveNext.id,
+      originalStart: recurrenceOriginalStart(liveNext),
+      activeEffectiveStart: eventEffectiveStart(liveNext),
+      updatedAt: new Date().toISOString(),
+    }, todoist);
+    await this.state.recordMutation(profile);
+    await this.state.audit(profile, "native_outstanding_occurrence_correlated", {
+      taskId: task.id, masterEventId: master.id, eventId: liveNext.id,
+      previousInstanceId: previous.id,
+    });
+    return true;
+  }
+
   private async verifyTodoistSeriesPair(
     profile: Profile, taskId: string, masterEventId: string, calendar: GoogleCalendar, todoist: Todoist,
     previous: { taskUpdatedAt?: string; masterUpdated?: string; mapping?: Mapping } = {},
@@ -2044,6 +2139,20 @@ export class Synchronizer {
         }
         const changes = providerRecurrenceChanges(exactTask, master, exactMapping?.syncBaseline, exactMapping);
         if (changes && !changes.todoistChanged && !changes.calendarChanged) {
+          // Native Todoist recurrence can advance without a completion webhook.
+          // Reconcile only the exact current outstanding occurrence. Do not
+          // complete, rewrite or delete the former Calendar occurrence.
+          if (exactMapping?.activeInstanceId && mappedActive && !startsMatch(mappedActive, exactTask)) {
+            const advanced = await this.reconcileNativeOutstandingSuccessor(
+              profile, exactTask, master, mappedActive, exactMapping, calendar, todoist,
+            );
+            if (advanced) {
+              recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
+                taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
+              }));
+              continue;
+            }
+          }
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
           }));
