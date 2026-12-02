@@ -268,9 +268,12 @@ export async function resolveLiveRecurringCalendarAlias(
   getEvent: (id: string) => Promise<CalendarEvent>,
 ): Promise<CalendarEvent | undefined> {
   const distinct = [...new Map(candidates.map(event => [event.id, event])).values()];
-  if (distinct.length < 2) return selectLinkedCalendarEvent(taskId, distinct);
+  if (!distinct.length || distinct.length === 1 && !distinct[0].recurringEventId
+    && (!distinct[0].recurrence?.length || distinct[0].status === "cancelled"))
+    return selectLinkedCalendarEvent(taskId, distinct);
   const reject = (): never => { throw new AmbiguousCalendarLinkError(taskId, distinct); };
-  const parents = new Set(distinct.map(event => event.recurringEventId).filter(Boolean));
+  const parents = new Set(distinct.map(event => event.recurringEventId
+    || (event.recurrence?.length ? event.id : undefined)).filter(Boolean));
   if (parents.size !== 1) return reject();
   const masterId = [...parents][0]!;
   if (distinct.some(event => event.id === masterId
