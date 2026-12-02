@@ -397,13 +397,16 @@ export class GoogleCalendar {
 
   /** Ensure both provider directions can rediscover the exact task/master pair. */
   async ensureTaskCorrelation(eventId: string, taskId: string, expectedTaskId?: string,
-    mapping?: Partial<Mapping>): Promise<CalendarEvent> {
+    mapping?: Partial<Mapping>, expectedEtag?: string): Promise<CalendarEvent> {
     if (!exactProviderIdentifier(eventId) || !exactProviderIdentifier(taskId)
       || (expectedTaskId !== undefined && !exactProviderIdentifier(expectedTaskId))) {
       throw new Error("Calendar correlation requires exact event and task IDs");
     }
     const current = await this.getEvent(eventId);
     if (current?.id !== eventId) throw new Error("Calendar correlation readback did not match the exact event ID");
+    if (expectedEtag !== undefined && (!expectedEtag || current.etag !== expectedEtag)) {
+      throw Object.assign(new Error("Calendar master changed before guarded correlation"), { status: 412 });
+    }
     const shared = current.extendedProperties?.shared || {};
     const existingTaskId = exactProviderIdentifier(shared.taskId);
     if (shared.taskId !== undefined && !existingTaskId) {
