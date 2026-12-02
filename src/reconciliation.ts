@@ -408,7 +408,8 @@ export class SnapshotReconciler {
           continue;
         }
         const event = await this.currentEvent(clients.calendar, mapping.eventId);
-        if (event?.id !== mapping.eventId || event.status !== "confirmed") continue;
+        if (event?.id !== mapping.eventId || event.status !== "confirmed"
+          || event.extendedProperties?.shared?.taskId !== mapping.taskId) continue;
         await this.state.putCompletedCalendarProjection({ profile, taskId: mapping.taskId,
           eventId: mapping.eventId, completedAt: changed.completed_at });
         await this.state.audit(profile, "todoist_sync_completion_evidence_captured", {
@@ -1081,7 +1082,8 @@ export class SnapshotReconciler {
       return Boolean((!freshTask || freshTask.id === mapping.taskId && freshTask.is_completed === true
         && !freshTask.is_deleted && freshTask.due?.is_recurring !== true
         && freshTask.completed_at === completedAt && freshTask.project_id === expectedProjectId)
-        && freshEvent?.id === mapping.eventId && freshEvent.status === "confirmed");
+        && freshEvent?.id === mapping.eventId && freshEvent.status === "confirmed"
+        && freshEvent.extendedProperties?.shared?.taskId === mapping.taskId);
     };
     if (!await verifyLivePair()) return false;
     if (comment && comment.is_deleted !== true) {
@@ -1439,7 +1441,8 @@ export class SnapshotReconciler {
         && task.due?.is_recurring !== true && Number.isFinite(completedAtMs)
         && completedAtMs <= Date.now() && task.project_id === expectedProjectId
         && (!mapping.projectId || mapping.projectId === expectedProjectId)
-        && mapping.profile === profile && event?.id === mapping.eventId && event.status === "confirmed");
+        && mapping.profile === profile && event?.id === mapping.eventId && event.status === "confirmed"
+        && event.extendedProperties?.shared?.taskId === mapping.taskId);
       if (!verifiedCompletion) {
         if (task?.is_completed === false && typeof task.completed_at === "string"
           && !mapping.seriesId && !mapping.masterEventId && !mapping.recurrenceId) {
