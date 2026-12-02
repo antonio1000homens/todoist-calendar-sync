@@ -29,9 +29,9 @@ function normalizedRuleShape(semantic: NonNullable<ReturnType<typeof classifyTod
     semantic.count || null, semantic.until || null];
 }
 
-function semanticTodoistRecurrence(task: TodoistTask, seriesMaster?: CalendarEvent): unknown {
+function semanticTodoistRecurrence(task: TodoistTask, seriesMaster?: CalendarEvent, occurrenceStart?: string): unknown {
   if (!task.due?.is_recurring) return null;
-  const start = task.due.datetime || task.due.date;
+  const start = occurrenceStart || task.due.datetime || task.due.date;
   if (!start) return normalizedText(task.due.string) || null;
   const boundary = parseTodoistStartBoundary(task.due.string || "");
   if (boundary.invalid) return { invalidProjectionBoundary: normalizedText(task.due.string) };
@@ -54,14 +54,15 @@ function semanticTodoistRecurrence(task: TodoistTask, seriesMaster?: CalendarEve
     timeZone: parsed.timeZone || null };
 }
 
-function todoistMatchesCalendarCadence(task: TodoistTask, master: CalendarEvent): boolean {
+export function todoistMatchesCalendarCadence(task: TodoistTask, master: CalendarEvent, occurrenceStart?: string): boolean {
   if (!task.due?.is_recurring || !master.recurrence || master.recurrence.length !== 1) return false;
-  const due = task.due.datetime || task.due.date;
+  const due = occurrenceStart || task.due.datetime || task.due.date;
   const masterStart = master.start?.dateTime || master.start?.date;
   if (!due || !masterStart) return false;
   const boundary = parseTodoistStartBoundary(task.due.string || "");
-  if (boundary.invalid) return false;
-  const anchor = recurrenceCivilAnchor(due, master.start?.timeZone || task.due.timezone);
+  const calendarZone = master.start?.timeZone;
+  if (boundary.invalid || (occurrenceStart && calendarZone && task.due.timezone && task.due.timezone !== calendarZone)) return false;
+  const anchor = recurrenceCivilAnchor(due, calendarZone || task.due.timezone);
   const calendar = classifyCalendarRule(master.recurrence[0], {
     start: masterStart, timeZone: master.start?.timeZone || task.due.timezone,
   }).semantic;
@@ -93,6 +94,15 @@ function semanticCalendarRecurrence(master: CalendarEvent): unknown {
   return values.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 }
 
+export function sameTodoistOccurrenceCadence(
+  previous: TodoistTask, current: TodoistTask, master: CalendarEvent, originalStart: string,
+): boolean {
+  return Boolean(previous.due?.is_recurring && current.due?.is_recurring && previous.due.string
+    && (previous.due.timezone || null) === (current.due.timezone || null)
+    && hash(semanticTodoistRecurrence(previous, master, originalStart))
+      === hash(semanticTodoistRecurrence(current, master, originalStart)));
+}
+
 /** Hash only the minimal state needed to recognize provider edits and echoes. */
 export function providerSyncBaseline(
   task: TodoistTask,
@@ -110,7 +120,11 @@ export function providerSyncBaseline(
     dateTime: event.start.dateTime || null,
     timeZone: event.start.timeZone || null,
   } : null;
-  const recurrence = semanticTodoistRecurrence(task, seriesMaster);
+  // The current due may be a moved exception. Only an instance of this
+  // exact master supplies an immutable occurrence anchor.
+  const originalStart = event.recurringEventId === seriesMaster.id
+    ? event.originalStartTime?.dateTime || event.originalStartTime?.date : undefined;
+  const recurrence = semanticTodoistRecurrence(task, seriesMaster, originalStart);
   const calendarRecurrence = semanticCalendarRecurrence(seriesMaster);
   return {
     version: 2,
@@ -136,11 +150,12 @@ export function providerRecurrenceChanges(
   task: TodoistTask,
   master: CalendarEvent,
   baseline: ProviderSyncBaseline | undefined,
+  occurrence?: { originalStart?: string; activeEffectiveStart?: string },
 ): { todoistChanged: boolean; calendarChanged: boolean } | undefined {
   if (!baseline?.todoist.recurrence || !baseline.calendar.recurrence) return undefined;
   const todoistRule = baseline.version === 1
     ? task.due?.is_recurring ? normalizedText(task.due.string) || null : null
-    : semanticTodoistRecurrence(task, master);
+    : semanticTodoistRecurrence(task, master, occurrence?.originalStart);
   const calendarRule = baseline.version === 1
     ? master.recurrence?.length ? [...master.recurrence] : null
     : semanticCalendarRecurrence(master);
@@ -151,6 +166,9 @@ export function providerRecurrenceChanges(
   // If Calendar itself is unchanged and the current task proves that exact
   // canonical cadence, treat it as normalization and migrate on convergence.
   if (todoistChanged && !calendarChanged && baseline.version === 2
-    && todoistMatchesCalendarCadence(task, master)) todoistChanged = false;
+    && (todoistMatchesCalendarCadence(task, master, occurrence?.originalStart)
+      // Existing v2 comments hashed the effective due at the time of sync.
+      || Boolean(occurrence?.activeEffectiveStart && baseline.todoist.recurrence
+        === hash(semanticTodoistRecurrence(task, master, occurrence.activeEffectiveStart))))) todoistChanged = false;
   return { todoistChanged, calendarChanged };
 }

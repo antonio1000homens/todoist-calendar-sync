@@ -16,6 +16,7 @@ import {
   calendarOwnedRecurringTaskReadback,
   matchesCalendarOwnedRecurringTask,
   matchesCalendarOwnedRecurringRule,
+  matchesCalendarOwnedRecurringRuleAtOccurrence,
   calendarOwnedTodoistRecurrence,
   verifiedCalendarOwnedRecurrence,
   finiteWeeklyCalendarRuleCandidate,
@@ -710,10 +711,13 @@ export async function reconcileUnmappedCalendar(
         // Native recurrence belongs to this exact link, including after
         // Todoist itself advanced its due. Reconcile metadata and persist a
         // durable baseline, not just the recurrence rule.
-        if (!matchesCalendarOwnedRecurringRule(currentTask, recurrence, seriesTimeZone)) {
+        const matchesRuleAtActive = existingMapping.activeInstanceId === active.id
+          && originalStart(active) === existingMapping.originalStart && startsMatch(active, currentTask)
+          && matchesCalendarOwnedRecurringRuleAtOccurrence(currentTask, active, recurrence, seriesTimeZone);
+        if (!matchesRuleAtActive && !matchesCalendarOwnedRecurringRule(currentTask, recurrence, seriesTimeZone)) {
           const baseline = existingMapping.syncBaseline;
           const observed = providerSyncBaseline(currentTask, active, master);
-          const recurrenceChanges = providerRecurrenceChanges(currentTask, master, baseline);
+          const recurrenceChanges = providerRecurrenceChanges(currentTask, master, baseline, existingMapping);
           const authority = calendarRecurrenceRepairAuthority(existingMapping, currentTask, master);
           const competing = recurringTaskIdentityCandidates(active, tasks).filter(id => id !== currentTask.id);
           if (!baseline?.todoist.due || !baseline.todoist.recurrence || !recurrenceChanges
@@ -734,7 +738,7 @@ export async function reconcileUnmappedCalendar(
           if (!await canMutate(master.id, currentTask.id)) return;
           const liveTask = await pair.todoist.getTask(currentTask.id);
           const liveObserved = providerSyncBaseline(liveTask, active, master);
-          const liveRecurrenceChanges = providerRecurrenceChanges(liveTask, master, baseline);
+          const liveRecurrenceChanges = providerRecurrenceChanges(liveTask, master, baseline, existingMapping);
           if (liveTask.updated_at !== currentTask.updated_at
             || liveObserved.todoist.due !== observed.todoist.due
             || !liveRecurrenceChanges || liveRecurrenceChanges.todoistChanged) {
