@@ -132,6 +132,12 @@ npm ci
 npm test
 ```
 
+`npm test` runs the routine core regression suite. Operator and audit workflows
+are available separately with `npm run test:operator`; `npm run test:all` runs
+both suites. CI selects the operator suite for changes to its audit scripts or
+tests, and `workflow_dispatch` runs the complete suite. Retained operator tests
+are not deleted or hidden from local runs.
+
 Validate/build the SAM application:
 
 ```bash
@@ -154,6 +160,7 @@ Pull-request CI requires no AWS credentials and no production secrets. It perfor
 ```text
 npm ci
 npm test
+node scripts/run-tests.mjs operator # when operator/audit checks are selected
 scripts/check-public-source.sh
 sam validate --lint
 sam build

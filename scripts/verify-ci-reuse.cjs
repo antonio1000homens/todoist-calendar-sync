@@ -4,15 +4,16 @@ const { execFileSync } = require('node:child_process');
 const SHA = /^[a-f0-9]{40}$/;
 const proofPattern = /^CI proof v1 pr=(\d+) base=([a-f0-9]{40}) head=([a-f0-9]{40}) commit=([a-f0-9]{40}) tree=([a-f0-9]{40}) attempt=(\d+)$/;
 const refuse = reason => ({ reusable: false, reason });
-const policyPath = /^(\.github\/|scripts\/select-ci-checks\.mjs$|scripts\/verify-ci-reuse\.cjs$|scripts\/check-public-source\.sh$|package(-lock)?\.json$|\.npmrc$|\.nvmrc$|\.node-version$|tsconfig.*\.json$|template\.yaml$|samconfig\.toml$|infrastructure\/)/;
+const policyPath = /^(\.github\/|scripts\/(select-ci-checks\.mjs|run-tests\.mjs|verify-ci-reuse\.cjs|ci-test-suites\.mjs)$|scripts\/check-public-source\.sh$|package(-lock)?\.json$|\.npmrc$|\.nvmrc$|\.node-version$|tsconfig.*\.json$|template\.yaml$|samconfig\.toml$|infrastructure\/)/;
 
 function requiredSteps(selection) {
-  const { full, unit, worker, sam, public: publicCheck, e2e } = selection;
-  if (![full, unit, worker, sam, publicCheck, e2e].every(v => typeof v === 'boolean') || (full && !unit)) return null;
+  const { full, unit, operator, worker, sam, public: publicCheck, e2e } = selection;
+  if (![full, unit, operator, worker, sam, publicCheck, e2e].every(v => typeof v === 'boolean') || (full && !unit)) return null;
   const names = ['Record checked-out source', 'Select checks for changed files', 'Stable CI result'];
-  if (unit || worker || sam) names.push('Set up Node', 'Install dependencies');
+  if (unit || operator || worker || sam) names.push('Set up Node', 'Install dependencies');
   if (full) names.push('Build and test');
   else if (unit) names.push('Build and run changed tests');
+  if (operator) names.push('Run operator and audit tests');
   if (worker) names.push('Test Calendar Cloudflare Worker');
   if (sam) names.push('Set up SAM', 'Validate SAM template', 'Build SAM application');
   if (publicCheck) names.push('Check public-source boundary');
@@ -75,10 +76,10 @@ async function verifyReuse({ github, context, env, git = (...args) => execFileSy
   if (git('rev-parse', 'HEAD') !== current || git('rev-parse', 'HEAD^{tree}') !== masterTree) return refuse('master checkout mismatch');
   const changed = git('diff', '--no-renames', '--name-only', '-z', before, current).split('\0').filter(Boolean);
   if (changed.some(path => policyPath.test(path))) return refuse('CI policy, build inputs or lockfile changed');
-  const flags = [env.CI_FULL, env.CI_UNIT, env.CI_WORKER, env.CI_SAM, env.CI_PUBLIC, env.CI_E2E];
+  const flags = [env.CI_FULL, env.CI_UNIT, env.CI_OPERATOR, env.CI_WORKER, env.CI_SAM, env.CI_PUBLIC, env.CI_E2E];
   if (flags.some(flag => flag !== 'true' && flag !== 'false')) return refuse('missing master check selection');
-  const [full, unit, worker, sam, publicCheck, e2e] = flags.map(flag => flag === 'true');
-  const selection = { full, unit, worker, sam, public: publicCheck, e2e };
+  const [full, unit, operator, worker, sam, publicCheck, e2e] = flags.map(flag => flag === 'true');
+  const selection = { full, unit, operator, worker, sam, public: publicCheck, e2e };
   const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, { owner, repo, commit_sha: current, per_page: 100 });
   const merged = associated.filter(pr => pr.merged_at && pr.merge_commit_sha === current);
   if (merged.length !== 1) return refuse('no unique merged PR for master revision');

@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches:
       - master
@@ -25,6 +26,7 @@ jobs:
     outputs:
       full: ${{ steps.select.outputs.full }}
       unit: ${{ steps.select.outputs.unit }}
+      operator: ${{ steps.select.outputs.operator }}
       base: ${{ steps.select.outputs.base }}
       worker: ${{ steps.select.outputs.worker }}
       sam: ${{ steps.select.outputs.sam }}
@@ -61,10 +63,12 @@ jobs:
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             base="${{ github.event.pull_request.base.sha }}"
-          else
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             base="${{ github.event.before }}"
+          else
+            base=""
           fi
-          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" && ( -z "$base" || "$base" =~ ^0+$ ) ]]; then
             base="$(git rev-parse HEAD^ 2>/dev/null || true)"
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
@@ -83,6 +87,7 @@ jobs:
           MASTER_TREE: ${{ steps.source.outputs.tree }}
           CI_FULL: ${{ steps.select.outputs.full }}
           CI_UNIT: ${{ steps.select.outputs.unit }}
+          CI_OPERATOR: ${{ steps.select.outputs.operator }}
           CI_WORKER: ${{ steps.select.outputs.worker }}
           CI_SAM: ${{ steps.select.outputs.sam }}
           CI_PUBLIC: ${{ steps.select.outputs.public }}
@@ -101,13 +106,13 @@ jobs:
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        if: steps.verify.outputs.reusable != 'true' && (steps.select.outputs.unit == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true')
+        if: steps.verify.outputs.reusable != 'true' && (steps.select.outputs.unit == 'true' || steps.select.outputs.operator == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true')
         with:
           node-version: '22'
           cache: npm
 
       - name: Install dependencies
-        if: steps.verify.outputs.reusable != 'true' && (steps.select.outputs.unit == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true')
+        if: steps.verify.outputs.reusable != 'true' && (steps.select.outputs.unit == 'true' || steps.select.outputs.operator == 'true' || steps.select.outputs.worker == 'true' || steps.select.outputs.sam == 'true')
         run: npm ci
 
       - name: Validate production E2E harness syntax
@@ -124,13 +129,13 @@ jobs:
         run: |
           set -euo pipefail
           npm run build
-          git diff --no-renames --name-only -z "${{ steps.select.outputs.base }}" "$GITHUB_SHA" -- 'test/*.test.mjs' > "$RUNNER_TEMP/ci-changed-tests"
-          mapfile -d '' -t changed_tests < "$RUNNER_TEMP/ci-changed-tests"
-          if (( ${#changed_tests[@]} == 0 )); then
-            npm test
-          else
-            node --import ./test/setup-env.mjs --test "${changed_tests[@]}"
-          fi
+          git diff --no-renames --name-only -z "${{ steps.select.outputs.base }}" "$GITHUB_SHA" > "$RUNNER_TEMP/ci-changed-files"
+          mapfile -d '' -t changed_files < "$RUNNER_TEMP/ci-changed-files"
+          node scripts/run-tests.mjs related "${changed_files[@]}"
+
+      - name: Run operator and audit tests
+        if: steps.verify.outputs.reusable != 'true' && steps.select.outputs.operator == 'true'
+        run: npm run build && node scripts/run-tests.mjs operator
 
       - name: Test Calendar Cloudflare Worker
         if: steps.verify.outputs.reusable != 'true' && steps.select.outputs.worker == 'true'
@@ -164,6 +169,7 @@ jobs:
           BASE: ${{ steps.select.outputs.base }}
           FULL: ${{ steps.select.outputs.full }}
           UNIT: ${{ steps.select.outputs.unit }}
+          OPERATOR: ${{ steps.select.outputs.operator }}
           WORKER: ${{ steps.select.outputs.worker }}
           SAM: ${{ steps.select.outputs.sam }}
           PUBLIC: ${{ steps.select.outputs.public }}
@@ -172,7 +178,7 @@ jobs:
           {
             echo '### CI evidence'
             printf -- '- Revision: `%s`\n- Tree: `%s`\n- Base: `%s`\n- Event: `%s`\n' "$GITHUB_SHA" "$TREE" "$BASE" "$EVENT"
-            printf -- '- Selected checks: full=%s unit=%s worker=%s sam=%s public=%s e2e=%s\n' "$FULL" "$UNIT" "$WORKER" "$SAM" "$PUBLIC" "$E2E"
+            printf -- '- Selected checks: full=%s unit=%s operator=%s worker=%s sam=%s public=%s e2e=%s\n' "$FULL" "$UNIT" "$OPERATOR" "$WORKER" "$SAM" "$PUBLIC" "$E2E"
             if [[ "$REUSABLE" == true ]]; then
               echo '- Decision: reused successful exact-source PR CI'
               printf -- '- Candidate run: `%s`\n- Verified tree: `%s`\n- Proof: %s\n' "$CANDIDATE" "$TESTED_TREE" "$REASON"
