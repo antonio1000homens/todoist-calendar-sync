@@ -24,9 +24,9 @@ test("uncompletion submits only used DynamoDB expression values and checks every
   };
   try {
     assert.equal(await state.reopenRetainedStandaloneMapping(mapping(), now()), true);
-    assert.equal(submitted.length, 6);
+    assert.equal(submitted.length, 7);
     for (const item of submitted) {
-      const op = item.Delete || item.ConditionCheck;
+      const op = item.Delete || item.ConditionCheck || item.Update;
       const expression = op.ConditionExpression;
       for (const attribute of Object.keys(op.ExpressionAttributeValues || {})) {
         assert.ok(expression.includes(attribute), "unused attribute " + attribute + " in " + expression);
@@ -72,12 +72,6 @@ test("an in-flight Calendar write prevents completion from committing a guard", 
   let guard;
   documentClient.send = async (command) => {
     const input = command.input;
-    if (command instanceof PutCommand) {
-      assert.equal(input.Item.pk, "CALENDAR_WRITE#fence-task");
-      if (lease) throw Object.assign(new Error("leased"), { name: "ConditionalCheckFailedException" });
-      lease = input.Item;
-      return {};
-    }
     if (command instanceof DeleteCommand) {
       assert.equal(input.Key.pk, "CALENDAR_WRITE#fence-task");
       assert.equal(input.ExpressionAttributeValues[":token"], lease.token);
@@ -86,7 +80,14 @@ test("an in-flight Calendar write prevents completion from committing a guard", 
     }
     if (command instanceof GetCommand) return { Item: guard };
     if (command instanceof TransactWriteCommand) {
-      const [check, ...puts] = input.TransactItems;
+      const leasePut = input.TransactItems.find(item => item.Put?.Item.pk === "CALENDAR_WRITE#fence-task");
+      if (leasePut) {
+        assert.ok(input.TransactItems.some(item => item.ConditionCheck?.Key.pk === "MAPPING_RETIREMENT#fence-task"));
+        if (lease) throw Object.assign(new Error("leased"), { name: "TransactionCanceledException" });
+        lease = leasePut.Put.Item;
+        return {};
+      }
+      const check = input.TransactItems.find(item => item.ConditionCheck?.Key.pk === "CALENDAR_WRITE#fence-task");
       assert.equal(check.ConditionCheck.Key.pk, "CALENDAR_WRITE#fence-task");
       assert.ok(check.ConditionCheck.ConditionExpression.includes("leaseUntilMs < :now"));
       if (lease) {
@@ -95,7 +96,7 @@ test("an in-flight Calendar write prevents completion from committing a guard", 
         });
         throw error;
       }
-      assert.ok(puts.some((item) => item.Put?.Item.pk === "COMPLETED_EVENT#home#fence-event"));
+      assert.ok(input.TransactItems.some((item) => item.Put?.Item.pk === "COMPLETED_EVENT#home#fence-event"));
       guard = completion();
       return {};
     }
@@ -131,10 +132,11 @@ test("Calendar write lease release aliases the reserved DynamoDB token field", a
   }
 });
 
-test("completed recurrence retention stores exact IDs without a permanent recurrence owner label", async () => {
+test("completed recurrence proof stores exact IDs without a TTL or permanent recurrence owner label", async () => {
   const original = documentClient.send;
   let writes;
   documentClient.send = async (command) => {
+    if (command instanceof GetCommand) return {};
     if (command instanceof TransactWriteCommand) { writes = command.input.TransactItems; return {}; }
     throw new Error("Unexpected operation: " + command.constructor.name);
   };
@@ -147,8 +149,8 @@ test("completed recurrence retention stores exact IDs without a permanent recurr
     assert.ok(persistedItems.length >= 3, "completion history and terminal series retain their exact provider IDs");
     for (const item of persistedItems) {
       assert.equal(Object.hasOwn(item, "recurrenceOwner"), false);
-      assert.equal(item.expiresAt, Math.floor(Date.parse(completedAt) / 1000) + 7 * 24 * 60 * 60,
-        "terminal provider identity expires after the seven-day retention window");
+      assert.equal(item.expiresAt, undefined,
+        "terminal proof remains durable until verified mapping retirement");
     }
   } finally { documentClient.send = original; }
 });
@@ -167,4 +169,30 @@ test("Calendar write lease release still ignores a replaced lease but propagates
   } finally {
     documentClient.send = original;
   }
+});
+
+const retirementTime = new Date(Date.now() - 60_000).toISOString();
+test("mapping retirement reservation atomically checks mapping revision, ownership, proof and fences", async () => {
+  const original = documentClient.send;
+  let transaction;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) return command.input.Key.pk.startsWith("COMPLETED_EVENT#")
+      ? { Item: completion({ completedAt: retirementTime }) } : {};
+    if (command instanceof TransactWriteCommand) { transaction = command.input.TransactItems; return {}; }
+    throw new Error("Unexpected operation: " + command.constructor.name);
+  };
+  try {
+    const m = mapping({ projectId: "synthetic-project" });
+    const token = await state.beginMappingRetirement(m, { kind: "completed", completedAt: retirementTime });
+    assert.equal(typeof token, "string");
+    assert.equal(transaction.filter(item => item.ConditionCheck?.Key.sk === "MAP"
+      && /^(EVENT|TASK)#home#/.test(item.ConditionCheck.Key.pk)
+      || item.ConditionCheck?.Key.pk === "TASKOWNER#fence-task").length, 3);
+    assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "CALENDAR_WRITE#fence-task"));
+    assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "ERASURE#home"));
+    assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "COMPLETED_EVENT#home#fence-event"));
+    assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "COMPLETED_TASK#home#fence-task"));
+    assert.ok(transaction.some(item => item.Put?.Item.pk === "MAPPING_RETIREMENT#fence-task"
+      && item.Put.Item.token === token));
+  } finally { documentClient.send = original; }
 });

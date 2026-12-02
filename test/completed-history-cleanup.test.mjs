@@ -7,6 +7,7 @@ import { handler, runCompletedHistoryCleanup } from "../dist/completed-history-c
 const history = {
   pk: "COMPLETED_TASK#home#one", sk: "EVENT#event-1", profile: "home",
   taskId: "one", eventId: "event-1", completedAt: "2026-10-01T12:00:00Z",
+  expiresAt: Math.ceil((Date.parse("2026-10-01T12:00:00Z") + 7 * 24 * 60 * 60_000) / 1000),
 };
 const eventKey = "COMPLETED_EVENT#home#event-1|STATE";
 const taskKey = "COMPLETED_TASK#home#one|EVENT#event-1";
@@ -247,13 +248,13 @@ test("completion preserves all three mapping indexes until seven full days", asy
   assert.equal(result.store.has(taskKey), true);
 });
 
-test("cleanup retires the exact unchanged standalone mapping triplet after seven days", async () => {
+test("maintenance cleaner defers active standalone mappings to comment-aware reconciliation", async () => {
   const result = await simulate({ retained: true, apply: true });
-  assert.equal(result.counts.retired, 1);
-  assert.equal(result.store.has(taskKey), false);
+  assert.equal(result.counts.skipped_active, 1);
+  assert.equal(result.store.has(taskKey), true);
   assert.equal(result.store.has(eventKey), true, "permanent event-side history guard must survive");
   for (const pk of ["TASKOWNER#one", "TASK#home#one", "EVENT#home#event-1"]) {
-    assert.equal(result.store.has(`${pk}|MAP`), false);
+    assert.equal(result.store.has(`${pk}|MAP`), true);
   }
 });
 

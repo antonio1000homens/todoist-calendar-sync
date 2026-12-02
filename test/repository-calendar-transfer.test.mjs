@@ -21,12 +21,14 @@ test("exact one-off mapping deletion conditions all three indexes on the preview
   let transaction;
   t.mock.method(documentClient,"send",async command=>{transaction=command.input.TransactItems;return {};});
   assert.equal(await new StateRepository().deleteMappingIfUnchanged(mapping),true);
-  assert.equal(transaction.length,3);
-  assert.deepEqual(transaction.map(item=>Object.values(item)[0].Key.pk).sort(),[
+  assert.equal(transaction.length,4);
+  assert.ok(transaction.some(item=>item.ConditionCheck?.Key.pk==="MAPPING_RETIREMENT#duplicate-task"),
+    "one-off cleanup honors the active retirement reservation");
+  assert.deepEqual(transaction.filter(item=>item.Delete).map(item=>item.Delete.Key.pk).sort(),[
     "EVENT#home#duplicate-event","TASK#home#duplicate-task","TASKOWNER#duplicate-task",
   ]);
-  for(const item of transaction) {
-    const deletion=Object.values(item)[0];
+  for(const item of transaction.filter(item=>item.Delete)) {
+    const deletion=item.Delete;
     assert.match(deletion.ConditionExpression,/updatedAt = :updated/);
     assert.match(deletion.ConditionExpression,/attribute_not_exists\(seriesId\)/);
   }
@@ -43,9 +45,12 @@ test("exact one-off mapping cleanup refuses a partial index set rather than eras
 
 test("completed projection transaction annotates the actual DynamoDB failure",async t=>{
   const error=Object.assign(new Error("not authorized"),{name:"AccessDeniedException"});
-  t.mock.method(documentClient,"send",async()=>{throw error;});
+  t.mock.method(documentClient,"send",async command=>{
+    if(command.constructor.name==="GetCommand")return {};
+    throw error;
+  });
   await assert.rejects(()=>new StateRepository().putCompletedCalendarProjection({
-    profile:"home",taskId:"task-510",eventId:"event-510",completedAt:"2026-10-20T12:00:00.000Z",
+    profile:"home",taskId:"task-510",eventId:"event-510",completedAt:new Date(Date.now()-60_000).toISOString(),
   }),caught=>caught===error);
   assert.equal(error.providerAction,"dynamodb:TransactWriteItems");
   assert.equal(error.providerSubAction,"dynamodb:ConditionCheckItem");

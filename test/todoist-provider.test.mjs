@@ -2,6 +2,46 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Todoist, withTodoistInventoryScope } from "../dist/providers.js";
 
+test("exact Todoist v1 reads normalize checked and preserve active-only 404", async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let response = { id: "task-1", content: "fixture", checked: false, completed_at: null, is_deleted: false };
+  globalThis.fetch = async url => {
+    assert.equal(url, "https://api.todoist.com/api/v1/tasks/task-1");
+    return response ? Response.json(response) : new Response("Not found", { status: 404 });
+  };
+  const todoist = new Todoist("v1-schema-test");
+  assert.equal((await todoist.getTask("task-1")).is_completed, false);
+  response = { ...response, checked: true, completed_at: "2026-09-17T08:08:17.598Z" };
+  assert.equal((await todoist.getTask("task-1")).is_completed, true);
+  response = { ...response, is_completed: false };
+  await assert.rejects(todoist.getTask("task-1"), /conflicting completion fields/);
+  response = null;
+  await assert.rejects(todoist.getTask("task-1"), { status: 404 });
+});
+
+test("incremental Sync item reads request no notes and normalize checked completion evidence", async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let request;
+  globalThis.fetch = async (url, init = {}) => {
+    assert.equal(url, "https://api.todoist.com/api/v1/sync");
+    request = new URLSearchParams(init.body);
+    return Response.json({ full_sync: false, sync_token: "next-cursor", items: [
+      { id: "task-1", project_id: "project-1", checked: true,
+        completed_at: "2026-09-17T08:08:17.598Z", is_deleted: false },
+    ] });
+  };
+  const todoist = new Todoist("sync-evidence-test");
+  const result = await todoist.readTodoistItemChanges("previous-cursor");
+  assert.equal(request.get("sync_token"), "previous-cursor");
+  assert.deepEqual(JSON.parse(request.get("resource_types")), ["items"]);
+  assert.equal(request.has("notes"), false);
+  assert.equal(result.fullSync, false);
+  assert.equal(result.syncToken, "next-cursor");
+  assert.equal(result.tasks[0].is_completed, true);
+});
+
 test("Todoist completion rereads the exact task and issues one idempotent close command",async()=>{
   const originalFetch=globalThis.fetch,calls=[];
   globalThis.fetch=async(url,init={})=>{

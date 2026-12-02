@@ -1,7 +1,7 @@
 import { profiles } from "./config.js";
 import {calendarReplaySourceIds} from "./calendar-provenance.js";
 import { otherProfileCalendarOrganizer } from "./calendar-profile-ownership.js";
-import { attachProjectCommentReference, buildProjectMappingIndex, deleteExactTaskProjectMappingComments, deleteMappingComments } from "./mapping-comments.js";
+import { attachProjectCommentReference, buildProjectMappingIndex, deleteExactTaskProjectMappingComments } from "./mapping-comments.js";
 import { MutationBudgetExhaustedError } from "./mutation-budget.js";
 import {
   createBudgetedClientFactory,
@@ -254,7 +254,7 @@ export async function reconcileUnmappedCalendar(
     task?: TodoistTask;
     ambiguous: boolean;
     blocked?: boolean;
-    deletedProviderTask?: boolean;
+    missingProviderTask?: boolean;
     inactiveProviderTask?: boolean;
     foreignProviderTask?: boolean;
     candidateTaskIds: string[];
@@ -280,7 +280,10 @@ export async function reconcileUnmappedCalendar(
     } catch (error) {
       const status = Number((error as { status?: number }).status);
       if (status === 404 || status === 410) return {
-        task: undefined, ambiguous: false, deletedProviderTask: true,
+        // GET /tasks/{id} is active-only. A missing result cannot distinguish
+        // a deleted task from completed history after its retention markers
+        // expire, so preserve the correlated Calendar resource for review.
+        task: undefined, ambiguous: false, missingProviderTask: true,
         candidateTaskIds: [taskId], eligibleCandidateTaskIds: [],
         mappedCandidateTaskIds: [], reservedCandidateTaskIds: [],
       };
@@ -336,23 +339,11 @@ export async function reconcileUnmappedCalendar(
     const collision = match.candidateTaskIds.length ? match : await findPotentialCollision(event);
     if (!match.candidateTaskIds.length) Object.assign(match, collision);
     if (match.blocked) return;
-    if ("deletedProviderTask" in match && match.deletedProviderTask) {
-      if (!await canMutate(event.id, match.candidateTaskIds[0])) return;
-      const staleMapping = await mappingSync.providerMappingByTask(profile, match.candidateTaskIds[0], pair.todoist);
-      if (staleMapping && [staleMapping.eventId, staleMapping.masterEventId, staleMapping.activeInstanceId].includes(event.id)) {
-        await deleteMappingComments(pair.todoist, staleMapping);
-      }
-      await pair.calendar.deleteEvent(event.id).catch((error: unknown) => {
-        if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
-      });
-      if(staleMapping && !await state.purgeDeletedPair({profile,taskId:staleMapping.taskId,
-        eventIds:[staleMapping.eventId,staleMapping.masterEventId,staleMapping.activeInstanceId,event.id].filter((id):id is string=>Boolean(id)),
-        seriesIds:[staleMapping.seriesId,staleMapping.masterEventId].filter((id):id is string=>Boolean(id))}))
-        throw new Error(`Deleted Calendar projection cleanup changed concurrently for task ${staleMapping.taskId}; retry or review`);
-      await state.recordMutation(profile);
+    if ("missingProviderTask" in match && match.missingProviderTask) {
       summary.skipped += 1;
-      await state.audit(profile, "calendar_snapshot_deleted_task_projection_removed", {
+      await state.audit(profile, "calendar_snapshot_correlated_task_missing_deferred", {
         eventId: event.id, taskId: match.candidateTaskIds[0],
+        reason: "active_only_task_read_is_ambiguous",
       });
       return;
     }

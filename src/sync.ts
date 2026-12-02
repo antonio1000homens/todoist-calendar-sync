@@ -3125,6 +3125,26 @@ export class Synchronizer {
           && mapping.eventId === event.id)) mapping = undefined;
       }
     }
+    const correlatedShared = event.extendedProperties?.shared || ownershipEvent.extendedProperties?.shared;
+    const exactStandaloneCorrelation = Boolean(mappedTaskId && !task
+      && !event.recurringEventId && !event.recurrence?.length
+      && (correlatedShared?.syncTaskId || correlatedShared?.taskId) === mappedTaskId
+      && (!correlatedShared?.syncTaskId || correlatedShared.syncTaskId === mappedTaskId)
+      && (!correlatedShared?.taskId || correlatedShared.taskId === mappedTaskId)
+      && (!correlatedShared?.syncProfile || correlatedShared.syncProfile === delivery.profile)
+      && (!correlatedShared?.syncCalendarId || correlatedShared.syncCalendarId === profiles[delivery.profile].calendarId)
+      && (!correlatedShared?.syncSchemaVersion || correlatedShared.syncSchemaVersion === "2")
+      && (!correlatedShared?.syncEventId || correlatedShared.syncEventId === event.id));
+    if (exactStandaloneCorrelation) {
+      // Completion markers and project comments expire after the seven-day
+      // grace, but the Calendar resource can retain its exact task correlation.
+      // An active-only GET returning 404 cannot distinguish completed history
+      // from deletion, so preserve this correlated event instead of importing
+      // it as a new Todoist task or binding it to another task.
+      return this.state.audit(delivery.profile, "calendar_correlated_missing_task_deferred", {
+        eventId: event.id, taskId: mappedTaskId, reason: "active_only_task_read_is_ambiguous",
+      });
+    }
     if (mapping && !mapping.seriesId && !mapping.masterEventId && mapping.eventId === event.id
       && event.recurringEventId && (!task || !task.due?.is_recurring && (task.is_completed || task.completed_at))) {
       const liveEvent = await calendar.getEvent(event.id);
