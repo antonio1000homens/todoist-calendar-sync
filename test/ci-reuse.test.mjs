@@ -5,7 +5,7 @@ const { verifyReuse, requiredSteps, latestCandidate, policyPath } = createRequir
 
 const sha = ch => ch.repeat(40);
 const base = sha('a'), head = sha('b'), master = sha('c'), synthetic = sha('d'), tree = sha('e');
-const selection = { full: true, unit: true, worker: false, sam: true, public: true, e2e: false };
+const selection = { full: true, unit: true, operator: false, worker: false, sam: true, public: true, e2e: false };
 const pr = { number: 8, merged: true, merged_at: '2026-11-30T10:10:00Z', merge_commit_sha: master,
   base: { ref: 'master', repo: { id: 7 } }, head: { sha: head, ref: 'feature', repo: { id: 7 } } };
 const run = { id: 42, run_number: 15, run_attempt: 1, event: 'pull_request', workflow_id: 9, path: '.github/workflows/ci.yml',
@@ -28,7 +28,7 @@ function fixture() {
   };
   f.args = { github: { rest: api, paginate: async (method, params) => method(params) },
     context: { repo: { owner: 'o', repo: 'r' }, eventName: 'push', ref: 'refs/heads/master', sha: master, payload: { before: base, forced: false, repository: { id: 7 } } },
-    env: { MASTER_TREE: tree, CI_FULL: 'true', CI_UNIT: 'true', CI_WORKER: 'false', CI_SAM: 'true', CI_PUBLIC: 'true', CI_E2E: 'false' },
+    env: { MASTER_TREE: tree, CI_FULL: 'true', CI_UNIT: 'true', CI_OPERATOR: 'false', CI_WORKER: 'false', CI_SAM: 'true', CI_PUBLIC: 'true', CI_E2E: 'false' },
     git: (...args) => args[0] === 'diff' ? f.changed : args[1] === 'HEAD' ? master : tree };
   return f;
 }
@@ -62,6 +62,7 @@ const cases = [
   ['candidate changes while verifying', f => { f.fresh = { ...f.r, run_attempt: 2 }; }],
   ['skipped required check', f => { f.job.steps.find(s => s.name === 'Build SAM application').conclusion = 'skipped'; }],
   ['weaker check selection', f => { f.args.env.CI_WORKER = 'true'; }],
+  ['weaker operator selection', f => { f.args.env.CI_OPERATOR = 'true'; }],
   ['missing check selection', f => { delete f.args.env.CI_SAM; }],
   ['missing proof', f => { f.job.steps.splice(2, 1); }],
   ['duplicate proof', f => { f.job.steps.push({ ...f.job.steps[2] }); }],
@@ -70,6 +71,7 @@ const cases = [
   ['workflow change', f => { f.changed = '.github/workflows/ci.yml\0'; }],
   ['lockfile change', f => { f.changed = 'package-lock.json\0'; }],
   ['selector change', f => { f.changed = 'scripts/select-ci-checks.mjs\0'; }],
+  ['test runner change', f => { f.changed = 'scripts/run-tests.mjs\0'; }],
   ['verifier change', f => { f.changed = 'scripts/verify-ci-reuse.cjs\0'; }],
   ['non-master', f => { f.args.context.ref = 'refs/heads/other'; }]
 ];
@@ -86,6 +88,6 @@ test('changed test selection requires targeted test step rather than a generic s
   assert.equal(requiredSteps({ ...selection, unit: false }), null);
 });
 test('policy files never qualify for reuse', () => {
-  for (const path of ['.github/workflows/ci.yml', 'package-lock.json', 'scripts/verify-ci-reuse.cjs', 'scripts/check-public-source.sh', 'template.yaml']) assert.ok(policyPath.test(path));
+  for (const path of ['.github/workflows/ci.yml', 'package-lock.json', 'scripts/verify-ci-reuse.cjs', 'scripts/run-tests.mjs', 'scripts/check-public-source.sh', 'template.yaml']) assert.ok(policyPath.test(path));
   assert.equal(policyPath.test('src/sync.ts'), false);
 });
