@@ -321,9 +321,13 @@ test("live recurring lookup collapses one proven series with moved and cancelled
   const read = async id => { assert.equal(id, masterId); return structuredClone(master); };
   assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, candidates, "work", read), master);
   assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, [moved, historical, cancelled], "work", read), master);
+  assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, [master], "work", read), master);
+  assert.deepEqual(await resolveLiveRecurringCalendarAlias(taskId, [moved], "work", read), master);
   assert.deepEqual(candidates, before);
   assert.throws(() => selectLinkedCalendarEvent(taskId, candidates), AmbiguousCalendarLinkError, "deletion lookup remains strict");
   for (const [label, altered, reader] of [
+    ["singleton foreign profile", [{ ...master, extendedProperties: { shared: { ...shared, syncProfile: "home" } } }], read],
+    ["singleton missing parent", [moved], async () => { throw Object.assign(new Error("missing"), { status: 404 }); }],
     ["independent master", [...candidates, { ...master, id: "other-master" }], read],
     ["standalone", [...candidates, { id: "standalone", status: "confirmed", extendedProperties: { shared } }], read],
     ["foreign parent", [master, { ...moved, recurringEventId: "other-parent" }, historical], read],
