@@ -1251,7 +1251,8 @@ for (const shared of [true,false]) {
 }
 
 
-test("missing Calendar-native recurring mirror retires stale correlation, then fresh snapshot creates exactly one recurring task",async()=>{
+for (const hasProjectMapping of [true, false]) {
+test(`missing Calendar-native recurring mirror retires stale correlation, then fresh snapshot creates exactly one recurring task (project mapping: ${hasProjectMapping})`,async()=>{
   const master={...futureEvent("stale-series",15,"Birthday"),etag:"master-1",iCalUID:"stale-series@example.test",recurrence:["RRULE:FREQ=YEARLY"],extendedProperties:{shared:{taskId:"missing-task",syncTaskId:"missing-task",syncProfile:"home",humanKey:"keep"}}};
   const active={...futureEvent("stale-series_20990115",15,"Birthday"),etag:"instance-1",recurringEventId:master.id,originalStartTime:{date:master.start.date},extendedProperties:{shared:{taskId:"missing-task",humanKey:"keep"}}};
   const state=fakeState(),clients=fakeClients([master]);
@@ -1260,7 +1261,8 @@ test("missing Calendar-native recurring mirror retires stale correlation, then f
   const oldMapping={profile:"home",projectId,taskId:"missing-task",eventId:master.id,seriesId:master.iCalUID,masterEventId:master.id,activeInstanceId:active.id,updatedAt:"2026-11-01T12:00:00Z"};
   const comment={id:"obsolete-project-comment",project_id:projectId,content:serializeMappingComment(oldMapping,projectId)};
   const human={id:"human-comment",project_id:projectId,content:"A normal project note"};
-  clients.projectComments.push(comment,human);
+  if (hasProjectMapping) clients.projectComments.push(comment);
+  clients.projectComments.push(human);
   clients.pair.todoist.listProjectComments=async id=>id===projectId?clients.projectComments.filter(c=>!c.is_deleted):[];
   clients.pair.todoist.getComment=async id=>{const c=clients.projectComments.find(c=>c.id===id);assert.ok(c);return structuredClone(c);};
   clients.pair.todoist.deleteComment=async id=>{assert.equal(id,comment.id);comment.is_deleted=true;deletedComments.push(id);};
@@ -1275,7 +1277,7 @@ test("missing Calendar-native recurring mirror retires stale correlation, then f
   // The original project comment is independently read back as soft-deleted.
   const first=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
   assert.equal(first.conflicts,0);assert.equal(clients.created,0);assert.equal(deleted.length,1);
-  assert.deepEqual(deleted[0].eventIds,[master.id,active.id]);assert.deepEqual(deletedComments,[comment.id]);assert.equal(human.is_deleted,undefined);assert.deepEqual(writes,[master.id,active.id]);
+  assert.deepEqual(deleted[0].eventIds,[master.id,active.id]);assert.equal(deleted[0].verifiedLegacyRecurrenceEventId,master.id);assert.ok(deleted[0].seriesIds.includes(master.id));assert.deepEqual(deletedComments,hasProjectMapping ? [comment.id] : []);assert.equal(human.is_deleted,undefined);assert.deepEqual(writes,[master.id,active.id]);
   assert.deepEqual(master.extendedProperties.shared,{humanKey:"keep"});assert.deepEqual(active.extendedProperties.shared,{humanKey:"keep"});
   assert.deepEqual(master.recurrence,["RRULE:FREQ=YEARLY"]);assert.equal(clients.deletedEvents,0);
   const second=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
@@ -1283,6 +1285,65 @@ test("missing Calendar-native recurring mirror retires stale correlation, then f
   await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
   assert.equal(clients.created,1);
 });
+}
+
+
+for (const variant of ["historical_mapping", "shared_identity", "malformed_comment", "etag_changed"]) {
+  test(`stale birthday link cleanup explains and preserves rejected candidate: ${variant}`, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T08:04:24Z") });
+    const projectId = profiles.home.todoistProjectId;
+    const master = {
+      id: "birthday-master", iCalUID: "birthday-series@example.test", status: "confirmed", etag: "master-v1",
+      summary: "Annual birthday", description: "", start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
+      recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId: "missing-task",
+        syncTaskId: "missing-task", syncProfile: "home",
+        ...(variant === "shared_identity" ? { syncSeriesId: "different-series" } : {}) } },
+    };
+    const active = {
+      id: "birthday-master_20270816", recurringEventId: master.id, status: "confirmed", etag: "active-v1",
+      summary: master.summary, description: "", originalStartTime: { date: "2027-08-16" },
+      start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
+      extendedProperties: { shared: { taskId: "missing-task" } },
+    };
+    const state = fakeState(), clients = fakeClients([master]);
+    const projectMapping = { profile: "home", projectId, taskId: "missing-task", eventId: master.id,
+      masterEventId: master.id, seriesId: master.iCalUID, activeInstanceId: "birthday-master_20260816",
+      originalStart: "2026-08-16", activeEffectiveStart: "2026-08-16", updatedAt: "2026-11-07T16:49:54Z" };
+    if (variant === "historical_mapping") {
+      clients.projectComments.push({ id: "historical-mapping", project_id: projectId,
+        content: serializeMappingComment(projectMapping, projectId) });
+    }
+    if (variant === "malformed_comment") {
+      const valid = serializeMappingComment(projectMapping, projectId);
+      clients.projectComments.push({ id: "malformed-mapping", project_id: projectId,
+        content: valid.split("\n")[0] + "\n{ invalid json for missing-task" });
+    }
+    clients.pair.todoist.listProjectComments = async id => id === projectId ? clients.projectComments : [];
+    clients.pair.calendar.listInstances = async () => [structuredClone(active)];
+    clients.pair.calendar.getEvent = async id => structuredClone(id === master.id
+      ? { ...master, etag: variant === "etag_changed" ? "master-v2" : master.etag } : active);
+    state.purgeDeletedPair = async () => { throw new Error("unexpected state purge"); };
+    clients.pair.calendar.updateSharedEventPropertiesIfUnchanged = async () => { throw new Error("unexpected calendar unlink"); };
+    clients.pair.todoist.deleteComment = async () => { throw new Error("unexpected comment deletion"); };
+    const before = structuredClone({ master, active, comments: clients.projectComments });
+    await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+    const diagnostic = state.audits.find(entry => entry.action === "calendar_snapshot_stale_recurring_link_cleanup_declined");
+    assert.ok(diagnostic, "cleanup must explain its rejection");
+    assert.equal(diagnostic.detail.reason, {
+      historical_mapping: "mapping_identity_or_occurrence_mismatch",
+      shared_identity: "master_shared_identity_mismatch",
+      malformed_comment: "malformed_project_mapping_comment",
+      etag_changed: "calendar_readback_identity_or_etag_changed",
+    }[variant]);
+    assert.deepEqual(diagnostic.detail.candidateTaskIds, ["missing-task"]);
+    assert.equal(diagnostic.detail.masterEventId, master.id);
+    assert.equal(state.mutations, 0);
+    assert.equal(clients.created, 0);
+    assert.equal(clients.deletedEvents, 0);
+    assert.deepEqual({ master, active, comments: clients.projectComments }, before);
+  });
+}
+
 
 
 // Live regression: a Tuesday all-day recurring task remains outstanding on
