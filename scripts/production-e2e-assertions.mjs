@@ -67,3 +67,30 @@ export function unsupportedCalendarRecurrencePreserved({
     && !tasks.some((task) => task.content === fixtureTitle)
     && !mapping);
 }
+
+// Completion advances Todoist immediately, before the sync worker applies a
+// moved/cancelled Calendar exception and commits the provider mapping. Accept
+// only a coherent readback of the final task and exact logical occurrence.
+export function recurringCompletionChecks({
+  task, mapping, taskId, masterEventId, nextInstanceId,
+  expectedDue, expectedTitle, expectedOriginalStart, completedOriginalStart,
+}) {
+  const sameStart = (left, right) => Boolean(left && right && (
+    /^\d{4}-\d{2}-\d{2}$/.test(right)
+      ? left === right
+      : typeof left === "string" && left.includes("T") && sameProviderInstant(left, right)
+  ));
+  return {
+    task_identity: task?.id === taskId,
+    task_recurring: Boolean(task?.due?.is_recurring && !task.is_completed && !task.is_deleted),
+    task_due: sameStart(task?.due?.datetime || task?.due?.date, expectedDue),
+    task_title: expectedTitle === undefined || task?.content === expectedTitle,
+    mapping_task: mapping?.taskId === taskId,
+    mapping_master: mapping?.masterEventId === masterEventId,
+    mapping_instance: mapping?.eventId === nextInstanceId && mapping?.activeInstanceId === nextInstanceId,
+    mapping_original: sameStart(mapping?.originalStart, expectedOriginalStart),
+    mapping_due: sameStart(mapping?.activeEffectiveStart, expectedDue),
+    mapping_progress: mapping?.calendarProgressVersion === 1
+      && sameStart(mapping?.completedThroughOriginalStart, completedOriginalStart),
+  };
+}
