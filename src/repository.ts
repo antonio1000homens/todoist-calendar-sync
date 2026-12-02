@@ -2410,7 +2410,11 @@ export class StateRepository {
     const taskRow = taskRead.Item;
     const matchesIdentity = (row: Record<string, unknown> | undefined): boolean => Boolean(row
       && row.profile === projection.profile && row.taskId === projection.taskId
-      && row.eventId === projection.eventId && row.completedAt === projection.completedAt);
+      && row.eventId === projection.eventId && row.completedAt === projection.completedAt
+      && row.recurrenceOwner === projection.recurrenceOwner
+      && row.terminalVerified === projection.terminalVerified
+      && row.seriesId === projection.seriesId && row.masterEventId === projection.masterEventId
+      && row.originalStart === projection.originalStart);
     if (eventRow && !matchesIdentity(eventRow) || taskRow && !matchesIdentity(taskRow)
       || eventRow && taskRow && eventRow.expiresAt !== taskRow.expiresAt)
       throw new Error("Completed projection conflicts with immutable retained history");
@@ -2420,12 +2424,24 @@ export class StateRepository {
     // history after the maintenance window.
     if (Date.now() - completedAtMs >= graceMs) return;
     const retainedExpiry = Number((eventRow || taskRow)?.expiresAt);
+    if ((eventRow || taskRow) && (!Number.isSafeInteger(retainedExpiry)
+      || retainedExpiry <= Math.floor(Date.now() / 1000))) return;
     const item = { ...projection, updatedAt: now(),
       expiresAt: Number.isSafeInteger(retainedExpiry) ? retainedExpiry : expiresAt };
-    const identityCondition = "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed AND expiresAt = :expires";
+    const identityTerms = ["#profile = :profile", "taskId = :task", "eventId = :event", "completedAt = :completed", "expiresAt = :expires"];
+    const optionalValues: Record<string, unknown> = {};
+    for (const field of ["recurrenceOwner", "terminalVerified", "seriesId", "masterEventId", "originalStart"] as const) {
+      if (projection[field] === undefined) identityTerms.push(`attribute_not_exists(${field})`);
+      else {
+        identityTerms.push(`${field} = :${field}`);
+        optionalValues[`:${field}`] = projection[field];
+      }
+    }
+    const identityCondition = identityTerms.join(" AND ");
     const conditionNames = { "#profile": "profile" };
     const conditionValues = { ":profile": projection.profile, ":task": projection.taskId,
-      ":event": projection.eventId, ":completed": projection.completedAt, ":expires": item.expiresAt };
+      ":event": projection.eventId, ":completed": projection.completedAt, ":expires": item.expiresAt,
+      ...optionalValues };
     const transactionItems: Array<Record<string, unknown>> = [
       // Completion cannot become durable during an in-flight Calendar write.
       { ConditionCheck: {
@@ -2458,19 +2474,25 @@ export class StateRepository {
       } });
     }
     try {
+      if (Date.now() - completedAtMs >= graceMs) return;
       await client.send(new TransactWriteCommand({
         TransactItems: transactionItems as never,
       }));
     } catch (error) {
       annotateProviderAction(error, "dynamodb:TransactWriteItems", "dynamodb:ConditionCheckItem");
       if ((error as { name?: string }).name !== "TransactionCanceledException") throw error;
-      const saved = await this.getCompletedCalendarProjectionByEvent(projection.profile, projection.eventId);
-      if (!saved || saved.taskId !== projection.taskId || saved.completedAt !== projection.completedAt) {
-        // A replay can legitimately have a different delivery timestamp. The
-        // existing immutable event-side identity is sufficient to dedupe it.
-        if (saved?.taskId === projection.taskId && saved.profile === projection.profile) return;
-        throw error;
-      }
+      const [eventAfter, taskAfter] = await Promise.all([eventKey, taskKey].map(k => client.send(new GetCommand({
+        TableName: table, Key: k, ConsistentRead: true,
+      }))));
+      const eventAfterRow = eventAfter.Item;
+      const taskAfterRow = taskAfter.Item;
+      if (matchesIdentity(eventAfterRow) && matchesIdentity(taskAfterRow)
+        && eventAfterRow!.expiresAt === taskAfterRow!.expiresAt) return;
+      // In particular, do not recreate a peer from the other row if TTL
+      // removed that survivor after the consistent reads. Leave the next
+      // reconciliation to make a fresh decision; unrelated transaction
+      // failures still propagate with their provider annotations.
+      throw error;
     }
   }
 

@@ -74,3 +74,72 @@ test("expired one-sided completion history is not recreated", async () => {
     assert.equal(writes, 0);
   } finally { documentClient.send = original; }
 });
+
+test("new markers keep full millisecond grace and the exact boundary writes nothing", async () => {
+  const original = documentClient.send;
+  const grace = 7 * 24 * 60 * 60_000;
+  let writes = 0;
+  let writtenItems;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) return {};
+    if (command instanceof TransactWriteCommand) { writes++; writtenItems = command.input.TransactItems; return {}; }
+    throw new Error("Unexpected command " + command.constructor.name);
+  };
+  try {
+    const justBefore = projection(new Date(Date.now() - grace + 2_000).toISOString());
+    await state.putCompletedCalendarProjection(justBefore);
+    assert.equal(writes, 1);
+    const eventPut = writtenItems.find(item => item.Put?.Item.pk.startsWith("COMPLETED_EVENT#")).Put;
+    assert.equal(eventPut.Item.expiresAt, Math.ceil((Date.parse(justBefore.completedAt) + grace) / 1000));
+
+    writes = 0;
+    const atBoundary = projection(new Date(Date.now() - grace).toISOString());
+    await state.putCompletedCalendarProjection(atBoundary);
+    assert.equal(writes, 0);
+  } finally { documentClient.send = original; }
+});
+
+test("a concurrent matching peer write is accepted after transaction cancellation", async () => {
+  const original = documentClient.send;
+  const p = projection();
+  const survivor = row(p);
+  let peer;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) return command.input.Key.pk.startsWith("COMPLETED_EVENT#")
+      ? { Item: survivor } : { Item: peer };
+    if (command instanceof TransactWriteCommand) {
+      peer = { ...row(p), pk: "COMPLETED_TASK#home#synthetic-task", sk: "EVENT#synthetic-event" };
+      throw Object.assign(new Error("concurrent matching peer"), { name: "TransactionCanceledException" });
+    }
+    throw new Error("Unexpected command " + command.constructor.name);
+  };
+  try {
+    await state.putCompletedCalendarProjection(p);
+    assert.ok(peer);
+  } finally { documentClient.send = original; }
+});
+
+test("TTL disappearance after a consistent read defers instead of recreating an unverifiable pair", async () => {
+  const original = documentClient.send;
+  const p = projection();
+  let survivor = row(p);
+  let transactionWrites = 0;
+  let reads = 0;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) {
+      reads++;
+      return command.input.Key.pk.startsWith("COMPLETED_TASK#") && survivor ? { Item: survivor } : {};
+    }
+    if (command instanceof TransactWriteCommand) {
+      transactionWrites++;
+      survivor = undefined; // model DynamoDB TTL between the read and transaction
+      throw Object.assign(new Error("survivor expired during transaction"), { name: "TransactionCanceledException" });
+    }
+    throw new Error("Unexpected command " + command.constructor.name);
+  };
+  try {
+    await assert.rejects(state.putCompletedCalendarProjection(p), { name: "TransactionCanceledException" });
+    assert.equal(transactionWrites, 1);
+    assert.equal(reads, 4, "the cancelled transaction is followed by consistent reads of both exact keys");
+  } finally { documentClient.send = original; }
+});
