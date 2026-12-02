@@ -1406,7 +1406,17 @@ test("historical completed one-off cannot reclaim a moved occurrence linked to a
     due: { datetime: "2026-12-03T10:00:00Z", timezone: "Europe/London", is_recurring: true, string: "every 4 weeks at 10am" } };
   clients.tasks.set(historical.id, historical);
   clients.tasks.set(current.id, current);
-  clients.calendar.listDelta = async () => ({ items: [structuredClone(moved)], nextSyncToken: "next" });
+  const delta = { ...moved, extendedProperties: { shared: { taskId: historicalTaskId } } };
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(delta)], nextSyncToken: "next" });
+  const ordinaryGet = clients.todoist.getTask.bind(clients.todoist);
+  clients.todoist.getTask = async id => {
+    if (id === historicalTaskId) throw Object.assign(new Error("completed tasks are not active"), { status: 404 });
+    return ordinaryGet(id);
+  };
+  clients.todoist.findCompletedTaskById = async (id, date) => {
+    assert.equal(id, historicalTaskId); assert.equal(date, legacyMapping.updatedAt);
+    return structuredClone(historical);
+  };
   clients.calendar.getEvent = async id => structuredClone(id === MASTER ? master : moved);
   for (const [provider, names] of [[clients.calendar, ["ensureTaskCorrelation", "upsertEvent", "deleteEvent"]],
     [clients.todoist, ["upsertTask", "updateRecurringOccurrence", "upsertProjectComment", "deleteComment", "deleteTask"]]]) {
