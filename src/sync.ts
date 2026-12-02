@@ -3110,6 +3110,45 @@ export class Synchronizer {
         task = liveTask;
       }
     }
+    // Legacy one-off completion comments may still identify an old
+    // occurrence. A proven live recurring series is not theirs to reclaim.
+    // Confirm both task identities and the exact provider lineage; do not
+    // treat a competing active one-off as completed history.
+    if (task && !task.due?.is_recurring && (task.is_completed || task.completed_at)
+      && event.recurringEventId && ownershipEvent.id === event.recurringEventId
+      && ownershipEvent.status === "confirmed" && ownershipEvent.recurrence?.length
+      && linkedTaskId && linkedTaskId !== task.id && !originProfile) {
+      const liveEvent = await calendar.getEvent(event.id);
+      const liveMaster = await calendar.getEvent(ownershipEvent.id);
+      const activeTaskId = liveMaster.extendedProperties?.shared?.taskId;
+      const ended = Date.parse(liveEvent.end?.dateTime || liveEvent.end?.date || "");
+      const original = recurrenceOriginalStart(liveEvent);
+      const sharedMatches = (e: CalendarEvent) => {
+        const p = e.extendedProperties?.shared || {};
+        return (!p.taskId || p.taskId === activeTaskId) && (!p.syncTaskId || p.syncTaskId === activeTaskId)
+          && (!p.syncProfile || p.syncProfile === delivery.profile)
+          && (!p.syncCalendarId || p.syncCalendarId === profiles[delivery.profile].calendarId)
+          && (!p.syncMasterEventId || p.syncMasterEventId === liveMaster.id)
+          && (!p.syncSeriesId || [liveMaster.id, liveMaster.iCalUID, activeTaskId].includes(p.syncSeriesId));
+      };
+      if (activeTaskId === linkedTaskId && liveEvent.id === event.id && liveEvent.status === "confirmed"
+        && liveEvent.recurringEventId === liveMaster.id && liveMaster.id === ownershipEvent.id
+        && liveMaster.status === "confirmed" && !liveMaster.recurringEventId && liveMaster.recurrence?.length
+        && original && Number.isFinite(ended) && ended < Date.now() - (liveEvent.end?.dateTime ? 0 : 86_400_000)
+        && startsMatch(liveEvent, task) && sharedMatches(liveEvent) && sharedMatches(liveMaster)) {
+        let activeTask: TodoistTask | undefined;
+        try { activeTask = await todoist.getTask(activeTaskId); }
+        catch (error) { if (!calendarEventGoneOnDirectRead(error)) throw error; }
+        const due = activeTask && (taskDateTime(activeTask) || activeTask.due?.date);
+        if (activeTask?.id === activeTaskId && activeTask.project_id === inventoryProjectId
+          && activeTask.due?.is_recurring && !activeTask.is_deleted && !activeTask.is_completed && !activeTask.completed_at
+          && due && compareLogicalStarts(due, eventEffectiveStart(liveEvent) || original) > 0) {
+          return this.state.audit(delivery.profile, "calendar_legacy_completed_occurrence_retained", {
+            eventId: liveEvent.id, masterEventId: liveMaster.id, taskId: task.id, activeTaskId,
+          });
+        }
+      }
+    }
     const policyCandidate = task;
     // A fully bound standalone pair can prove identity in its own project.
     // Legacy, moved, ambiguous, recurring and partially linked pairs retain
@@ -5305,7 +5344,18 @@ export class Synchronizer {
       }
     }
     if (!mapping && !pendingAnnualRecovery) {
-      const linkedEvent = nativeDeleteAlias || await calendar.findByTodoistTaskId(task.id);
+      const linkedEvent = nativeDeleteAlias || await calendar.findByTodoistTaskId(task.id,
+        lifecycle.action === "upsert" && task.due?.is_recurring ? delivery.profile : undefined);
+      // A linked live series with no project comment belongs to the native
+      // recurrence recovery path, never the ordinary one-off writer.
+      if (lifecycle.action === "upsert" && task.due?.is_recurring
+        && linkedEvent?.status === "confirmed" && linkedEvent.recurrence?.length
+        && !linkedEvent.recurringEventId && linkedEvent.extendedProperties?.shared?.taskId === task.id
+        && linkedEvent.extendedProperties.shared.syncSeriesId !== task.id
+        && linkedEvent.extendedProperties.shared.todoistPhaseBVersion !== "1") {
+        await this.applyCalendarSeries(delivery, linkedEvent, todoist);
+        return;
+      }
       const retainedLinkedEvent = linkedEvent
         ? await this.getCompletedProjection(delivery.profile, linkedEvent.id)
         : undefined;
@@ -5395,7 +5445,8 @@ export class Synchronizer {
       }
     }
     if (!existingEvent && !cancelledCalendarLink && !pendingAnnualRecovery) {
-      const linkedEvent = await calendar.findByTodoistTaskId(task.id);
+      const linkedEvent = await calendar.findByTodoistTaskId(task.id,
+        lifecycle.action === "upsert" && task.due?.is_recurring ? delivery.profile : undefined);
       if (linkedEvent?.status === "cancelled") {
         if (!readdingDue) {
           return this.state.audit(delivery.profile, "todoist_update_suppressed_cancelled_calendar", { taskId: task.id, event: payload.event_name });
