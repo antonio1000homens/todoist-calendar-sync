@@ -89,7 +89,7 @@ test("capped or circuit-blocked reconciliation keeps its durable generation pend
   assert.match(workerSource, /continuationRequired/);
 });
 
-test("webhooks never start full reconciliation and the scheduled health check queues bounded full runs", () => {
+test("webhooks never start full reconciliation and the daily trigger queues bounded full runs independently of health", () => {
   assert.match(workerSource, /let meaningfulMutation = false/);
   assert.match(workerSource, /meaningfulMutation = true/);
   assert.match(workerSource, /let calendarMutationBlocked = false/);
@@ -100,10 +100,14 @@ test("webhooks never start full reconciliation and the scheduled health check qu
   assert.match(workerSource, /calendar_sync_token_withheld_circuit_block/);
   assert.match(workerSource, /incremental_sync_completed/);
   assert.match(healthSource, /requestReconciliation/);
-  assert.match(healthSource, /SCHEDULED_RECONCILIATION_INTERVAL_MS/);
+  assert.match(healthSource, /requestDailyReconciliations/);
+  assert.match(healthSource, /reconciliationTrigger\(event\)/);
+  assert.doesNotMatch(healthSource, /SCHEDULED_RECONCILIATION_INTERVAL_MS/);
   assert.doesNotMatch(healthSource, /listDelta|listTasks/);
   assert.match(template, /ScheduleExpression:\s*rate\(5 minutes\)/);
-  assert.match(template, /State:\s*DISABLED/);
+  assert.ok(template.includes('InputTemplate: \'{"mode":"health","scheduledAt":<scheduledAt>}\''));
+  assert.ok(template.includes("ScheduleExpression: cron(0 7,8 * * ? *)"));
+  assert.ok(template.includes("State: !If [RunDailyReconciliation, ENABLED, DISABLED]"));
   const healthBlock = template.match(/ReconcilerFunction:[\s\S]*?ReconcilerFunctionEveryFifteenMinutes:/)?.[0] || "";
   assert.match(healthBlock, /Action: sqs:SendMessage/);
 });

@@ -82,3 +82,30 @@ test("projection boundaries normalize with Calendar cadence and preserve old v2 
     todoistChanged: false, calendarChanged: false,
   }, "a prior v2 raw-text hash migrates when current state proves the Calendar cadence");
 });
+
+test("the recurrence baseline uses originalStartTime while the effective due remains independently editable", () => {
+  const master = { id: "weekly", start: { dateTime: "2026-09-07T09:00:00+01:00", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY"] };
+  const event = { id: "weekly-active", recurringEventId: master.id,
+    originalStartTime: { dateTime: "2026-09-14T09:00:00+01:00" },
+    start: { dateTime: "2026-09-15T10:00:00+01:00", timeZone: "Europe/London" } };
+  const mapping = { originalStart: event.originalStartTime.dateTime, activeEffectiveStart: event.start.dateTime };
+  const task = { id: "task", due: { date: "2026-09-15", datetime: "2026-09-15T09:00:00Z",
+    timezone: "Europe/London", string: "every week at 9am", is_recurring: true } };
+  const moved = { ...task, due: { ...task.due, date: "2026-09-16", datetime: "2026-09-16T13:30:00Z",
+    string: "every week 09:00" } };
+  const baseline = providerSyncBaseline(task, event, master);
+  const after = providerSyncBaseline(moved, event, master);
+  assert.equal(after.todoist.recurrence, baseline.todoist.recurrence);
+  assert.notEqual(after.todoist.due, baseline.todoist.due);
+
+  const historicalV2 = providerSyncBaseline(task, master);
+  for (const previous of [baseline, historicalV2]) {
+    assert.deepEqual(providerRecurrenceChanges(moved, master, previous, mapping),
+      { todoistChanged: false, calendarChanged: false });
+    for (const string of ["every 2 weeks 09:00", "every week 13:30", "every week starting 2026-09-16"]) {
+      assert.deepEqual(providerRecurrenceChanges({ ...moved, due: { ...moved.due, string } }, master, previous, mapping),
+        { todoistChanged: true, calendarChanged: false }, string);
+    }
+  }
+});

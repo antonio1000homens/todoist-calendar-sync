@@ -717,8 +717,8 @@ test('recurring Calendar identity ambiguity opens a review case without repair a
   assert.equal(notifier.posted[0].context.repairEligible, false);
 });
 
-for (const mappingShape of ['master', 'occurrence']) {
-  test(`repair_from_calendar executes against a verified ${mappingShape}-based native mapping`, async () => {
+for (const mappingShape of ['master', 'occurrence', 'concurrent-edit']) {
+  test(`repair_from_calendar verifies ${mappingShape} without stale rollback`, async () => {
     process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
     const profile = 'antonio';
     const projectId = profiles[profile].todoistProjectId;
@@ -747,14 +747,16 @@ for (const mappingShape of ['master', 'occurrence']) {
       content: serializeMappingComment(mapping, projectId) };
     const tasks = new Map([[task.id, structuredClone(task)]]);
     const comments = [comment];
+    let repairWrites = 0;
     const clients = {
       todoist: {
         async listProjectComments() { return comments; },
         async getTask(id) { return structuredClone(tasks.get(id)); },
         async getTimeZone() { return 'Europe/London'; },
         async upsertTask(payload, id) {
+          repairWrites++;
           const next = { ...tasks.get(id), ...payload, id, project_id: projectId, labels: ['vehicle'], updated_at: 'todoist-v2' };
-          tasks.set(id, next);
+          tasks.set(id, mappingShape === 'concurrent-edit' ? { ...next, content: 'Concurrent user edit', updated_at: 'todoist-v3' } : next);
           return structuredClone(next);
         },
         async upsertProjectComment(_projectId, content, id) {
@@ -789,6 +791,14 @@ for (const mappingShape of ['master', 'occurrence']) {
       manual: { decisionId: decision.decisionId, action: 'repair_from_calendar', slackUserId: 'U123' } }, state);
 
     const repaired = tasks.get(task.id);
+    assert.equal(repairWrites, 1);
+    if (mappingShape === 'concurrent-edit') {
+      assert.equal(repaired.content, 'Concurrent user edit');
+      assert.equal(decisions.decisions.get(decision.decisionId).status, 'stale');
+      assert.equal(mapping.mappingRevision, 1);
+      assert.match(notifier.updated.at(-1).text, /repair write was attempted/);
+      return;
+    }
     assert.equal(repaired.content, master.summary);
     assert.deepEqual(repaired.due, { date: '2027-06-06', string: 'every 6 Jun starting 6 Jun 2027', lang: 'en', is_recurring: true });
     assert.equal(repaired.description, task.description);

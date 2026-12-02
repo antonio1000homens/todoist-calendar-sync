@@ -7,6 +7,10 @@ Transform:
   - AWS::Serverless-2016-10-31
 Description: Durable Google Calendar and Todoist synchronization owned by todoist-calendar-sync.
 
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
 Parameters:
   Stage:
     Type: String
@@ -58,6 +62,19 @@ Parameters:
     Type: String
     Default: "true"
     AllowedValues: ["true", "false"]
+  DailyReconciliationEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Enable daily full reconciliation at 08:00 Europe/London independently of health monitoring.
+  QueueHealthDepthThreshold:
+    Type: Number
+    Default: 1
+    MinValue: 1
+  QueueHealthAgeThresholdSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 1
   ErasureExecutionEnabled:
     Type: String
     Default: "false"
@@ -111,6 +128,7 @@ Parameters:
     Default: 5
 
 Conditions:
+  RunDailyReconciliation: !Equals [!Ref DailyReconciliationEnabled, "true"]
   HasBillingAlarmEmail: !Not [!Equals [!Ref BillingAlarmEmail, ""]]
   # The disabled cleanup apply flag must not drive an endless daily scan.
   # Operators can still invoke the separate dry-run CLI on demand.
@@ -575,6 +593,14 @@ Resources:
           TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED: !Ref ManualInterventionEnabled
           TODOIST_CALENDAR_SYNC_SLACK_CHANNEL: !Ref TodoistCalendarSyncSlackChannel
           SLACK_BOT_TOKEN_PARAMETER: !Ref SlackBotTokenParameter
+          QUEUE_HEALTH_WORKER_LOG_GROUP: !Ref WorkerLogGroup
+          QUEUE_HEALTH_ERASURE_LOG_GROUP: !Ref ErasureWorkerLogGroup
+          SYNC_QUEUE_URL: !Ref SyncQueue
+          DLQ_URL: !Ref SyncDlq
+          ERASURE_OPERATION_QUEUE_URL: !Ref ErasureOperationQueue
+          ERASURE_DLQ_URL: !Ref ErasureOperationDlq
+          QUEUE_HEALTH_DEPTH_THRESHOLD: !Ref QueueHealthDepthThreshold
+          QUEUE_HEALTH_AGE_THRESHOLD_SECONDS: !Ref QueueHealthAgeThresholdSeconds
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref SyncState
@@ -586,6 +612,26 @@ Resources:
             - Effect: Allow
               Action: ssm:GetParameter
               Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SlackBotTokenParameter}
+        - Statement:
+            - Effect: Allow
+              Action: sqs:GetQueueAttributes
+              Resource:
+                - !GetAtt SyncQueue.Arn
+                - !GetAtt SyncDlq.Arn
+                - !GetAtt ErasureOperationQueue.Arn
+                - !GetAtt ErasureOperationDlq.Arn
+            - Effect: Allow
+              Action:
+                - logs:StartQuery
+              Resource:
+                - !GetAtt WorkerLogGroup.Arn
+                - !GetAtt ErasureWorkerLogGroup.Arn
+            - Effect: Allow
+              Action: logs:GetQueryResults
+              Resource: "*"
+            - Effect: Allow
+              Action: cloudwatch:GetMetricData
+              Resource: "*"
     Metadata:
       BuildMethod: esbuild
       BuildProperties:
@@ -599,13 +645,15 @@ Resources:
     Properties:
       Name: !Sub ${ResourceNamePrefix}-reconcile-${Stage}
       ScheduleExpression: rate(5 minutes)
-      # Keep scheduled reconciliation off until guarded live acceptance clears
-      # the current recovery and provider-rate-limit blockers. Manual runs stay
-      # available for controlled verification.
-      State: DISABLED
+      # Health only; unknown payloads fail closed, and health cannot enqueue full runs.
+      State: ENABLED
       Targets:
         - Arn: !GetAtt ReconcilerFunction.Arn
           Id: ReconcilerFunctionEveryFifteenMinutesLambdaTarget
+          InputTransformer:
+            InputPathsMap:
+              scheduledAt: "$.time"
+            InputTemplate: '{"mode":"health","scheduledAt":<scheduledAt>}'
 
   ReconcilerFunctionEveryFifteenMinutesPermission:
     Type: AWS::Lambda::Permission
@@ -615,6 +663,35 @@ Resources:
       FunctionName: !Ref ReconcilerFunction
       Principal: events.amazonaws.com
       SourceArn: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${ResourceNamePrefix}-reconcile-${Stage}
+
+  # Two UTC candidates cover GMT/BST; the handler accepts only 08:00 London.
+  # Reuse existing scoped EventBridge permissions, without a new Scheduler role.
+  DailyReconciliationRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ResourceNamePrefix}-daily-reconcile-${Stage}
+      Description: Daily full reconciliation at 08:00 UK time, independent of health monitoring.
+      ScheduleExpression: cron(0 7,8 * * ? *)
+      State: !If [RunDailyReconciliation, ENABLED, DISABLED]
+      Targets:
+        - Arn: !GetAtt ReconcilerFunction.Arn
+          Id: DailyReconciliationTarget
+          InputTransformer:
+            InputPathsMap:
+              scheduledAt: "$.time"
+            InputTemplate: '{"mode":"daily-reconciliation","scheduledAt":<scheduledAt>}'
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 900
+            MaximumRetryAttempts: 0
+
+  DailyReconciliationPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReconcilerFunction
+      Principal: events.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt DailyReconciliationRule.Arn
 
   CompletedHistoryCleanupFunction:
     Type: AWS::Serverless::Function

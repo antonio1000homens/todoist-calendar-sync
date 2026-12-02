@@ -22,6 +22,7 @@ import {
   retainedConflictIncidentId,
 } from "./audit-policy.js";
 import { logEvent, sanitizeTelemetryDetail } from "./observability.js";
+import { DAILY_RECONCILIATION_REQUESTER, dailyReconciliationDue } from "./reconciliation-schedule.js";
 import {
   mappingEventLookupAttributes,
   mappingLookupAttributes,
@@ -721,6 +722,11 @@ export class StateRepository {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const current = await this.getReconciliationState(profile);
       const requestedAt = now();
+      // Recheck on each CAS attempt so a concurrent manual request or duplicate tick cannot supersede it.
+      if (current && reason === "scheduled" && context.requester === DAILY_RECONCILIATION_REQUESTER
+        && !dailyReconciliationDue(current, Date.parse(requestedAt))) {
+        return { state: current, shouldEnqueue: false, created: false };
+      }
       const stalledAt = current?.lastProgressAt || current?.lastStartedAt || current?.lastEnqueuedAt;
       const explicitlyRetryable = Boolean(current?.pending && (current.lastFailedAt
         || (stalledAt && Date.now() - Date.parse(stalledAt) >= 15 * 60_000)));

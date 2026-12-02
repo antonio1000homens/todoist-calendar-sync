@@ -4,7 +4,7 @@ import { SSMClient } from '@aws-sdk/client-ssm';
 process.env.STATE_TABLE_NAME ||= 'test-reconciliation-state';
 const { StateRepository, reconciliationRunStatus } = await import('../dist/repository.js');
 const { ManualInterventionService, SlackManualNotifier, MANUAL_DECISION_CATALOG } = await import('../dist/manual-intervention.js');
-const { checkReconciliationHealth } = await import('../dist/reconcile.js');
+const { checkReconciliationHealth, requestDailyReconciliations } = await import('../dist/reconcile.js');
 const { deliverPendingReconciliationOutcome, formatReconciliationOutcome } = await import('../dist/reconciliation-outcomes.js');
 const { ReviewStore } = await import('../dist/review-store.js');
 const { reconciliationDatabase } = await import('./support/reconciliation-state.mjs');
@@ -142,12 +142,12 @@ test('health retries a failed alert post and only deduplicates confirmed deliver
   assert.equal(calls.length, 2);
 });
 
-test('scheduled health queues a full reconciliation when the profile has no prior run', async (t) => {
+test('daily reconciliation queues a full reconciliation when the profile has no prior run', async (t) => {
   reconciliationDatabase(t);
   const queued = [];
   let held = false;
   const state = { async getReconciliationState() { return undefined; } };
-  await checkReconciliationHealth(state, { enabled: false }, ['antonio', 'home'], {}, async () => {
+  await requestDailyReconciliations(state, ['antonio', 'home'], async () => {
     held = true;
     return async () => { held = false; };
   }, async profile => {
@@ -159,13 +159,12 @@ test('scheduled health queues a full reconciliation when the profile has no prio
   assert.equal(held, false);
 });
 
-test('scheduled health leaves an active or recently completed full run alone', async () => {
+test('daily reconciliation leaves an active or same-day completed run alone', async () => {
   const recent = { profile: 'home', pending: false, reason: 'scheduled', status: 'succeeded',
     lastCompletedAt: new Date().toISOString() };
   const queued = [];
   const state = { async getReconciliationState() { return recent; } };
-  const manual = { enabled: false, async retireStaleReconciliationIncidents() {} };
-  await checkReconciliationHealth(state, manual, ['home'], {}, async () => async () => {},
+  await requestDailyReconciliations(state, ['home'], async () => async () => {},
     async profile => { queued.push(profile); });
   assert.deepEqual(queued, []);
 });
@@ -216,7 +215,7 @@ test('stuck incidents persist structured generation diagnostics without exposing
   assert.equal(incident.context.progressCheckpoint.afterTaskId, 'task-25');
   assert.equal(incident.context.failureContext.taskId, 'task-7');
   assert.equal(incident.context.detail.includes('secret-bearing'), false);
-  assert.match(incident.context.queueStateNote, /not queried/);
+  assert.match(incident.context.queueStateNote, /reported separately by queue health monitoring/);
 });
 
 test('monitor-only stalls are labeled without inferring a worker failure or raw cause', async (t) => {
@@ -346,4 +345,63 @@ test('coalesced acknowledgements obtain the active Slack thread permalink', asyn
   const notifier = new SlackManualNotifier();
   assert.equal(await notifier.reconciliationLocation('CFIRST', '1.000'), '<https://example.slack.com/archives/CFIRST/p1000|active reconciliation thread>');
   assert.deepEqual(calls[0], { method: 'chat.getPermalink', payload: { channel: 'CFIRST', message_ts: '1.000' } });
+});
+
+test('daily reconciliation leaves an old pending failure alone and processes other profiles', async () => {
+  const queued = [];
+  const state = { async getReconciliationState(profile) {
+    return profile === 'home' ? { pending: true, lastFailedAt: '2026-10-01T10:00:00Z' } : undefined;
+  } };
+  await requestDailyReconciliations(state, ['home','work'], async () => async () => {},
+    async profile => { queued.push(profile); return { queued: true }; });
+  assert.deepEqual(queued, ['work']);
+});
+
+test('light health tick skips idle profiles without admission leases or outbox queries', async () => {
+  const reads=[];
+  const state={async getReconciliationState(profile){reads.push(profile);return profile==='home'?{pending:false,status:'succeeded'}:undefined;},
+    async listPendingReconciliationOutcomes(){assert.fail('idle outbox query');}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.fail('idle incident sweep');}};
+  await checkReconciliationHealth(state,manual,['home','work'],{},async()=>{assert.fail('idle admission lease');},false);
+  assert.deepEqual(reads,['home','work']);
+});
+test('light health tick detects a stalled run under admission without querying outboxes', async () => {
+  const current=run({status:'running',lastProgressAt:old});
+  let held=false,reads=0,alerts=0,sweeps=0;
+  const state={async getReconciliationState(){reads++;assert.equal(held,reads===2);return current;},
+    async listPendingReconciliationOutcomes(){assert.fail('light tick outbox query');},
+    async markReconciliationHealthAlert(){assert.equal(held,true);alerts++;}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.equal(held,true);sweeps++;},
+    async alertReconciliationNeeded(){assert.equal(held,true);return true;}};
+  await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
+  assert.equal(reads,2);assert.equal(alerts,1);assert.equal(sweeps,1);assert.equal(held,false);
+});
+test('light tick re-reads under admission and skips a generation that became idle', async () => {
+  let reads=0,held=false;
+  const state={async getReconciliationState(){reads++;return reads===1?run({status:'running'}):run({pending:false,status:'succeeded'});},
+    async listPendingReconciliationOutcomes(){assert.fail('idle outbox query');}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.fail('idle sweep');},
+    async alertReconciliationNeeded(){assert.fail('stale preflight alert');}};
+  await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
+  assert.equal(reads,2);assert.equal(held,false);
+});
+test('maintenance tick visits idle profiles and retries historical outbox even with no current run', async t => {
+  let held=false,outboxReads=0,repairReads=0,sweeps=0;
+  t.mock.method(ReviewStore.prototype,'pendingNotifications',async()=>{assert.equal(held,true);repairReads++;return [];});
+  const state={async getReconciliationState(profile){assert.equal(held,true);return profile==='home'?run({pending:false,status:'succeeded'}):undefined;},
+    async listPendingReconciliationOutcomes(){assert.equal(held,true);outboxReads++;return [];}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){assert.equal(held,true);sweeps++;}};
+  await checkReconciliationHealth(state,manual,['home','work'],{},async()=>{held=true;return async()=>{held=false;};},true);
+  assert.equal(outboxReads,2);assert.equal(repairReads,2);assert.equal(sweeps,1);assert.equal(held,false);
+});
+test('current pending notification bypasses the light tick and retains prompt delivery', async t => {
+  let held=false,preserved=0,queried=0;
+  const current=run({pending:false,status:'succeeded',notificationPending:true});
+  t.mock.method(ReviewStore.prototype,'pendingNotifications',async()=>[]);
+  const state={async getReconciliationState(){return current;},
+    async preserveReconciliationOutcome(){assert.equal(held,true);preserved++;},
+    async listPendingReconciliationOutcomes(){assert.equal(held,true);queried++;return [];}};
+  const manual={enabled:true,async retireStaleReconciliationIncidents(){}};
+  await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
+  assert.equal(preserved,1);assert.equal(queried,1);assert.equal(held,false);
 });

@@ -291,3 +291,21 @@ test('superseded and already-failed deliveries cannot restart provider work', as
   assert.equal(await state.beginReconciliation('home', 'superseded'), false);
   assert.equal(await state.beginReconciliation('home', 'old'), false);
 });
+
+test('daily request guard rejects even a stale pending generation without replacing it', async t => {
+  const previous = run({ lastFailedAt: old, status: 'failed' });
+  const db = reconciliationDatabase(t, [previous]);
+  const result = await new StateRepository().requestReconciliation('home', 'scheduled', { requester: 'daily-scheduler' });
+  assert.equal(result.created, false);
+  assert.equal(result.shouldEnqueue, false);
+  assert.equal(db.get('RECONCILE#home').generation, 'old');
+});
+test('duplicate daily request after a same-day terminal result does not create a generation', async t => {
+  const today = new Date().toISOString();
+  const previous = run({ pending: false, status: 'succeeded', requestedAt: today, lastRequestedAt: today, lastCompletedAt: today });
+  const db = reconciliationDatabase(t, [previous]);
+  const result = await new StateRepository().requestReconciliation('home', 'scheduled', { requester: 'daily-scheduler' });
+  assert.equal(result.created, false);
+  assert.equal(result.shouldEnqueue, false);
+  assert.equal(db.get('RECONCILE#home').generation, 'old');
+});

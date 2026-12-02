@@ -11,6 +11,7 @@ import {
   uniqueProjectTaskMappingForEvent,
   calendarResourceAbsent,
   calendarOwnedRecurrenceCorrelationMatches,
+  recurringCompletionChecks,
   sameProviderInstant,
   unsupportedCalendarRecurrencePreserved,
 } from "./production-e2e-assertions.mjs";
@@ -796,7 +797,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         ...(movedCurrentTask.due.timezone ? { timezone: movedCurrentTask.due.timezone } : {}),
       },
     });
-    await poll(
+    const restoredTodoistCurrent = await poll(
       `${profile} Todoist current occurrence due restoration`, timeoutMs,
       async () => {
         const [task, instance, master] = await Promise.all([
@@ -816,45 +817,54 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       profile, instanceOnly: true, originalStartPreserved: true, recurrenceRulePreserved: true,
     });
 
-    let nextDue = completedDue;
+    // Use the actual restored due serialization when issuing the guarded
+    // completion command; progress itself is keyed by the immutable start.
+    let nextDue = restoredTodoistCurrent.task.due?.datetime || restoredTodoistCurrent.task.due?.date;
+    let completedOriginalStart = immutableOriginalStart;
     const completionResults = [];
     for (let occurrence = 1; occurrence <= 2; occurrence += 1) {
+      const nextInstance = occurrence === 1 ? movedInstance : followingInstance;
+      const expectedDue = occurrence === 1
+        ? movedStart.toISOString() : nextInstance.start?.dateTime || nextInstance.start?.date;
+      const expectedOriginalStart = nextInstance.originalStartTime?.dateTime || nextInstance.originalStartTime?.date;
+      if (!nextDue || !expectedDue || !expectedOriginalStart || !completedOriginalStart) {
+        throw new Error("Recurring completion acceptance requires verified occurrence boundaries");
+      }
       const completionResult = await todoist.completeTask(recurringTaskId, nextDue);
       if (!["completed", "already_completed"].includes(completionResult)) {
         throw new Error(`Recurring Todoist completion ${occurrence} was not accepted: ${completionResult}`);
       }
-      const advancedTask = await poll(
-        `${profile} recurring task ID preservation after completion ${occurrence}`,
-        timeoutMs,
-        () => todoist.getTask(recurringTaskId),
-        (candidate) => candidate.id === recurringTaskId && candidate.due?.is_recurring
-          && (candidate.due?.datetime || candidate.due?.date) !== nextDue,
-      );
-      const advancedDue = advancedTask.due?.datetime || advancedTask.due?.date;
-      if (!advancedDue) throw new Error("Recurring Todoist task lost its next due date");
-      if (occurrence === 1 && (!timestampsMatch(advancedDue, movedStart.toISOString())
-        || advancedTask.content !== exceptionTitle || !advancedTask.due?.is_recurring)) {
-        throw new Error("Completing the current item did not apply the moved future Calendar exception without flattening recurrence");
-      }
-      const expectedFollowingStart = followingInstance.start?.dateTime || followingInstance.start?.date;
-      if (occurrence === 2 && (expectedFollowingStart?.includes("T")
-        ? !timestampsMatch(advancedDue, expectedFollowingStart)
-        : advancedDue !== expectedFollowingStart)) {
-        throw new Error("Completion did not skip the cancelled occurrence and return to the Calendar recurrence cadence");
-      }
-      const advancedMapping = await poll(
-        `${profile} recurrence progress persistence after completion ${occurrence}`,
-        timeoutMs,
-        () => providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
-        (mapping) => mapping?.taskId === recurringTaskId && mapping.calendarProgressVersion === 1
-          && (mapping.completedThroughOriginalStart === nextDue
-            || timestampsMatch(mapping.completedThroughOriginalStart, nextDue)),
-      );
-      if (advancedMapping.eventId !== recurringEventId || advancedTask.id !== recurringTaskId) {
-        throw new Error("Calendar recurrence completion changed the provider-native identity");
+      let checks;
+      let advanced;
+      try {
+        advanced = await poll(
+          `${profile} recurring task and mapping convergence after completion ${occurrence}`,
+          timeoutMs,
+          async () => {
+            const [task, mapping] = await Promise.all([
+              todoist.getTask(recurringTaskId),
+              providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+            ]);
+            return { task, mapping };
+          },
+          ({ task, mapping }) => {
+            checks = recurringCompletionChecks({
+              task, mapping, taskId: recurringTaskId, masterEventId: recurringEventId,
+              nextInstanceId: nextInstance.id, expectedDue, expectedOriginalStart,
+              completedOriginalStart, expectedTitle: occurrence === 1 ? exceptionTitle : undefined,
+            });
+            return Object.values(checks).every(Boolean);
+          },
+        );
+      } catch (error) {
+        if (error instanceof AcceptanceTimeoutError && checks) {
+          log("recurrence_completion_convergence_failed", { profile, occurrence, ...checks });
+        }
+        throw error;
       }
       completionResults.push(completionResult);
-      nextDue = advancedDue;
+      nextDue = advanced.task.due?.datetime || advanced.task.due?.date;
+      completedOriginalStart = expectedOriginalStart;
     }
     log("recurrence_completions_verified", { profile, count: completionResults.length });
 
