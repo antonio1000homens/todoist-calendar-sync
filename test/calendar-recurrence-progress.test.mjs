@@ -1380,3 +1380,46 @@ test("mapped outstanding selector preserves overdue native due but rejects unpro
   assert.equal(choose([old, next], task, mapping, { ...master,
     extendedProperties: { shared: { taskId: "other-task" } } }), undefined);
 });
+
+
+test("historical completed one-off cannot reclaim a moved occurrence linked to a live native recurring task", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T10:20:29Z") });
+  const state = new FakeState();
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const currentTaskId = "current-recurring-task", historicalTaskId = "completed-one-off";
+  const shared = { taskId: currentTaskId, syncTaskId: currentTaskId, syncProfile: PROFILE,
+    syncCalendarId: profiles[PROFILE].calendarId, syncMasterEventId: MASTER, syncSeriesId: SERIES };
+  const moved = { ...instance("historical-moved", "2026-04-29T09:30:00Z", "2026-04-29T10:30:00Z"),
+    originalStartTime: { dateTime: "2026-04-23T09:00:00Z", timeZone: "Europe/London" },
+    extendedProperties: { shared: { ...shared } } };
+  const master = { ...masterEvent(), start: { dateTime: "2026-04-23T09:00:00Z" },
+    end: { dateTime: "2026-04-23T10:00:00Z" }, recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4"],
+    extendedProperties: { shared: { ...shared } } };
+  const legacyMapping = { profile: PROFILE, projectId, eventId: moved.id, taskId: historicalTaskId,
+    updatedAt: "2026-04-29T12:00:00Z" };
+  const comment = { id: "old-completed-mapping", project_id: projectId, content: serializeMappingComment(legacyMapping, projectId) };
+  const clients = fakeClients(state, [moved], undefined, undefined, undefined, [comment]);
+  const historical = { id: historicalTaskId, project_id: projectId, content: moved.summary, description: "",
+    due: { datetime: moved.start.dateTime, timezone: "Europe/London", is_recurring: false },
+    is_completed: true, completed_at: "2026-04-29T12:00:00Z" };
+  const current = { id: currentTaskId, project_id: projectId, content: moved.summary, description: "",
+    due: { datetime: "2026-12-03T10:00:00Z", timezone: "Europe/London", is_recurring: true, string: "every 4 weeks at 10am" } };
+  clients.tasks.set(historical.id, historical);
+  clients.tasks.set(current.id, current);
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(moved)], nextSyncToken: "next" });
+  clients.calendar.getEvent = async id => structuredClone(id === MASTER ? master : moved);
+  for (const [provider, names] of [[clients.calendar, ["ensureTaskCorrelation", "upsertEvent", "deleteEvent"]],
+    [clients.todoist, ["upsertTask", "updateRecurringOccurrence", "upsertProjectComment", "deleteComment", "deleteTask"]]]) {
+    for (const name of names) provider[name] = async () => { throw new Error("unexpected provider write: " + name); };
+  }
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const before = structuredClone({ master, moved, historical, current, comments: clients.projectComments });
+  for (const suffix of ["first", "retry"]) {
+    await sync.process({ id: "historical-delta-" + suffix, kind: "calendar", profile: PROFILE, mode: "aws",
+      receivedAt: "2026-12-02T10:20:29Z", headers: {}, body: "" });
+  }
+  assert.equal(state.audits.filter(x => x.action === "calendar_legacy_completed_occurrence_retained").length, 2);
+  assert.equal(state.operations.length, 0);
+  assert.deepEqual({ master, moved, historical: clients.tasks.get(historical.id), current: clients.tasks.get(current.id),
+    comments: clients.projectComments }, before);
+});
