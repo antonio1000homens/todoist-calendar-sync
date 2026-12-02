@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { profiles } from "../dist/config.js";
+import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { mappingFromProjectMappingComment, parseMappingComment, serializeDeletionTombstoneComment, serializeMappingComment } from "../dist/mapping-comments.js";
 import { isSafeCalendarDeletionReplay } from "../dist/safe-provider-replay.js";
 import {
@@ -1130,4 +1131,112 @@ test("native outstanding correlation fails closed for ambiguous, cancelled and f
   assert.equal(selectNativeOutstandingSuccessor([{ ...current, recurringEventId: "different-master" }], task, mapping), undefined);
   assert.equal(selectNativeOutstandingSuccessor([{ ...current, originalStartTime: undefined }], task, mapping), undefined);
   assert.equal(selectNativeOutstandingSuccessor([current], { ...task, due: { ...task.due, is_recurring: false } }, mapping), undefined);
+});
+
+function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, sharedOverride = {} } = {}) {
+  const previous = { ...instance("previous", "2026-01-01", "2026-01-02"), etag: "previous-1" };
+  const next = { ...instance("outstanding", "2026-01-02", "2026-01-03"), etag: "outstanding-1" };
+  const link = linkFor(previous, todoistOrigin ? {
+    seriesId: "task-current", eventId: MASTER, owner: "todoist",
+  } : { calendarProgressVersion: legacy ? undefined : 1 });
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const calendarId = profiles[PROFILE].calendarId;
+  const master = {
+    ...masterEvent(), etag: "master-1", updated: "2026-01-01T00:00:00Z",
+    start: previous.start, end: previous.end, recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: {
+      syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: calendarId,
+      syncEventId: MASTER, syncMasterEventId: MASTER, syncSeriesId: link.seriesId,
+      taskId: link.taskId, syncTaskId: link.taskId, syncActiveInstanceId: previous.id,
+      syncOriginalStart: link.originalStart, syncActiveEffectiveStart: link.activeEffectiveStart,
+      ...(link.calendarProgressVersion === 1 ? { syncProgressVersion: "1" } : {}),
+      ...sharedOverride,
+    } },
+  };
+  const oldTask = { id: link.taskId, project_id: projectId, content: previous.summary, description: "",
+    due: { date: previous.start.date, string: "every day", is_recurring: true } };
+  const originalMapping = { ...mappingFromLink(link), projectId, calendarId, mappingRevision: 1,
+    syncBaseline: providerSyncBaseline(oldTask, previous, master) };
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [previous, next], link, master, "every day", [{
+    id: "provider-mapping", project_id: projectId,
+    content: serializeMappingComment(originalMapping, projectId),
+  }]);
+  clients.tasks.set(link.taskId, { ...oldTask, due: { ...oldTask.due, date: next.start.date } });
+  let calendarWrites = 0;
+  clients.calendar.ensureTaskCorrelation = async (id, taskId, expectedTaskId, mapping, expectedEtag) => {
+    assert.equal(id, MASTER);
+    assert.equal(taskId, link.taskId);
+    assert.equal(expectedTaskId, link.taskId);
+    if (clients.failures.masterRace) master.etag = "raced-etag";
+    if (master.etag !== expectedEtag) throw Object.assign(new Error("master version changed"), { status: 412 });
+    const shared = master.extendedProperties.shared;
+    if (shared.syncActiveInstanceId !== mapping.activeInstanceId) {
+      calendarWrites += 1;
+      Object.assign(shared, { syncActiveInstanceId: mapping.activeInstanceId,
+        syncOriginalStart: mapping.originalStart, syncActiveEffectiveStart: mapping.activeEffectiveStart });
+      master.etag = "master-" + (calendarWrites + 1);
+      master.updated = "2026-01-02T00:00:00Z";
+    }
+    return structuredClone(master);
+  };
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const readMapping = () => mappingFromProjectMappingComment(parseMappingComment(clients.projectComments[0]));
+  return { sync, state, clients, master, previous, next, readMapping, calendarWrites: () => calendarWrites };
+}
+
+for (const todoistOrigin of [false, true]) {
+  test(`native outstanding reconciliation repairs both provider links and converges again (Todoist origin: ${todoistOrigin})`, async () => {
+    const f = nativeOutstandingFixture({ todoistOrigin });
+    const before = structuredClone(f.master.recurrence);
+    const first = await f.sync.reconcile(PROFILE);
+    assert.equal(first.repaired, 1);
+    assert.equal(f.readMapping().activeInstanceId, f.next.id);
+    assert.equal(f.readMapping().eventId, todoistOrigin ? MASTER : f.next.id);
+    assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, f.next.id);
+    assert.equal(f.readMapping().completedThroughOriginalStart, undefined);
+    assert.deepEqual(f.master.recurrence, before);
+    assert.equal(f.calendarWrites(), 1);
+    assert.equal(f.clients.todoistUpserts.length, 0);
+    assert.equal(f.clients.recurringUpdates.length, 0);
+    assert.equal(f.clients.calendarUpserts.length, 0);
+    assert.equal(f.state.completedProjections.length, 0);
+    const second = await f.sync.reconcile(PROFILE);
+    assert.equal(second.converged, 1);
+    assert.equal(f.calendarWrites(), 1);
+  });
+}
+
+test("native outstanding reconciliation recovers the exact Calendar-first partial write", async () => {
+  const f = nativeOutstandingFixture();
+  f.clients.failures.mappingUpdate = true;
+  await assert.rejects(f.sync.reconcile(PROFILE), /injected provider mapping update failure/);
+  assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, f.next.id);
+  assert.equal(f.readMapping().activeInstanceId, f.previous.id);
+  f.clients.failures.mappingUpdate = false;
+  const result = await f.sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 1);
+  assert.equal(f.readMapping().activeInstanceId, f.next.id);
+  assert.equal(f.calendarWrites(), 1);
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+});
+
+test("native outstanding reconciliation rejects contradictory identity, legacy mirrors and master races before writing", async () => {
+  for (const options of [
+    { sharedOverride: { syncSchemaVersion: "1" } },
+    { sharedOverride: { syncEventId: "wrong" } },
+    { sharedOverride: { syncSeriesId: "wrong" } },
+    { legacy: true },
+  ]) {
+    const f = nativeOutstandingFixture(options);
+    const result = await f.sync.reconcile(PROFILE);
+    assert.equal(result.repaired, 0);
+    assert.equal(f.calendarWrites(), 0);
+    assert.equal(f.readMapping().activeInstanceId, f.previous.id);
+  }
+  const f = nativeOutstandingFixture();
+  f.clients.failures.masterRace = true;
+  await assert.rejects(f.sync.reconcile(PROFILE), /master version changed/);
+  assert.equal(f.calendarWrites(), 0);
+  assert.equal(f.readMapping().activeInstanceId, f.previous.id);
 });
