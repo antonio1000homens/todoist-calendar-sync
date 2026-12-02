@@ -38,7 +38,7 @@ test("one matching legacy survivor is upgraded to durable proof while repairing 
   };
   try {
     await state.putCompletedCalendarProjection(p);
-    assert.equal(writes.length, 3);
+    assert.equal(writes.length, 4, "retirement reservation fence joins proof and Calendar-write conditions");
     const repair = writes.find(item => item.Put?.Item.pk.startsWith("COMPLETED_TASK#")).Put;
     assert.equal(repair.Item.expiresAt, undefined);
     assert.match(repair.ConditionExpression, /attribute_not_exists\(pk\)/);
@@ -59,18 +59,20 @@ test("conflicting surviving history stops the write", async () => {
   } finally { documentClient.send = original; }
 });
 
-test("a later verified completion replaces only a matching reopened standalone proof", async () => {
+test("a later verified completion replaces matching reopened standalone proof, including one-sided survivors", async () => {
   const original = documentClient.send;
   const previous = projection(new Date(Date.now() - 14 * 24 * 60 * 60_000).toISOString());
   const next = projection(new Date(Date.now() - 60_000).toISOString());
   const priorRows = [
     { ...previous, reopenedAt: new Date(Date.now() - 2 * 24 * 60 * 60_000).toISOString() },
-    { ...previous, reopenedAt: new Date(Date.now() - 2 * 24 * 60 * 60_000).toISOString() },
+    undefined,
   ];
   let writes;
   documentClient.send = async command => {
-    if (command instanceof GetCommand) return { Item: command.input.Key.pk.startsWith("COMPLETED_EVENT#")
-      ? priorRows[0] : priorRows[1] };
+    if (command instanceof GetCommand) {
+      const index = command.input.Key.pk.startsWith("COMPLETED_EVENT#") ? 0 : 1;
+      return priorRows[index] ? { Item: priorRows[index] } : {};
+    }
     if (command instanceof TransactWriteCommand) { writes = command.input.TransactItems; return {}; }
     throw new Error("Unexpected command " + command.constructor.name);
   };
@@ -78,8 +80,17 @@ test("a later verified completion replaces only a matching reopened standalone p
     await state.putCompletedCalendarProjection(next);
     const replacements = writes.filter(item => item.Put?.Item.eventId === next.eventId);
     assert.equal(replacements.length, 2);
+    assert.equal(replacements.filter(item => /reopenedAt = :reopened/.test(item.Put.ConditionExpression)).length, 1);
     assert.ok(replacements.every(item => item.Put.Item.completedAt === next.completedAt
-      && item.Put.Item.expiresAt === undefined && /reopenedAt = :reopened/.test(item.Put.ConditionExpression)));
+      && item.Put.Item.expiresAt === undefined));
+    for (const item of writes) {
+      const op = item.ConditionCheck || item.Put || item.Update;
+      const expression = op.ConditionExpression || "";
+      const used = new Set([...expression.matchAll(/:[A-Za-z0-9_]+/g)].map(match => match[0]));
+      const supplied = Object.keys(op.ExpressionAttributeValues || {});
+      assert.deepEqual(supplied.filter(name => !used.has(name)), [], "no unused expression values");
+      for (const name of used) assert.ok(supplied.includes(name), `missing expression value ${name}`);
+    }
   } finally { documentClient.send = original; }
 });
 

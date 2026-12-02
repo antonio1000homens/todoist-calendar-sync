@@ -1493,10 +1493,16 @@ export class SyncControls {
   async claim(refs: EntityRef[], operationId: string): Promise<void> {
     if (!refs.length) return;
     for (const ref of [...new Map(refs.map(item => [entityKey(item), item])).values()]) await admitEntityRef(ref);
-    await client.send(new TransactWriteCommand({ TransactItems: [...new Map(refs.map(ref => [entityKey(ref), ref])).values()].map(ref => ({ Update: {
+    const unique = [...new Map(refs.map(ref => [entityKey(ref), ref])).values()];
+    await client.send(new TransactWriteCommand({ TransactItems: [
+      ...unique.filter(ref => ref.side === "todoist").map(ref => ({ ConditionCheck: {
+        TableName: reviewTable(), Key: key(`MAPPING_RETIREMENT#${ref.id}`),
+        ConditionExpression: "attribute_not_exists(pk)",
+      } })),
+      ...unique.map(ref => ({ Update: {
       TableName: reviewTable(), Key: key(`SYNC_CONTROL#${entityKey(ref)}`), UpdateExpression: "SET activeRepair = :id",
       ConditionExpression: "attribute_not_exists(activeRepair) OR activeRepair = :id", ExpressionAttributeValues: { ":id": operationId },
-    } })) }));
+    } }))] }));
   }
   // Atomically release an unapplied failed repair, checking the controls from its preview.
   async releaseUnapplied(

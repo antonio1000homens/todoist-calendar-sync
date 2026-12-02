@@ -345,6 +345,26 @@ test("v1 checked completion reaches reconciliation through the real exact-read a
   assert.deepEqual(clients.metrics.calendarDeletes, []);
 });
 
+test("v1 unchecked task with null completed_at invalidates the exact retained proof before grace return", async () => {
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const completedAt = new Date(Date.now() - 60_000).toISOString();
+  const raw = task({ checked: false, is_completed: false, completed_at: null, is_deleted: false });
+  const e = event();
+  const state = new FakeState(m);
+  state.completedPair = { event: { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt },
+    task: { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt } };
+  state.completedProjections.set(`home:${m.eventId}`, state.completedPair.event);
+  const clients = fakeClients({ listedTasks: [], taskById: new Map([[raw.id, raw]]), calendarEvents: new Map([[e.id, e]]) });
+  const pair = await clients.factory("home");
+  pair.todoist = { ...pair.todoist, getTask: async id => { assert.equal(id, m.taskId); return raw; } };
+  const reconciler = makeReconciler({ state, store: new FakeStore(m, baseline(task(), e)), clients });
+  assert.equal(await reconciler.reconcileMapping("home", m, undefined, pair), "noop");
+  assert.equal(state.completedPair.event.reopenedAt, raw.updated_at);
+  assert.equal(state.completedPair.task.reopenedAt, raw.updated_at);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
 test("a fresh exact completed standalone pair retires its mapping after seven full days", async () => {
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
@@ -363,6 +383,23 @@ test("a fresh exact completed standalone pair retires its mapping after seven fu
   assert.equal(state.retirement.completedAt, completedAt);
   assert.equal(state.retirement.baselineUpdatedAt, store.baselines.get(`home:${m.taskId}`).updatedAt);
   assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
+test("retirement reservation loss prevents project-comment deletion", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const completed = task({ is_completed: true, completed_at: completedAt });
+  const e = event();
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  state.beginMappingRetirement = async () => undefined;
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+  const result = await makeReconciler({ state, store: new FakeStore(m, baseline(task(), e)), clients }).reconcile("home");
+  assert.equal(result.counts.blocked, 1);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
 });

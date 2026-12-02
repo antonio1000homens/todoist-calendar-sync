@@ -1265,7 +1265,8 @@ export class StateRepository {
       [key(`TASKOWNER#${mapping.taskId}`,"MAP"),mappingOwnerLookupAttributes(mapping)]] as const) {
       rows.set(rowKey(k),{...rows.get(rowKey(k)),key:k,item:{...mapping,...k,...attributes}});
     }
-    const tx: Array<Record<string,unknown>> = [];
+    const tx: Array<Record<string,unknown>> = [{ConditionCheck:{TableName:table,
+      Key:key(`MAPPING_RETIREMENT#${mapping.taskId}`),ConditionExpression:"attribute_not_exists(pk)"}}];
     for (const row of rows.values()) {
       const old = row.old;
       const condition = old ? {ConditionExpression:"#p = :p AND taskId = :t AND eventId = :e AND updatedAt = :v",ExpressionAttributeNames:{"#p":"profile"},ExpressionAttributeValues:{":p":old.profile,":t":old.taskId,":e":old.eventId,":v":old.updatedAt}}
@@ -1293,6 +1294,8 @@ export class StateRepository {
     const item = { ...mapping, updatedAt: now() };
     await client.send(new TransactWriteCommand({
       TransactItems: [
+        { ConditionCheck: { TableName: this.ensureTable(), Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+          ConditionExpression: "attribute_not_exists(pk)" } },
         { Put: { TableName: this.ensureTable(), Item: { ...item, ...key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"), ...mappingEventLookupAttributes(mapping) } } },
         { Put: { TableName: this.ensureTable(), Item: { ...item, ...key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), ...mappingLookupAttributes(mapping) } } },
         { Put: { TableName: this.ensureTable(), Item: { ...item, ...key(`TASKOWNER#${mapping.taskId}`, "MAP"), ...mappingOwnerLookupAttributes(mapping) } } },
@@ -1624,6 +1627,8 @@ export class StateRepository {
     };
     const samePrevious = "#profile = :profile AND taskId = :task AND eventId = :event AND updatedAt = :updated AND recurrenceOwner = :owner AND masterEventId = :master AND seriesId = :series";
     const tx: Array<Record<string, unknown>> = [
+      { ConditionCheck: { TableName: table, Key: key(`MAPPING_RETIREMENT#${discardedTaskId}`), ConditionExpression: "attribute_not_exists(pk)" } },
+      { ConditionCheck: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`), ConditionExpression: "attribute_not_exists(pk)" } },
       { Delete: { TableName: table, Key: key(`EVENT#${previousMapping.profile}#${previousMapping.eventId}`, "MAP"), ConditionExpression: samePrevious, ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: previousValues } },
       { Delete: { TableName: table, Key: key(`TASK#${previousMapping.profile}#${discardedTaskId}`, "MAP"), ConditionExpression: samePrevious, ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: previousValues } },
       { Delete: { TableName: table, Key: key(`TASKOWNER#${discardedTaskId}`, "MAP"), ConditionExpression: samePrevious, ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: previousValues } },
@@ -1670,6 +1675,8 @@ export class StateRepository {
     try {
       await client.send(new TransactWriteCommand({
         TransactItems: [
+          { ConditionCheck: { TableName: this.ensureTable(), Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+            ConditionExpression: "attribute_not_exists(pk)" } },
           {
             Delete: {
               TableName: this.ensureTable(),
@@ -1967,6 +1974,8 @@ export class StateRepository {
     try {
       await client.send(new TransactWriteCommand({
         TransactItems: [
+          { ConditionCheck: { TableName: this.ensureTable(), Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+            ConditionExpression: "attribute_not_exists(pk)" } },
           { Delete: { TableName: this.ensureTable(), Key: key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP") } },
           { Delete: { TableName: this.ensureTable(), Key: key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP") } },
           {
@@ -2087,6 +2096,7 @@ export class StateRepository {
     });
     try {
       await client.send(new TransactWriteCommand({TransactItems:[
+        {ConditionCheck:{TableName:table,Key:key(`MAPPING_RETIREMENT#${mapping.taskId}`),ConditionExpression:"attribute_not_exists(pk)"}},
         {Delete:{TableName:table,Key:key(`EVENT#${mapping.profile}#${mapping.eventId}`,"MAP"),...conditions()}},
         {Delete:{TableName:table,Key:key(`TASK#${mapping.profile}#${mapping.taskId}`,"MAP"),...conditions()}},
         {Delete:{TableName:table,Key:key(`TASKOWNER#${mapping.taskId}`,"MAP"),...conditions(true)}},
@@ -2152,6 +2162,7 @@ export class StateRepository {
       return {ConditionCheck:{TableName:table,Key:rowKey,...condition(expected)}};
     };
     const items:Array<Record<string,unknown>>=[
+      {ConditionCheck:{TableName:table,Key:key(`MAPPING_RETIREMENT#${taskId}`),ConditionExpression:"attribute_not_exists(pk)"}},
       ...(eventMapping
         ? [{Delete:{TableName:table,Key:key(`EVENT#${profile}#${eventId}`,"MAP"),...condition(eventMapping)}}]
         : [{ConditionCheck:{TableName:table,Key:key(`EVENT#${profile}#${eventId}`,"MAP"),ConditionExpression:"attribute_not_exists(pk)"}}]),
@@ -2338,30 +2349,70 @@ export class StateRepository {
    * undefined when the bounded query is incomplete or exceeds its transaction
    * budget; it never walks the completed-history table globally. */
   async readCompletedSeriesRetirementEvidence(profile: Profile, taskId: string, seriesId: string,
-    maxRows = 20): Promise<{ projections: CompletedCalendarProjection[]; certificate?: Record<string, unknown> } | undefined> {
+    maxRows = 20): Promise<{ projections: CompletedCalendarProjection[]; certificate?: Record<string, unknown>;
+      hasMore: boolean } | undefined> {
     if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > 20) return undefined;
-    const projections: CompletedCalendarProjection[] = [];
-    let cursor: Record<string, unknown> | undefined;
-    for (let page = 0; page < 3; page += 1) {
-      const result = await client.send(new QueryCommand({
+    const result = await client.send(new QueryCommand({
         TableName: this.ensureTable(), ConsistentRead: true,
         KeyConditionExpression: "pk = :pk AND begins_with(sk, :event)",
         ExpressionAttributeValues: { ":pk": `COMPLETED_TASK#${profile}#${taskId}`, ":event": "EVENT#" },
-        ExclusiveStartKey: cursor, Limit: maxRows + 1,
+        Limit: maxRows + 1,
       }));
-      projections.push(...(result.Items || []) as CompletedCalendarProjection[]);
-      if (projections.length > maxRows) return undefined;
-      cursor = result.LastEvaluatedKey as Record<string, unknown> | undefined;
-      if (!cursor) break;
-      if (page === 2) return undefined;
-    }
+    const fetched = (result.Items || []) as CompletedCalendarProjection[];
+    const hasMore = fetched.length > maxRows || Boolean(result.LastEvaluatedKey);
+    const projections = fetched.slice(0, maxRows);
     if (projections.some(row => row.profile !== profile || row.taskId !== taskId
       || row.seriesId !== seriesId || !row.eventId || !Number.isFinite(Date.parse(row.completedAt))
       || row.expiresAt !== undefined && (!Number.isSafeInteger(row.expiresAt)
         || row.expiresAt !== Math.ceil((Date.parse(row.completedAt) + 7 * 24 * 60 * 60_000) / 1000)))) return undefined;
-    const result = await client.send(new GetCommand({ TableName: this.ensureTable(),
+    const certificateRead = await client.send(new GetCommand({ TableName: this.ensureTable(),
       Key: key(`COMPLETED_SERIES#${profile}#${seriesId}`), ConsistentRead: true }));
-    return { projections, ...(result.Item ? { certificate: result.Item } : {}) };
+    return { projections, ...(certificateRead.Item ? { certificate: certificateRead.Item } : {}), hasMore };
+  }
+
+  /** Remove one bounded batch of task-facing occurrence rows while retaining
+   * permanent event guards and the terminal certificate. This lets large
+   * finite series converge over retries without oversized transactions. */
+  async pruneCompletedSeriesTaskHistoryBatch(input: { profile: Profile; taskId: string; seriesId: string;
+    terminalEventId: string; projections: CompletedCalendarProjection[];
+    certificate: Record<string, unknown> }): Promise<boolean> {
+    const { profile, taskId, seriesId, terminalEventId, projections, certificate } = input;
+    if (projections.length > 20 || certificate.profile !== profile || certificate.seriesId !== seriesId
+      || !certificate.terminalCompletedAt || !certificate.masterEventId) return false;
+    const rows = projections.filter(row => row.profile === profile && row.taskId === taskId
+      && row.seriesId === seriesId && row.masterEventId === certificate.masterEventId
+      && row.eventId !== terminalEventId && Number.isFinite(Date.parse(row.completedAt)));
+    if (!rows.length) return false;
+    const tx: Array<Record<string, unknown>> = [{ ConditionCheck: {
+      TableName: this.ensureTable(), Key: key(`COMPLETED_SERIES#${profile}#${seriesId}`),
+      ConditionExpression: "profile = :profile AND seriesId = :series AND masterEventId = :master"
+        + " AND terminalCompletedAt = :completed AND terminalEventId = :terminal",
+      ExpressionAttributeValues: { ":profile": profile, ":series": seriesId,
+        ":master": certificate.masterEventId, ":completed": certificate.terminalCompletedAt,
+        ":terminal": terminalEventId },
+    } }];
+    for (const row of rows) {
+      const values = { ":profile": profile, ":task": taskId, ":event": row.eventId,
+        ":completed": row.completedAt, ":series": seriesId, ":master": certificate.masterEventId };
+      tx.push({ ConditionCheck: { TableName: this.ensureTable(),
+        Key: key(`COMPLETED_EVENT#${profile}#${row.eventId}`),
+        ConditionExpression: "profile = :profile AND taskId = :task AND eventId = :event"
+          + " AND completedAt = :completed AND seriesId = :series AND masterEventId = :master",
+        ExpressionAttributeValues: values } });
+      tx.push({ Delete: { TableName: this.ensureTable(),
+        Key: key(`COMPLETED_TASK#${profile}#${taskId}`, `EVENT#${row.eventId}`),
+        ConditionExpression: "profile = :profile AND taskId = :task AND eventId = :event"
+          + " AND completedAt = :completed AND seriesId = :series AND masterEventId = :master",
+        ExpressionAttributeValues: values } });
+    }
+    try { await client.send(new TransactWriteCommand({ TransactItems: tx as never })); return true; }
+    catch (error) {
+      const canceled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
+      if (canceled.name === "TransactionCanceledException"
+        && canceled.CancellationReasons?.some(reason => reason.Code === "ConditionalCheckFailed")
+        && canceled.CancellationReasons.every(reason => reason.Code === "None" || reason.Code === "ConditionalCheckFailed")) return false;
+      throw error;
+    }
   }
 
   async listCompletedCalendarProjectionsByTask(profile: Profile, taskId: string): Promise<CompletedCalendarProjection[]> {
@@ -2402,16 +2453,16 @@ export class StateRepository {
     for(const profile of allProfiles)await assertReplayAdmissionIfEnabled({profile,taskId});
     const nowMs = Date.now();
     const token = randomUUID();
-    await client.send(new PutCommand({
-      TableName: this.ensureTable(),
-      Item: {
+    await client.send(new TransactWriteCommand({ TransactItems: [
+      { ConditionCheck: { TableName: this.ensureTable(), Key: key(`MAPPING_RETIREMENT#${taskId}`),
+        ConditionExpression: "attribute_not_exists(pk)" } },
+      { Put: { TableName: this.ensureTable(), Item: {
         ...key(`CALENDAR_WRITE#${taskId}`), token,
         leaseUntilMs: nowMs + 16 * 60_000,
         expiresAt: Math.floor((nowMs + 16 * 60_000) / 1000),
-      },
-      ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
-      ExpressionAttributeValues: { ":now": nowMs },
-    }));
+      }, ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
+      ExpressionAttributeValues: { ":now": nowMs } } },
+    ] }));
     return token;
   }
 
@@ -2428,6 +2479,104 @@ export class StateRepository {
       // An expired lease may have been replaced by another invocation.
       if (!conditionalFailure(error)) throw error;
     }
+  }
+
+  /** Reserve an exact mapping while reconciliation validates and removes its
+   * project comment. Mapping writers, completion writers, repair claims and
+   * the final retirement transaction all honor this short lease. */
+  async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "orphan" | "series";
+    completedAt?: string; firstAbsentAt?: string; calendarVersion?: string }): Promise<string | undefined> {
+    if (!mapping.updatedAt) return undefined;
+    await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
+    const table = this.ensureTable(), token = randomUUID(), nowMs = Date.now();
+    const mapCondition = "#profile = :profile AND taskId = :task AND eventId = :event AND updatedAt = :updated";
+    const values = { ":profile": mapping.profile, ":task": mapping.taskId,
+      ":event": mapping.eventId, ":updated": mapping.updatedAt };
+    const tx: Array<Record<string, unknown>> = [
+      ...[key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"),
+        key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), key(`TASKOWNER#${mapping.taskId}`, "MAP")]
+        .map(Key => ({ ConditionCheck: { TableName: table, Key, ConditionExpression: mapCondition,
+          ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: values } })),
+      { ConditionCheck: { TableName: table, Key: key(`CALENDAR_WRITE#${mapping.taskId}`),
+        ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now", ExpressionAttributeValues: { ":now": nowMs } } },
+      { ConditionCheck: { TableName: table, Key: key(`ERASURE#${mapping.profile}`, "FENCE"),
+        ConditionExpression: "attribute_not_exists(pk)" } },
+      ...[`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,
+        `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`].map(pk => ({ ConditionCheck: {
+        TableName: table, Key: key(pk),
+        ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
+        ExpressionAttributeValues: { ":no": false },
+      } })),
+      ...allProfiles.filter(profile => profile !== mapping.profile).flatMap(profile => [
+        key(`TASK#${profile}#${mapping.taskId}`, "MAP"), key(`EVENT#${profile}#${mapping.eventId}`, "MAP"),
+      ]).map(Key => ({ ConditionCheck: { TableName: table, Key, ConditionExpression: "attribute_not_exists(pk)" } })),
+    ];
+    const markerKeys = [key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
+      key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`)];
+    if (input.kind === "orphan") {
+      const candidateKey = key(`ORPHAN_RETIRE#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`);
+      const candidateRead = await client.send(new GetCommand({ TableName: table, Key: candidateKey, ConsistentRead: true }));
+      if (candidateRead.Item?.mappingUpdatedAt !== mapping.updatedAt
+        || candidateRead.Item?.firstAbsentAt !== input.firstAbsentAt
+        || candidateRead.Item?.calendarVersion !== input.calendarVersion) return undefined;
+      tx.push({ ConditionCheck: { TableName: table, Key: candidateKey,
+        ConditionExpression: "mappingUpdatedAt = :updated AND firstAbsentAt = :firstAbsent AND calendarVersion = :calendarVersion",
+        ExpressionAttributeValues: { ":updated": mapping.updatedAt, ":firstAbsent": input.firstAbsentAt,
+          ":calendarVersion": input.calendarVersion } } });
+      tx.push(...markerKeys.map(Key => ({ ConditionCheck: { TableName: table, Key,
+        ConditionExpression: "attribute_not_exists(pk)" } })));
+    } else if (input.kind === "completed" && input.completedAt) {
+      const markerReads = await Promise.all(markerKeys.map(Key => client.send(new GetCommand({
+        TableName: table, Key, ConsistentRead: true,
+      }))));
+      const expiry = Math.ceil((Date.parse(input.completedAt) + 7 * 24 * 60 * 60_000) / 1000);
+      const isMatchingProof = (row: Record<string, unknown> | undefined) => Boolean(row
+        && row.profile === mapping.profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
+        && row.completedAt === input.completedAt && row.reopenedAt === undefined
+        && row.terminalVerified === undefined && row.seriesId === undefined && row.masterEventId === undefined
+        && row.originalStart === undefined && row.recurrenceOwner === undefined
+        && (row.expiresAt === undefined || row.expiresAt === expiry));
+      if (!markerReads.some(read => isMatchingProof(read.Item))) return undefined;
+      tx.push(...markerKeys.map((Key, index) => {
+        const row = markerReads[index].Item;
+        const proofCondition = row ? "#profile = :profile AND taskId = :task AND eventId = :event"
+          + " AND completedAt = :completed AND attribute_not_exists(reopenedAt)"
+          + " AND attribute_not_exists(terminalVerified) AND attribute_not_exists(seriesId)"
+          + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)"
+          + " AND attribute_not_exists(recurrenceOwner)"
+          + (row.expiresAt === undefined ? " AND attribute_not_exists(expiresAt)" : " AND expiresAt = :expiry")
+          : "attribute_not_exists(pk)";
+        const expressionValues: Record<string, unknown> = row ? { ":profile": mapping.profile,
+          ":task": mapping.taskId, ":event": mapping.eventId, ":completed": input.completedAt,
+          ...(row.expiresAt === undefined ? {} : { ":expiry": expiry }) } : {};
+        return { ConditionCheck: { TableName: table, Key, ConditionExpression: proofCondition,
+          ...(row ? { ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: expressionValues } : {}) } };
+      }));
+    } else if (input.kind === "series") {
+      tx.push({ ConditionCheck: { TableName: table,
+        Key: key(`COMPLETED_SERIES#${mapping.profile}#${mapping.seriesId}`),
+        ConditionExpression: "profile = :profile AND seriesId = :series AND masterEventId = :master"
+          + " AND terminalEventId = :event AND terminalCompletedAt = :completed",
+        ExpressionAttributeValues: { ":profile": mapping.profile, ":series": mapping.seriesId,
+          ":master": mapping.masterEventId, ":event": mapping.eventId,
+          ":completed": input.completedAt || "" } } });
+    }
+    tx.push({ Put: { TableName: table, Item: { ...key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+      token, profile: mapping.profile, taskId: mapping.taskId, eventId: mapping.eventId,
+      mappingUpdatedAt: mapping.updatedAt, kind: input.kind, completedAt: input.completedAt,
+      firstAbsentAt: input.firstAbsentAt, calendarVersion: input.calendarVersion,
+      leaseUntilMs: nowMs + 16 * 60_000, expiresAt: Math.ceil((nowMs + 16 * 60_000) / 1000) },
+      ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
+      ExpressionAttributeValues: { ":now": nowMs } } });
+    try { await client.send(new TransactWriteCommand({ TransactItems: tx as never })); return token; }
+    catch (error) { if (conditionalFailure(error)) return undefined; throw error; }
+  }
+
+  async endMappingRetirement(taskId: string, token: string): Promise<void> {
+    try { await client.send(new DeleteCommand({ TableName: this.ensureTable(),
+      Key: key(`MAPPING_RETIREMENT#${taskId}`), ConditionExpression: "token = :token",
+      ExpressionAttributeValues: { ":token": token } })); }
+    catch (error) { if (!conditionalFailure(error)) throw error; }
   }
 
   async putCompletedCalendarProjection(projection: CompletedCalendarProjection): Promise<void> {
@@ -2448,10 +2597,11 @@ export class StateRepository {
     const eventRow = eventRead.Item;
     const taskRow = taskRead.Item;
     const previousCompletion = typeof eventRow?.completedAt === "string" ? eventRow.completedAt : undefined;
-    const canReplaceReopenedProof = Boolean(eventRow && taskRow && previousCompletion
+    const reopenedRows = [eventRow, taskRow].filter((row): row is Record<string, unknown> => Boolean(row));
+    const canReplaceReopenedProof = Boolean(reopenedRows.length > 0 && previousCompletion
       && previousCompletion !== projection.completedAt
       && Number.isFinite(Date.parse(previousCompletion)) && Date.parse(previousCompletion) < completedAtMs
-      && [eventRow, taskRow].every(row => row.profile === projection.profile
+      && reopenedRows.every(row => row.profile === projection.profile
         && row.taskId === projection.taskId && row.eventId === projection.eventId
         && row.completedAt === previousCompletion && typeof row.reopenedAt === "string"
         && Number.isFinite(Date.parse(row.reopenedAt)) && Date.parse(row.reopenedAt) <= completedAtMs
@@ -2486,6 +2636,8 @@ export class StateRepository {
       ":event": projection.eventId, ":completed": projection.completedAt,
       ...optionalValues };
     const transactionItems: Array<Record<string, unknown>> = [
+      { ConditionCheck: { TableName: table, Key: key(`MAPPING_RETIREMENT#${projection.taskId}`),
+        ConditionExpression: "attribute_not_exists(pk)" } },
       // Completion cannot become durable during an in-flight Calendar write.
       { ConditionCheck: {
         TableName: table, Key: key(`CALENDAR_WRITE#${projection.taskId}`),
@@ -2501,7 +2653,10 @@ export class StateRepository {
           + " AND attribute_not_exists(recurrenceOwner) AND attribute_not_exists(seriesId)"
           + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)",
         ExpressionAttributeNames: conditionNames,
-        ExpressionAttributeValues: { ...conditionValues, ":previous": previousCompletion,
+        // This branch's condition uses :previous and :reopened, not
+        // :completed. DynamoDB rejects unused ExpressionAttributeValues.
+        ExpressionAttributeValues: { ":profile": projection.profile, ":task": projection.taskId,
+          ":event": projection.eventId, ":previous": previousCompletion,
           ":reopened": (survivor as Record<string, unknown>).reopenedAt },
       } });
       else if (survivor && Number.isSafeInteger(survivor.expiresAt)) transactionItems.push({ Update: {
@@ -2560,7 +2715,7 @@ export class StateRepository {
    * cross-profile claim cancels the whole transaction.
    */
   async retireVerifiedCompletedStandaloneMapping(
-    mapping: Mapping, completedAt: string, baselineUpdatedAt?: string,
+    mapping: Mapping, completedAt: string, baselineUpdatedAt?: string, reservationToken?: string,
   ): Promise<boolean> {
     if (!mapping.updatedAt || !Number.isFinite(Date.parse(completedAt))
       || mapping.recurrenceOwner || mapping.recurrenceId || mapping.seriesId || mapping.masterEventId
@@ -2631,6 +2786,12 @@ export class StateRepository {
         ExpressionAttributeValues: { ":no": false } } })),
       ...absentCrossProfile.map(Key => ({ ConditionCheck: { TableName: table, Key,
         ConditionExpression: "attribute_not_exists(pk)" } })),
+      ...(reservationToken ? [
+        { Delete: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+          ConditionExpression: "token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+          ExpressionAttributeValues: { ":token": reservationToken, ":profile": mapping.profile,
+            ":event": mapping.eventId, ":updated": mapping.updatedAt } } },
+      ] : []),
       { Delete: { TableName: table, Key: baselineKey,
         ConditionExpression: persistedBaseline ? "updatedAt = :baseline" : "attribute_not_exists(pk)",
         ...(persistedBaseline ? { ExpressionAttributeValues: { ":baseline": persistedBaseline.updatedAt } } : {}) } },
@@ -2702,7 +2863,7 @@ export class StateRepository {
   }
 
   async retireConfirmedOrphanStandaloneMapping(mapping: Mapping, firstAbsentAt: string, calendarVersion: string,
-    baselineUpdatedAt?: string): Promise<boolean> {
+    baselineUpdatedAt?: string, reservationToken?: string): Promise<boolean> {
     if (!mapping.updatedAt || mapping.recurrenceOwner || mapping.recurrenceId || mapping.seriesId
       || mapping.masterEventId || mapping.activeInstanceId || mapping.originalStart || mapping.activeEffectiveStart
       || !calendarVersion
@@ -2748,6 +2909,22 @@ export class StateRepository {
         ExpressionAttributeValues: { ":no": false } } })),
       ...otherClaims.map(Key => ({ ConditionCheck: { TableName: table, Key,
         ConditionExpression: "attribute_not_exists(pk)" } })),
+      // Orphan age only authorizes cleanup while no exact completion proof
+      // exists. Fence both lookup directions so proof written after the
+      // caller's inspection wins atomically over this retirement.
+      ...[
+        key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
+        key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`),
+      ].map(Key => ({ ConditionCheck: { TableName: table, Key,
+        ConditionExpression: "attribute_not_exists(pk)" } })),
+      ...(reservationToken ? [
+        { Delete: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+          ConditionExpression: "token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated"
+            + " AND firstAbsentAt = :firstAbsent AND calendarVersion = :calendarVersion",
+          ExpressionAttributeValues: { ":token": reservationToken, ":profile": mapping.profile,
+            ":event": mapping.eventId, ":updated": mapping.updatedAt,
+            ":firstAbsent": firstAbsentAt, ":calendarVersion": calendarVersion } } },
+      ] : []),
       { Delete: { TableName: table, Key: candidateKey,
         ConditionExpression: "mappingUpdatedAt = :mappingUpdated AND firstAbsentAt = :firstAbsent AND calendarVersion = :calendarVersion",
         ExpressionAttributeValues: { ":mappingUpdated": mapping.updatedAt, ":firstAbsent": firstAbsentAt,
@@ -2772,7 +2949,7 @@ export class StateRepository {
    * certificate and a bounded, exact task-partition history snapshot. */
   async retireVerifiedCompletedSeriesMapping(input: {
     mapping: Mapping; completedAt: string; baselineUpdatedAt?: string;
-    projections: CompletedCalendarProjection[]; certificate: Record<string, unknown>;
+    projections: CompletedCalendarProjection[]; certificate: Record<string, unknown>; reservationToken?: string;
   }): Promise<boolean> {
     const { mapping, completedAt, baselineUpdatedAt, projections, certificate } = input;
     if (!mapping.updatedAt || !mapping.seriesId || !mapping.masterEventId
@@ -2910,6 +3087,11 @@ export class StateRepository {
     tx.push({ Delete: { TableName: table, Key: baselineKey,
       ConditionExpression: persistedBaseline ? "updatedAt = :baseline" : "attribute_not_exists(pk)",
       ...(persistedBaseline ? { ExpressionAttributeValues: { ":baseline": persistedBaseline.updatedAt } } : {}) } });
+    if (input.reservationToken) tx.push({ Delete: { TableName: table,
+      Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+      ConditionExpression: "token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+      ExpressionAttributeValues: { ":token": input.reservationToken, ":profile": mapping.profile,
+        ":event": mapping.eventId, ":updated": mapping.updatedAt } } });
     if (tx.length > 100) return false;
     try {
       await client.send(new TransactWriteCommand({ TransactItems: tx as never }));
@@ -3005,6 +3187,8 @@ export class StateRepository {
     const matchingMap = "#profile = :profile AND taskId = :task AND eventId = :event AND updatedAt = :mappingUpdated" + standaloneGuard;
     const reopenedAt = now();
     const tx: Array<Record<string, unknown>> = [
+      { ConditionCheck: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+        ConditionExpression: "attribute_not_exists(pk)" } },
       { Delete: { TableName: table, Key: key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
         ConditionExpression: identity + standaloneGuard,
         ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: values } },

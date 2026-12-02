@@ -21,12 +21,14 @@ test("exact one-off mapping deletion conditions all three indexes on the preview
   let transaction;
   t.mock.method(documentClient,"send",async command=>{transaction=command.input.TransactItems;return {};});
   assert.equal(await new StateRepository().deleteMappingIfUnchanged(mapping),true);
-  assert.equal(transaction.length,3);
-  assert.deepEqual(transaction.map(item=>Object.values(item)[0].Key.pk).sort(),[
+  assert.equal(transaction.length,4);
+  assert.ok(transaction.some(item=>item.ConditionCheck?.Key.pk==="MAPPING_RETIREMENT#duplicate-task"),
+    "one-off cleanup honors the active retirement reservation");
+  assert.deepEqual(transaction.filter(item=>item.Delete).map(item=>item.Delete.Key.pk).sort(),[
     "EVENT#home#duplicate-event","TASK#home#duplicate-task","TASKOWNER#duplicate-task",
   ]);
-  for(const item of transaction) {
-    const deletion=Object.values(item)[0];
+  for(const item of transaction.filter(item=>item.Delete)) {
+    const deletion=item.Delete;
     assert.match(deletion.ConditionExpression,/updatedAt = :updated/);
     assert.match(deletion.ConditionExpression,/attribute_not_exists\(seriesId\)/);
   }

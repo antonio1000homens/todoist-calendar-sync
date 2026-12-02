@@ -278,6 +278,8 @@ export interface CompletedCalendarProjection {
   seriesId?: string;
   masterEventId?: string;
   originalStart?: string;
+  /** Set when an exact active-task read proves this completion was reopened. */
+  reopenedAt?: string;
   /** Legacy DynamoDB TTL timestamp; newly captured completion proof is non-expiring. */
   expiresAt?: number;
 }

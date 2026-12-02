@@ -136,6 +136,35 @@ test("#358 Todoist-owned final iteration writes terminal certificate with immuta
   assert.equal(db.rows.has(eventKey),true);
 });
 
+test("#612 a 21 occurrence finite series prunes bounded task history and keeps the terminal guard",async t=>{
+  const taskId="long-series-task",seriesId="long-series",profile="work",masterEventId="long-master";
+  const rows=Array.from({length:21},(_,index)=>({
+    pk:`COMPLETED_TASK#${profile}#${taskId}`,sk:`EVENT#occ-${String(index).padStart(2,"0")}`,
+    profile,taskId,eventId:`occ-${String(index).padStart(2,"0")}`,completedAt,
+    seriesId,masterEventId,originalStart:`2026-09-${String(index+1).padStart(2,"0")}T09:00:00Z`,
+    ...(index===20?{terminalVerified:true}:{}),
+  }));
+  const eventRows=rows.map(row=>({...row,pk:`COMPLETED_EVENT#${profile}#${row.eventId}`,sk:"STATE"}));
+  const certificate={pk:`COMPLETED_SERIES#${profile}#${seriesId}`,sk:"STATE",profile,seriesId,
+    masterEventId,terminalCompletedAt:completedAt,terminalEventId:"occ-20"};
+  const db=await memory(t,[...rows,...eventRows,certificate]);
+  const repo=new StateRepository();
+  const evidence=await repo.readCompletedSeriesRetirementEvidence(profile,taskId,seriesId,20);
+  assert.equal(evidence.hasMore,true);
+  assert.equal(evidence.projections.length,20);
+  assert.equal(await repo.pruneCompletedSeriesTaskHistoryBatch({profile,taskId,seriesId,
+    terminalEventId:"occ-20",projections:evidence.projections,certificate}),true);
+  assert.equal([...db.rows.values()].filter(row=>row.pk===`COMPLETED_TASK#${profile}#${taskId}`).length,1);
+  assert.equal(db.rows.has(`COMPLETED_TASK#${profile}#${taskId}|EVENT#occ-20`),true);
+  assert.equal(db.rows.has(`COMPLETED_EVENT#${profile}#occ-00|STATE`),true,
+    "pruning task-facing rows never removes Calendar replay guards");
+  assert.equal(db.rows.has(`COMPLETED_SERIES#${profile}#${seriesId}|STATE`),true,
+    "the terminal certificate remains until mapping retirement");
+  const next=await repo.readCompletedSeriesRetirementEvidence(profile,taskId,seriesId,20);
+  assert.equal(next.hasMore,false);
+  assert.equal(next.projections.length,1);
+});
+
 test("#358 an earlier recurring completion must not manufacture terminal proof or expire by age",async t=>{
   const db=await memory(t);
   const repo=new StateRepository();
