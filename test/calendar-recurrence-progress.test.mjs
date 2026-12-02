@@ -6,6 +6,7 @@ import { isSafeCalendarDeletionReplay } from "../dist/safe-provider-replay.js";
 import {
   Synchronizer,
   selectCalendarRecurrenceInstance,
+  selectNativeOutstandingSuccessor,
   suppressedLegacyCalendarRecurrenceCandidate,
 } from "../dist/sync.js";
 
@@ -1102,4 +1103,31 @@ test("cancelled recurring master retains provider identity until state purge suc
   assert.equal(providerRequests.filter(name=>name==="todoist.deleteTask").length,2);
   assert.equal(providerRequests.filter(name=>name==="todoist.deleteComment").length,1,
     "the provider mapping remains available after the failed purge and is retired once after retry succeeds");
+});
+
+test("native outstanding successor is chosen by exact Todoist due even when overdue", () => {
+  const previous = instance("old", "2020-01-01T10:00:00Z", "2020-01-01T11:00:00Z");
+  const outstanding = instance("current", "2020-01-08T10:00:00Z", "2020-01-08T11:00:00Z");
+  const future = instance("future", "2030-01-09T10:00:00Z", "2030-01-09T11:00:00Z");
+  const mapping = mappingFromLink(linkFor(previous));
+  const task = { id: mapping.taskId, due: { is_recurring: true, datetime: "2020-01-08T10:00:00.000Z" } };
+  assert.equal(selectNativeOutstandingSuccessor([future, previous, outstanding], task, mapping)?.id, outstanding.id);
+  assert.equal(selectNativeOutstandingSuccessor([previous, future], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([previous, outstanding], { ...task,
+    due: { ...task.due, datetime: "2020-01-01T10:00:00Z" } }, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([previous, outstanding], { ...task, is_completed: true }, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([previous, outstanding], { ...task, id: "other-task" }, mapping), undefined);
+});
+
+test("native outstanding correlation fails closed for ambiguous, cancelled and foreign instances", () => {
+  const previous = instance("old", "2020-01-01", "2020-01-02");
+  const current = instance("current", "2020-01-08", "2020-01-09");
+  const mapping = mappingFromLink(linkFor(previous));
+  const task = { id: mapping.taskId, due: { is_recurring: true, date: "2020-01-08" } };
+  assert.equal(selectNativeOutstandingSuccessor([current], task, mapping)?.id, current.id);
+  assert.equal(selectNativeOutstandingSuccessor([current, { ...current, id: "duplicate" }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([{ ...current, status: "cancelled" }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([{ ...current, recurringEventId: "different-master" }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([{ ...current, originalStartTime: undefined }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([current], { ...task, due: { ...task.due, is_recurring: false } }, mapping), undefined);
 });
