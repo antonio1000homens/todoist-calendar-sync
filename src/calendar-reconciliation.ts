@@ -449,7 +449,16 @@ export async function reconcileUnmappedCalendar(
     const sharedIds = (event: CalendarEvent) => [event.extendedProperties?.shared?.taskId,
       event.extendedProperties?.shared?.syncTaskId].filter((id): id is string => Boolean(id));
     const observedIds = [...new Set([...sharedIds(master), ...sharedIds(active)])];
-    if (observedIds.length !== 1) return false;
+    // Unmapped normal series are not stale-link cleanup candidates.
+    if (!observedIds.length) return false;
+    const decline = async (reason: string, detail: Record<string, unknown> = {}): Promise<false> => {
+      await state.audit(profile, "calendar_snapshot_stale_recurring_link_cleanup_declined", {
+        seriesId, masterEventId: master.id, eventId: active.id,
+        candidateTaskIds: observedIds, reason, ...detail,
+      });
+      return false;
+    };
+    if (observedIds.length !== 1) return decline("multiple_calendar_task_ids");
     const taskId = observedIds[0], projectId = profiles[profile].todoistProjectId;
     const eventIds = [master.id, active.id];
     // Never recreate a Todoist-originated projection, split history, completed
@@ -472,23 +481,34 @@ export async function reconcileUnmappedCalendar(
         && props.syncRecurrenceOwner !== "todoist" && !props.syncHistoryOnly
         && !props.syncHistoryTaskId && !props.syncHistoryMasterId && !props.syncHistorySuccessorId;
     };
-    if (!links.every(link => !link || belongs(link)) || !isSafe(master) || !isSafe(active)) return false;
-    if (tasks.some(task => task.id === taskId || (
-      normalizedText(task.content).toLocaleLowerCase() === normalizedText(active.summary).toLocaleLowerCase()
-      && startsMatch(active, task)))) return false;
+    // A healthy linked task is not a cleanup candidate. Do not emit a
+    // diagnostic for every normal recurring task in every snapshot.
+    if (tasks.some(task => task.id === taskId)) return false;
+    const invalidLinks = links.filter((link): link is Mapping => Boolean(link && !belongs(link)));
+    if (invalidLinks.length) return decline("mapping_identity_or_occurrence_mismatch", {
+      mappings: invalidLinks.map(link => ({
+        profile: link.profile, taskId: link.taskId, eventId: link.eventId,
+        seriesId: link.seriesId, masterEventId: link.masterEventId,
+        activeInstanceId: link.activeInstanceId,
+      })),
+    });
+    if (!isSafe(master)) return decline("master_shared_identity_mismatch");
+    if (!isSafe(active)) return decline("active_shared_identity_mismatch");
+    if (tasks.some(task => normalizedText(task.content).toLocaleLowerCase() === normalizedText(active.summary).toLocaleLowerCase()
+      && startsMatch(active, task))) return decline("competing_live_task");
     if (!pair.calendar.getEvent || !pair.calendar.updateSharedEventPropertiesIfUnchanged
-      || !state.purgeDeletedPair || !pair.todoist.listProjectComments) return false;
+      || !state.purgeDeletedPair || !pair.todoist.listProjectComments) return decline("required_cleanup_operation_unavailable");
     const missing = async (todoist: typeof pair.todoist): Promise<boolean> => {
       try { await todoist.getTask(taskId); return false; }
       catch (error) { if (Number((error as {status?:number}).status) === 404) return true; throw error; }
     };
-    if (!await missing(pair.todoist)) return false;
+    if (!await missing(pair.todoist)) return decline("task_still_exists");
     for (const other of Object.keys(profiles) as Profile[]) {
       if (other === profile) continue;
       const otherPair = await clientFactory(other);
-      if (!await missing(otherPair.todoist)) return false;
+      if (!await missing(otherPair.todoist)) return decline("task_exists_in_other_profile", { otherProfile: other });
       const index = buildProjectMappingIndex(await otherPair.todoist.listProjectComments(profiles[other].todoistProjectId,true));
-      if (index.byTaskId.has(taskId)) return false;
+      if (index.byTaskId.has(taskId)) return decline("cross_profile_project_mapping", { otherProfile: other });
     }
     if (await controlsBlockRecovery(eventIds,taskId)) return true;
     if (!await canMutate(master.id,taskId)) return true;
@@ -498,8 +518,16 @@ export async function reconcileUnmappedCalendar(
     const candidates = index.parsed.filter(entry => entry.payload.taskId === taskId
       || eventIds.includes(entry.payload.eventId) || entry.payload.masterEventId === master.id
       || entry.payload.seriesId === seriesId);
-    if (index.malformed.some(entry => [taskId,...eventIds].some(id => entry.comment.content?.includes(id)))
-      || candidates.some(entry => !belongs(entry.payload as Mapping))) return false;
+    const malformed = index.malformed.filter(entry => [taskId,...eventIds,seriesId].some(id => entry.comment.content?.includes(id)));
+    if (malformed.length) return decline("malformed_project_mapping_comment", { commentIds: malformed.map(entry => entry.comment.id) });
+    const conflicting = candidates.filter(entry => !belongs(entry.payload as Mapping));
+    if (conflicting.length) return decline("project_mapping_identity_or_occurrence_mismatch", {
+      commentIds: conflicting.map(entry => entry.comment.id),
+      mappings: conflicting.map(({ payload }) => ({
+        taskId: payload.taskId, eventId: payload.eventId, masterEventId: payload.masterEventId,
+        seriesId: payload.seriesId, activeInstanceId: payload.activeInstanceId,
+      })),
+    });
     const liveMaster = await pair.calendar.getEvent(master.id);
     const liveActive = await pair.calendar.getEvent(active.id);
     if (!liveMaster.etag || !liveActive.etag || liveMaster.id !== master.id || liveActive.id !== active.id
@@ -507,14 +535,18 @@ export async function reconcileUnmappedCalendar(
       || liveActive.recurringEventId !== master.id
       || liveMaster.etag !== master.etag || liveActive.etag !== active.etag
       || !isSafe(liveMaster) || !isSafe(liveActive)
-      || ![liveMaster,liveActive].some(event => sharedIds(event).includes(taskId))) return false;
+      || ![liveMaster,liveActive].some(event => sharedIds(event).includes(taskId))) return decline("calendar_readback_identity_or_etag_changed", {
+        masterEtagPresent: Boolean(liveMaster.etag), activeEtagPresent: Boolean(liveActive.etag),
+        masterEtagMatches: liveMaster.etag === master.etag, activeEtagMatches: liveActive.etag === active.etag,
+        masterSafe: isSafe(liveMaster), activeSafe: isSafe(liveActive),
+      });
     // Reserve the whole operation before changing any durable state. Partial
     // failures leave at least one stale provider tag for a subsequent retry.
     const needed = candidates.length + 2;
     if (mutationBudget.remaining < needed)
       throw new MutationBudgetExhaustedError(mutationBudget.limit,mutationBudget.used,
         "calendar","retireMissingRecurringLink",profile,needed);
-    if (!await missing(pair.todoist)) return false;
+    if (!await missing(pair.todoist)) return decline("task_reappeared_before_cleanup");
     if (!await state.purgeDeletedPair({profile,taskId,eventIds,seriesIds:[seriesId,master.id],
       verifiedLegacyRecurrenceEventId:master.id}))
       throw new Error("Stale recurring correlation state changed concurrently; retry or review");
