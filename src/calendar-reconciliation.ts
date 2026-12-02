@@ -471,16 +471,32 @@ export async function reconcileUnmappedCalendar(
       && (!mapping.masterEventId || mapping.masterEventId === master.id)
       && [master.id, active.id].includes(mapping.eventId)
       && (!mapping.activeInstanceId || mapping.activeInstanceId === active.id);
-    const isSafe = (event: CalendarEvent) => {
+    // Derive the decision and its diagnostics from the same predicates, so
+    // adding an explanation cannot accidentally relax a cleanup safeguard.
+    // Only allowlisted correlation fields are reported; never dump the event
+    // or arbitrary extended properties into CloudWatch.
+    const sharedIdentityMismatches = (event: CalendarEvent) => {
       const props = event.extendedProperties?.shared || {};
-      return sharedIds(event).every(id => id === taskId)
-        && (!props.syncProfile || props.syncProfile === profile)
-        && (!props.syncCalendarId || props.syncCalendarId === profiles[profile].calendarId)
-        && (!props.syncMasterEventId || props.syncMasterEventId === master.id)
-        && (!props.syncSeriesId || props.syncSeriesId === seriesId)
-        && props.syncRecurrenceOwner !== "todoist" && !props.syncHistoryOnly
-        && !props.syncHistoryTaskId && !props.syncHistoryMasterId && !props.syncHistorySuccessorId;
+      const mismatches: Array<{ property: string; observed: string; expected: string }> = [];
+      const check = (property: string, observed: string | undefined, expected: string) => {
+        if (observed && observed !== expected) mismatches.push({ property, observed, expected });
+      };
+      check("taskId", props.taskId, taskId);
+      check("syncTaskId", props.syncTaskId, taskId);
+      check("syncProfile", props.syncProfile, profile);
+      check("syncCalendarId", props.syncCalendarId, profiles[profile].calendarId);
+      check("syncMasterEventId", props.syncMasterEventId, master.id);
+      check("syncSeriesId", props.syncSeriesId, seriesId);
+      if (props.syncRecurrenceOwner === "todoist") {
+        mismatches.push({ property: "syncRecurrenceOwner", observed: props.syncRecurrenceOwner, expected: "not todoist" });
+      }
+      for (const property of ["syncHistoryOnly", "syncHistoryTaskId", "syncHistoryMasterId", "syncHistorySuccessorId"]) {
+        const observed = props[property];
+        if (observed) mismatches.push({ property, observed, expected: "absent or empty" });
+      }
+      return mismatches;
     };
+    const isSafe = (event: CalendarEvent) => sharedIdentityMismatches(event).length === 0;
     // A healthy linked task is not a cleanup candidate. Do not emit a
     // diagnostic for every normal recurring task in every snapshot.
     if (tasks.some(task => task.id === taskId)) return false;
@@ -492,8 +508,10 @@ export async function reconcileUnmappedCalendar(
         activeInstanceId: link.activeInstanceId,
       })),
     });
-    if (!isSafe(master)) return decline("master_shared_identity_mismatch");
-    if (!isSafe(active)) return decline("active_shared_identity_mismatch");
+    const masterMismatches = sharedIdentityMismatches(master);
+    if (masterMismatches.length) return decline("master_shared_identity_mismatch", { sharedPropertyMismatches: masterMismatches });
+    const activeMismatches = sharedIdentityMismatches(active);
+    if (activeMismatches.length) return decline("active_shared_identity_mismatch", { sharedPropertyMismatches: activeMismatches });
     if (tasks.some(task => normalizedText(task.content).toLocaleLowerCase() === normalizedText(active.summary).toLocaleLowerCase()
       && startsMatch(active, task))) return decline("competing_live_task");
     if (!pair.calendar.getEvent || !pair.calendar.updateSharedEventPropertiesIfUnchanged
@@ -539,6 +557,8 @@ export async function reconcileUnmappedCalendar(
         masterEtagPresent: Boolean(liveMaster.etag), activeEtagPresent: Boolean(liveActive.etag),
         masterEtagMatches: liveMaster.etag === master.etag, activeEtagMatches: liveActive.etag === active.etag,
         masterSafe: isSafe(liveMaster), activeSafe: isSafe(liveActive),
+        masterSharedPropertyMismatches: sharedIdentityMismatches(liveMaster),
+        activeSharedPropertyMismatches: sharedIdentityMismatches(liveActive),
       });
     // Reserve the whole operation before changing any durable state. Partial
     // failures leave at least one stale provider tag for a subsequent retry.
