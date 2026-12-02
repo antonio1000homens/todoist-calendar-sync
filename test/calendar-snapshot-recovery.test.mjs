@@ -1283,3 +1283,68 @@ test("missing Calendar-native recurring mirror retires stale correlation, then f
   await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
   assert.equal(clients.created,1);
 });
+
+
+// Live regression: a Tuesday all-day recurring task remains outstanding on
+// Wednesday. The next Calendar Tuesday is not its current Todoist occurrence.
+test("snapshot preserves overdue native weekly swimming occurrence without false conflict", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T08:03:25Z") });
+  const master = {
+    id: "swimming-master", iCalUID: "swimming-series", status: "confirmed", etag: "master-v1",
+    summary: "Swimming at school", description: "", start: { date: "2026-12-01" },
+    end: { date: "2026-12-02" }, recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"],
+    extendedProperties: { shared: {
+      taskId: "swimming-task", syncTaskId: "swimming-task",
+      syncSchemaVersion: "2", syncProfile: "home", syncCalendarId: profiles.home.calendarId,
+      syncEventId: "swimming-master", syncMasterEventId: "swimming-master",
+      syncSeriesId: "swimming-series", syncActiveInstanceId: "swimming-20261201",
+      syncOriginalStart: "2026-12-01", syncActiveEffectiveStart: "2026-12-01", syncProgressVersion: "1",
+    } },
+  };
+  const occurrence = (id, start, end) => ({
+    id, recurringEventId: master.id, status: "confirmed", summary: master.summary,
+    description: "", originalStartTime: { date: start }, start: { date: start }, end: { date: end },
+  });
+  const overdue = occurrence("swimming-20261201", "2026-12-01", "2026-12-02");
+  const future = occurrence("swimming-20261208", "2026-12-08", "2026-12-09");
+  const task = {
+    id: "swimming-task", project_id: profiles.home.todoistProjectId,
+    content: master.summary, description: "", updated_at: "2026-11-26T21:19:03Z",
+    due: { date: "2026-12-01", is_recurring: true, string: "every Tuesday" },
+  };
+  const mapping = {
+    profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
+    taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.iCalUID,
+    activeInstanceId: overdue.id, originalStart: "2026-12-01", activeEffectiveStart: "2026-12-01",
+    syncedTitle: master.summary, syncedDescription: "", syncedDue: "2026-12-01",
+    calendarProgressVersion: 1, mappingRevision: 5, updatedAt: "2026-11-26T21:19:03Z",
+  };
+  const state = fakeState();
+  state.mappings.push(structuredClone(mapping));
+  const clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "swimming-mapping", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+  const events = new Map([master, overdue, future].map(event => [event.id, event]));
+  clients.pair.calendar.getEvent = async id => structuredClone(events.get(id));
+  clients.pair.calendar.listInstances = async () => [overdue, future];
+  // Any write is a regression. This is a healthy existing pair.
+  for (const [provider, names] of [[clients.pair.todoist, ["upsertTask", "updateTaskMetadata", "deleteTask", "upsertProjectComment", "deleteComment"]],
+    [clients.pair.calendar, ["upsertEvent", "patchEventMetadataIfUnchanged", "ensureTaskCorrelation", "deleteEvent"]]]) {
+    for (const name of names) provider[name] = async () => { throw new Error("unexpected provider write: " + name); };
+  }
+  const before = structuredClone({ task, master, overdue, future, comments: clients.projectComments });
+  for (let pass = 0; pass < 2; pass += 1) {
+    const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+    assert.equal(summary.conflicts, 0);
+    assert.equal(summary.blocked, 0);
+    assert.equal(summary.skipped, 1);
+    assert.equal(summary.imported, 0);
+    assert.equal(summary.rebound, 0);
+    assert.equal(summary.providerMutations, 0);
+    assert.equal(state.mutations, 0);
+    assert.equal(state.audits.some(audit => audit.action === "calendar_recurrence_todoist_readback_mismatch"), false);
+    assert.deepEqual(clients.tasks, [before.task]);
+    assert.deepEqual(clients.projectComments, before.comments);
+    assert.deepEqual([master, overdue, future], [before.master, before.overdue, before.future]);
+  }
+});
