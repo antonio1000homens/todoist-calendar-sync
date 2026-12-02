@@ -993,7 +993,9 @@ export class Synchronizer {
     for(const eventId of input.eventIds) invalidateScopedExactState(`event-mapping:${input.profile}:${eventId}`);
   }
 
-  async persistProviderMapping(mapping: Mapping, todoist?: Todoist): Promise<Mapping> {
+  async persistProviderMapping(mapping: Mapping, todoist?: Todoist, guard?: {
+    masterEtag: string; task: TodoistTask; occurrence: CalendarEvent; previous: Mapping;
+  }): Promise<Mapping> {
     const projectId = mapping.projectId || profiles[mapping.profile].todoistProjectId;
     let next: Mapping = { ...mapping, projectId, calendarId: profiles[mapping.profile].calendarId };
     delete next.recurrenceOwner;
@@ -1022,9 +1024,35 @@ export class Synchronizer {
         || active.status === "cancelled")) {
         throw new Error("Active Calendar occurrence does not belong to the correlated series");
       }
+      if (guard && ((master || event).etag !== guard.masterEtag
+        || !sameCalendarDeltaTaskEvidence(guard.task, baselineTask)
+        || (active || event).id !== guard.occurrence.id
+        || (active || event).etag !== guard.occurrence.etag
+        || (active || event).status !== "confirmed"
+        || !startsMatch(active || event, baselineTask))) {
+        throw new SafeProviderReplayError("Native outstanding occurrence changed before correlation write");
+      }
       next = { ...next, syncBaseline: providerSyncBaseline(baselineTask, active || event, master || event) };
     }
-    const projectIndex = buildProjectMappingIndex(await commentClient.listProjectComments(projectId!));
+    const projectIndex = buildProjectMappingIndex(await commentClient.listProjectComments(projectId!, guard ? true : undefined));
+    if (guard) {
+      const matching = projectIndex.parsed.filter(entry => entry.payload.profile === next.profile
+        && entry.payload.projectId === projectId
+        && (entry.payload.taskId === next.taskId || entry.payload.masterEventId === next.masterEventId
+          || entry.payload.seriesId === next.seriesId));
+      if (matching.length !== 1) throw new SafeProviderReplayError("Native outstanding correlation is not unique");
+      const current = mappingFromProjectMappingComment(matching[0]);
+      if (current.taskId !== guard.previous.taskId || current.masterEventId !== guard.previous.masterEventId
+        || current.seriesId !== guard.previous.seriesId || current.eventId !== guard.previous.eventId
+        || current.activeInstanceId !== guard.previous.activeInstanceId
+        || current.originalStart !== guard.previous.originalStart
+        || current.activeEffectiveStart !== guard.previous.activeEffectiveStart
+        || current.mappingRevision !== guard.previous.mappingRevision || current.updatedAt !== guard.previous.updatedAt) {
+        throw new SafeProviderReplayError("Native outstanding project mapping changed before correlation write");
+      }
+      if (typeof clients.calendar.ensureTaskCorrelation !== "function")
+        throw new SafeProviderReplayError("Guarded native correlation API unavailable");
+    }
     const stableSeries = next.seriesId || next.masterEventId;
     const existingSeriesMappings = stableSeries && projectIndex
       ? projectIndex.parsed.filter(entry => entry.payload.profile === next.profile
@@ -1037,7 +1065,7 @@ export class Synchronizer {
     const expectedTaskId = previousTaskIds.size === 1 ? [...previousTaskIds][0] : undefined;
     const correlationEventId = next.masterEventId || next.eventId;
     if (correlationEventId && typeof clients.calendar.ensureTaskCorrelation === "function") {
-      const event = await clients.calendar.ensureTaskCorrelation(correlationEventId, next.taskId, expectedTaskId, next);
+      const event = await clients.calendar.ensureTaskCorrelation(correlationEventId, next.taskId, expectedTaskId, next, guard?.masterEtag);
       const start = event.start?.dateTime || event.start?.date;
       next = {
         ...next,
@@ -1261,15 +1289,34 @@ export class Synchronizer {
     profile: Profile, task: TodoistTask, master: CalendarEvent, previous: CalendarEvent,
     mapping: Mapping, calendar: GoogleCalendar, todoist: Todoist,
   ): Promise<boolean> {
-    const shared = master.extendedProperties?.shared;
+    const stableIdentity = (event: CalendarEvent) => {
+      const properties = event.extendedProperties?.shared;
+      return Boolean(event.id === mapping.masterEventId && event.status === "confirmed"
+        && properties?.syncSchemaVersion === "2" && properties.syncEventId === event.id
+        && properties.syncMasterEventId === event.id && properties.syncSeriesId === mapping.seriesId
+        && properties.taskId === task.id && properties.syncTaskId === task.id
+        && properties.syncProfile === profile && properties.syncCalendarId === mapping.calendarId
+        && (mapping.calendarProgressVersion !== 1 || properties.syncProgressVersion === "1")
+        && !properties.syncCompletedThrough);
+    };
+    const correlationMatches = (event: CalendarEvent, instanceId: string | undefined,
+      original: string | undefined, effective: string | undefined) => {
+      const properties = event.extendedProperties?.shared;
+      return stableIdentity(event) && properties?.syncActiveInstanceId === instanceId
+        && properties?.syncOriginalStart === original && properties?.syncActiveEffectiveStart === effective;
+    };
     const due = taskDateTime(task) || task.due?.date;
     if (!due || !task.due?.is_recurring || !mapping.activeEffectiveStart
       || mapping.profile !== profile || mapping.projectId !== profiles[profile].todoistProjectId
       || mapping.calendarId !== profiles[profile].calendarId || task.project_id !== mapping.projectId
       || mapping.taskId !== task.id || mapping.masterEventId !== master.id
-      || shared?.taskId !== task.id || shared.syncTaskId !== task.id
-      || shared.syncProfile !== profile || shared.syncCalendarId !== mapping.calendarId
-      || shared.syncMasterEventId !== master.id || shared.syncActiveInstanceId !== mapping.activeInstanceId
+      || !master.etag || !stableIdentity(master)
+      || !(mapping.seriesId === task.id || mapping.seriesId === (master.iCalUID || master.id))
+      || !(mapping.eventId === master.id || mapping.eventId === mapping.activeInstanceId)
+      // Legacy Calendar mirrors still depend on their old completion watermark.
+      // Admit modern Calendar-native and Todoist-native shapes only.
+      || mapping.completedThroughOriginalStart
+      || !(nativeRecurrenceShape(mapping) === "todoist" || mapping.calendarProgressVersion === 1)
       || !isMappedOccurrence(mapping, previous)
       || !sameOccurrenceStart(eventEffectiveStart(previous), mapping.activeEffectiveStart)
       || !todoistMatchesCalendarCadence(task, master)
@@ -1280,9 +1327,14 @@ export class Synchronizer {
     const candidates = await calendar.listInstancesInWindow(master.id,
       new Date(dueMs - day).toISOString(), new Date(dueMs + day).toISOString());
     const next = selectNativeOutstandingSuccessor(candidates, task, mapping);
-    if (!next || !sameOccurrenceStart(recurrenceOriginalStart(next), eventEffectiveStart(next))
+    if (!next || !next.etag || !sameOccurrenceStart(recurrenceOriginalStart(next), eventEffectiveStart(next))
       || normalizedText(task.content) !== normalizedText(next.summary)
       || normalizedDescription(task.description) !== normalizedDescription(next.description)) return false;
+    const oldCorrelation = correlationMatches(master, mapping.activeInstanceId, mapping.originalStart, mapping.activeEffectiveStart);
+    const partialCorrelation = correlationMatches(master, next.id, recurrenceOriginalStart(next), eventEffectiveStart(next));
+    // Recover only the precise half-write where Calendar already contains the
+    // exact desired successor and the project comment is still the old link.
+    if (!oldCorrelation && !partialCorrelation) return false;
     if (await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id })
       || await this.state.syncBlocked(profile, { taskId: task.id, eventId: next.id })
       || !await this.state.mutationAllowed(profile)) return false;
@@ -1293,11 +1345,12 @@ export class Synchronizer {
     if (!sameCalendarDeltaTaskEvidence(task, liveTask)
       || liveMaster.updated !== master.updated || liveMaster.etag !== master.etag
       || liveMaster.status !== "confirmed" || JSON.stringify(liveMaster.recurrence) !== JSON.stringify(master.recurrence)
-      || liveMaster.extendedProperties?.shared?.syncActiveInstanceId !== mapping.activeInstanceId
-      || liveMaster.extendedProperties?.shared?.taskId !== task.id
+      || !(oldCorrelation
+        ? correlationMatches(liveMaster, mapping.activeInstanceId, mapping.originalStart, mapping.activeEffectiveStart)
+        : correlationMatches(liveMaster, next.id, recurrenceOriginalStart(next), eventEffectiveStart(next)))
       || !isMappedOccurrence(mapping, livePrevious)
       || !sameOccurrenceStart(eventEffectiveStart(livePrevious), mapping.activeEffectiveStart)
-      || liveNext.id !== next.id || liveNext.recurringEventId !== master.id || liveNext.status !== "confirmed"
+      || liveNext.id !== next.id || liveNext.etag !== next.etag || liveNext.recurringEventId !== master.id || liveNext.status !== "confirmed"
       || !sameOccurrenceStart(recurrenceOriginalStart(liveNext), recurrenceOriginalStart(next))
       || !sameOccurrenceStart(eventEffectiveStart(liveNext), eventEffectiveStart(next))
       || !startsMatch(liveNext, liveTask)
@@ -1307,14 +1360,40 @@ export class Synchronizer {
       || liveMapping?.mappingRevision !== mapping.mappingRevision || liveMapping?.updatedAt !== mapping.updatedAt) {
       return false;
     }
-    await this.persistProviderMapping({
+    const persisted = await this.persistProviderMapping({
       ...mapping,
       eventId: mapping.eventId === master.id ? master.id : liveNext.id,
       activeInstanceId: liveNext.id,
       originalStart: recurrenceOriginalStart(liveNext),
       activeEffectiveStart: eventEffectiveStart(liveNext),
       updatedAt: new Date().toISOString(),
-    }, todoist);
+    }, todoist, { masterEtag: master.etag, task: liveTask, occurrence: liveNext, previous: mapping });
+    const [finalMaster, finalNext, finalTask, finalComments] = await Promise.all([
+      calendar.getEvent(master.id), calendar.getEvent(liveNext.id), todoist.getTask(task.id),
+      todoist.listProjectComments(mapping.projectId!, true),
+    ]);
+    const finalEntries = buildProjectMappingIndex(finalComments).parsed.filter(entry =>
+      entry.payload.profile === profile && entry.payload.projectId === mapping.projectId
+      && (entry.payload.taskId === task.id || entry.payload.masterEventId === master.id
+        || entry.payload.seriesId === mapping.seriesId));
+    const finalMapping = finalEntries.length === 1 ? mappingFromProjectMappingComment(finalEntries[0]) : undefined;
+    const schedule = (event: CalendarEvent) => JSON.stringify([event.status, event.start, event.end,
+      event.recurrence, event.summary, event.description]);
+    if (schedule(finalMaster) !== schedule(master)
+      || !correlationMatches(finalMaster, liveNext.id, recurrenceOriginalStart(liveNext), eventEffectiveStart(liveNext))
+      || finalNext.id !== liveNext.id || finalNext.recurringEventId !== master.id
+      || schedule(finalNext) !== schedule(liveNext)
+      || !sameOccurrenceStart(recurrenceOriginalStart(finalNext), recurrenceOriginalStart(liveNext))
+      || !sameCalendarDeltaTaskEvidence(liveTask, finalTask)
+      || !finalMapping || finalMapping.taskId !== task.id || finalMapping.masterEventId !== master.id
+      || finalMapping.seriesId !== mapping.seriesId || finalMapping.eventId !== persisted.eventId
+      || finalMapping.activeInstanceId !== liveNext.id
+      || finalMapping.originalStart !== persisted.originalStart
+      || finalMapping.activeEffectiveStart !== persisted.activeEffectiveStart
+      || finalMapping.mappingRevision !== persisted.mappingRevision
+      || finalMapping.completedThroughOriginalStart) {
+      throw new SafeProviderReplayError("Native outstanding occurrence correlation changed during write");
+    }
     await this.state.recordMutation(profile);
     await this.state.audit(profile, "native_outstanding_occurrence_correlated", {
       taskId: task.id, masterEventId: master.id, eventId: liveNext.id,
