@@ -583,6 +583,26 @@ export class ProjectAwareSynchronizer {
     const transition = todoistProjectTransition(oldProjectId, task.project_id, mapping?.profile);
     const explicitProjectChange = Boolean(oldProjectId && oldProjectId !== task.project_id);
 
+    // A missing project comment is not evidence that a live recurring
+    // task needs a new projection. Only ordinary same-project upserts may
+    // use recurrence-aware alias resolution; explicit moves remain strict.
+    if (!mapping && !explicitProjectChange && transition.action === "create_projection"
+      && lifecycle.action === "upsert" && task.due?.is_recurring
+      && transition.toProfile === delivery.profile) {
+      const { calendar } = await this.clients(delivery.profile);
+      const linked = await calendar.findByTodoistTaskId(task.id, delivery.profile);
+      if (linked?.status === "confirmed" && linked.recurrence?.length && !linked.recurringEventId
+        && linked.extendedProperties?.shared?.taskId === task.id) {
+        for (const other of (["home", "antonio", "work"] as Profile[]).filter(p => p !== delivery.profile)) {
+          const otherCalendar = (await this.clients(other)).calendar;
+          if (await otherCalendar.findByTodoistTaskId(task.id)) {
+            return this.state.audit(delivery.profile, "todoist_recurring_cross_profile_link_conflict", { taskId: task.id, toProfile: other });
+          }
+        }
+        return this.delegate.process({ ...delivery, body: JSON.stringify(payload) });
+      }
+    }
+
     // Moving the backing Calendar master across profile calendars needs its
     // own deterministic native-master copy/readback protocol. Keep the source
     // mapping/master intact until that migration can be verified; never let
