@@ -252,7 +252,7 @@ test("a missing baseline repairs an exact live pair using Calendar's documented 
 
 test("a missing baseline retains an exact Calendar projection when Todoist reports completion", async () => {
   const m = mapping();
-  const completed = task({ is_completed: true, completed_at: "2026-09-03T21:00:00Z" });
+  const completed = task({ is_completed: true, completed_at: new Date(Date.now() - 60_000).toISOString() });
   const e = event();
   const state = new FakeState(m);
   const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]), calendarEvents: new Map([[e.id, e]]) });
@@ -264,6 +264,23 @@ test("a missing baseline retains an exact Calendar projection when Todoist repor
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
   assert.equal(state.mapping.eventId, e.id);
+});
+
+test("a completion flag without a trustworthy completion timestamp cannot fall back to updated_at", async () => {
+  const m = mapping();
+  const claimed = task({ is_completed: true, updated_at: new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString() });
+  const e = event();
+  const state = new FakeState(m);
+  const store = new FakeStore(m, baseline(task(), e));
+  const clients = fakeClients({ listedTasks: [claimed], taskById: new Map([[claimed.id, claimed]]), calendarEvents: new Map([[e.id, e]]) });
+
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+
+  assert.equal(result.counts.blocked, 1);
+  assert.equal(state.completedProjections.size, 0);
+  assert.equal(clients.metrics.calendarUpdates.length, 0);
+  assert.equal(clients.metrics.todoistUpdates.length, 0);
+  assert.ok(state.audits.some(audit => audit.action === "todoist_snapshot_reconcile_completion_evidence_deferred"));
 });
 
 test("exact Todoist 404 prevents an unmapped stale list snapshot from creating a Calendar projection", async () => {
@@ -320,33 +337,43 @@ test("retained completion wins over a missing Todoist task during snapshot recon
   assert.equal(state.audits.some((audit) => audit.action === "todoist_snapshot_completed_projection_retained"), true);
 });
 
-test("rechecks completion before destructive snapshot reconciliation", async () => {
+test("an exact active-only Todoist 404 defers a mapped pair before missing-baseline repair", async () => {
+  const m = mapping();
+  const oldEvent = event();
+  const state = new FakeState(m);
+  const store = new FakeStore(m);
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: new Map([[oldEvent.id, oldEvent]]) });
+
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+
+  assert.equal(result.counts.blocked, 1);
+  assert.equal(clients.metrics.calendarDeletes.length, 0);
+  assert.equal(clients.metrics.calendarUpdates.length, 0);
+  assert.equal(clients.metrics.todoistUpdates.length, 0);
+  assert.equal(state.mapping?.eventId, m.eventId);
+  assert.equal(store.baselines.size, 0);
+  assert.ok(state.audits.some(audit => audit.action === "todoist_snapshot_reconcile_exact_task_missing_deferred"));
+});
+
+test("a mapped live Calendar event is deferred when exact Todoist GET cannot disambiguate completion", async () => {
   const m = mapping();
   const oldTask = task();
   const oldEvent = event();
-  const marker = {
-    profile: "home",
-    taskId: m.taskId,
-    eventId: m.eventId,
-    completedAt: "2026-09-03T21:00:00Z",
-  };
   const state = new FakeState(m);
   let completedReads = 0;
-  state.getCompletedCalendarProjectionByEvent = async () => {
-    completedReads += 1;
-    return completedReads === 1 ? undefined : marker;
-  };
+  state.getCompletedCalendarProjectionByEvent = async () => { completedReads += 1; return undefined; };
   const store = new FakeStore(m, baseline(oldTask, oldEvent));
   const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: new Map([[oldEvent.id, oldEvent]]) });
 
   const result = await makeReconciler({ state, store, clients }).reconcile("home");
 
-  assert.equal(completedReads >= 2, true);
-  assert.equal(result.counts.completed_retained, 1);
+  assert.equal(completedReads, 1);
+  assert.equal(result.counts.blocked, 1);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
   assert.equal(state.mapping?.eventId, m.eventId, "completion cannot prematurely delete the mapping");
   assert.equal(store.baselines.has(`home:${m.taskId}`), true);
+  assert.ok(state.audits.some(audit => audit.action === "todoist_snapshot_reconcile_exact_task_missing_deferred"));
 });
 
 test("ignores Calendar end-only drift because end is not a synchronized canonical field", async () => {
@@ -1019,7 +1046,7 @@ test("verified deletion cleanup reports stored identity and transaction conflict
   }
 });
 
-test("a missing projection for a completed live task does not authorize legacy recurrence cleanup", async () => {
+test("a completed task without an exact Calendar pair is deferred before deletion cleanup", async () => {
   const m = mapping();
   const completed = task({ is_completed: true });
   const state = new FakeState(m);
@@ -1033,7 +1060,8 @@ test("a missing projection for a completed live task does not authorize legacy r
     return { ok: true, deletedCount: 0, outcome: "already_absent" };
   };
   const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
-  assert.equal(result.counts.removed, 1);
-  assert.equal(cleanups, 1);
+  assert.equal(result.counts.blocked, 1);
+  assert.equal(cleanups, 0);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
+  assert.equal(state.mapping?.eventId, m.eventId);
 });

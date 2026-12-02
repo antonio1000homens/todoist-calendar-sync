@@ -653,6 +653,53 @@ test("rechecks completion immediately before Calendar-to-Todoist mutation", asyn
   assert.equal(audits.some((entry) => entry.action === "calendar_completed_projection_ignored" && entry.detail.recheckedBeforeMutation === true), true);
 });
 
+test("a Calendar task correlation survives expired completion markers and blocks history reimport", async () => {
+  const taskId = "synthetic-retired-task";
+  const eventId = "synthetic-retained-event";
+  const start = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+  const event = {
+    id: eventId, status: "confirmed", summary: "Historical task", description: "",
+    start: { date: start }, end: { date: new Date(Date.parse(start) + 24 * 60 * 60_000).toISOString().slice(0, 10) },
+    extendedProperties: { shared: {
+      taskId, syncTaskId: taskId, syncEventId: eventId, syncSchemaVersion: "2",
+      syncProfile: "home", syncCalendarId: profiles.home.calendarId,
+    } },
+  };
+  const audits = [];
+  let taskUpserts = 0;
+  let taskReads = 0;
+  const state = {
+    async syncBlocked() { return false; },
+    async mutationAllowed() { return true; },
+    async getCompletedCalendarProjectionByEvent() { return undefined; },
+    async getSyncToken() { return "synthetic-token"; },
+    async putSyncToken() {},
+    async audit(_profile, action, detail) { audits.push({ action, detail }); },
+  };
+  const calendar = {
+    async listDelta() { return { items: [event], nextSyncToken: "next-token" }; },
+    async getEvent(id) { assert.equal(id, eventId); return event; },
+  };
+  const todoist = {
+    async listProjectComments() { return []; },
+    async getTask(id) {
+      assert.equal(id, taskId); taskReads++;
+      throw Object.assign(new Error("not found"), { status: 404 });
+    },
+    async upsertTask() { taskUpserts++; return { id: "synthetic-relinked-task" }; },
+  };
+  const sync = new Synchronizer(state, undefined, async () => ({ calendar, todoist }));
+
+  await sync.process({ id: "calendar-after-retention", kind: "calendar", profile: "home", mode: "aws",
+    receivedAt: new Date().toISOString(), headers: {}, body: "" });
+
+  assert.equal(taskReads, 1);
+  assert.equal(taskUpserts, 0);
+  const deferred = audits.find(entry => entry.action === "calendar_correlated_missing_task_deferred");
+  assert.ok(deferred);
+  assert.equal(deferred.detail.taskId, taskId);
+});
+
 test("allows a newer due-date re-add but suppresses stale dated webhooks", () => {
   const readded = todoistCalendarLifecycle({ event_name: "item:updated", event_data: { id: "task-1", content: "Task", due: { date: "2026-09-02" }, updated_at: "2026-09-01T12:01:00Z" }, event_data_extra: { old_item: { id: "task-1", content: "Task", due: null } } });
   assert.equal(canRecreateCalendarProjection(readded, "2026-09-01T12:01:00Z", "2026-09-01T12:00:00Z"), true);

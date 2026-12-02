@@ -18,6 +18,7 @@ import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./to
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask } from "./cancelled-mapping-recovery-policy.js";
 import { logEvent } from "./observability.js";
 import { providerSyncBaseline } from "./provider-sync-baseline.js";
+import { COMPLETED_TASK_GRACE_MS } from "./completed-history-policy.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, ProviderSyncBaseline, ReconciliationContinuation,
   RecurrenceReconciliationSummary, TodoistTask } from "./types.js";
 
@@ -1008,25 +1009,57 @@ export class SnapshotReconciler {
       return "blocked";
     }
 
+    // GET /tasks/{id} is active-only. A direct 404 may be a completed task
+    // whose seven-day marker has expired, so classify that uncertainty before
+    // baseline repair or either provider mutation path. The scheduled
+    // completed-task inventory is not consulted here: absence from it, from a
+    // task listing, or from a 404 is not completion evidence.
+    if (typeof clients.todoist.getTask === "function" && !task && event && event.status !== "cancelled") {
+      await this.state.audit(profile, "todoist_snapshot_reconcile_exact_task_missing_deferred", {
+        taskId: mapping.taskId, eventId: mapping.eventId,
+        calendarPresent: Boolean(event && event.status !== "cancelled"),
+        reason: "active_only_task_read_cannot_distinguish_completion_from_deletion",
+      });
+      return "blocked";
+    }
+
+    const completionClaimed = Boolean(task && (task.is_completed === true
+      || task.completed_at !== undefined && task.completed_at !== null));
+    if (completionClaimed) {
+      const completedAtMs = Date.parse(String(task?.completed_at || ""));
+      const expectedProjectId = profiles[profile].todoistProjectId;
+      const verifiedCompletion = Boolean(task && task.is_completed === true && !task.is_deleted
+        && task.due?.is_recurring !== true && Number.isFinite(completedAtMs)
+        && completedAtMs <= Date.now() && task.project_id === expectedProjectId
+        && (!mapping.projectId || mapping.projectId === expectedProjectId)
+        && mapping.profile === profile && event?.id === mapping.eventId && event.status === "confirmed");
+      if (!verifiedCompletion) {
+        await this.state.audit(profile, "todoist_snapshot_reconcile_completion_evidence_deferred", {
+          taskId: mapping.taskId, eventId: mapping.eventId,
+          reason: "completion_not_explicit_terminal_nonrecurring_or_exact_pair_mismatch",
+        });
+        return "blocked";
+      }
+      const completedAt = task!.completed_at!;
+      if (Date.now() - completedAtMs >= COMPLETED_TASK_GRACE_MS) {
+        await this.state.audit(profile, "todoist_snapshot_reconcile_completed_retirement_deferred", {
+          taskId: mapping.taskId, eventId: mapping.eventId, completedAt,
+          reason: "verified_candidate_needs_reusable_maintenance_guards",
+        });
+        return "blocked";
+      }
+      await this.state.putCompletedCalendarProjection({
+        profile, taskId: mapping.taskId, eventId: event!.id, completedAt,
+      });
+      await this.state.audit(profile, "todoist_snapshot_reconcile_completed_projection_retained", {
+        taskId: mapping.taskId, eventId: event!.id, completedAt, reason: "exact_live_task_reports_completion",
+      });
+      return "completed_retained";
+    }
+
     const baseline = await this.reconciliationBaseline(mapping);
 
     if (!baseline) {
-      if (!task?.is_deleted && (task?.is_completed || task?.completed_at)) {
-        if (event && event.status !== "cancelled") {
-          const completedAt = task.completed_at || task.updated_at || new Date().toISOString();
-          await this.state.putCompletedCalendarProjection({
-            profile, taskId: mapping.taskId, eventId: event.id, completedAt,
-            ...(mapping.seriesId ? { seriesId: mapping.seriesId } : {}),
-            ...(mapping.masterEventId ? { masterEventId: mapping.masterEventId } : {}),
-            ...(mapping.originalStart ? { originalStart: mapping.originalStart } : {}),
-          });
-          await this.state.audit(profile, "todoist_snapshot_reconcile_completed_projection_retained", {
-            taskId: mapping.taskId, eventId: event.id, completedAt, reason: "exact_live_task_reports_completion",
-          });
-          return "completed_retained";
-        }
-        return this.applyTodoistChange(profile, mapping, undefined, event, clients, true);
-      }
       if (task && event && event.status !== "cancelled" && hasCanonicalState(event, task)) {
         await this.persistReconciliationBaseline(mapping, task, event, clients);
         await this.state.audit(profile, "todoist_snapshot_reconcile_baseline_established", {

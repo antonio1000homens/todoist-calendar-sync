@@ -152,7 +152,7 @@ test("unsupported Calendar recurrence exception inventory never creates a flatte
     && detail.reason === "native_rule_or_complete_exception_inventory_not_representable"));
 });
 
-test("Calendar snapshot recovery removes an event whose exact correlated Todoist task is gone", async () => {
+test("Calendar snapshot defers a correlated event when active-only Todoist GET cannot prove task absence", async () => {
   const event = { ...futureEvent("erased-calendar-event", 10, "Erased appointment"),
     extendedProperties: { shared: { taskId: "erased-todoist-task" } } };
   const state = fakeState();
@@ -164,10 +164,10 @@ test("Calendar snapshot recovery removes an event whose exact correlated Todoist
   assert.equal(summary.rebound, 0);
   assert.equal(summary.skipped, 1);
   assert.equal(clients.created, 0);
-  assert.equal(clients.deletedEvents, 1);
+  assert.equal(clients.deletedEvents, 0);
   assert.equal(clients.comments, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some(entry => entry.action === "calendar_snapshot_deleted_task_projection_removed"));
+  assert.ok(state.audits.some(entry => entry.action === "calendar_snapshot_correlated_task_missing_deferred"));
 });
 
 test("snapshot recovery imports one future unmapped Calendar event and binds it", async () => {
