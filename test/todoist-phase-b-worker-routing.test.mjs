@@ -125,7 +125,12 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
     async upsertComment(){return {id:"project-comment"};},
   };
   const identities={async put(){},async get(){return undefined;}};
-  const clients=async()=>({calendar,todoist});
+  // Calendar aliases are scoped by the actual requested calendar; sharing
+  // the same fake inventory across profiles manufactures a false conflict.
+  const clients=async profile=>({calendar: profile === "home" ? calendar : {
+    ...calendar, async findByTodoistTaskId(){return undefined;},
+    async listLinkedEventsByTodoistTaskId(){return [];},
+  },todoist});
   const sync=new OrphanRecoveringSynchronizer(state,undefined,clients,identities);
   const delivery={kind:"todoist",profile:"home",mode:"aws",id:"worker-item-added",
     receivedAt,headers:{},body:JSON.stringify({
