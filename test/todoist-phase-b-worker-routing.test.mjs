@@ -74,7 +74,7 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
         syncProfile:"home",syncCalendarId:profiles.home.calendarId,syncTaskId:taskId,syncEventId:eventId,
         syncSeriesId:mapping.seriesId,syncMasterEventId:mapping.masterEventId,
         syncActiveInstanceId:mapping.activeInstanceId,syncOriginalStart:mapping.originalStart,
-        syncActiveEffectiveStart:mapping.activeEffectiveStart,syncProgressVersion:"1"};
+        syncActiveEffectiveStart:mapping.activeEffectiveStart,...(mapping.calendarProgressVersion === 1 ? {syncProgressVersion:"1"} : {})};
       const stored={...found,extendedProperties:{...found.extendedProperties,shared}};
       events.set(eventId,stored);return structuredClone(stored);
     },
