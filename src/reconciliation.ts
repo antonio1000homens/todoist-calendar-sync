@@ -1224,7 +1224,7 @@ export class SnapshotReconciler {
       await this.state.audit(profile, "todoist_snapshot_recurring_series_deferred_to_native_reconciliation", {
         taskId: task.id, masterEventId: existing.id,
       });
-      return "noop";
+      return "blocked";
     }
     if (!existing && typeof clients.calendar.listDelta === "function") {
       const inventory = calendarInventory || (await clients.calendar.listDelta()).items;
