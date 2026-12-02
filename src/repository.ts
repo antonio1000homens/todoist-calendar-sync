@@ -2392,51 +2392,74 @@ export class StateRepository {
   async putCompletedCalendarProjection(projection: CompletedCalendarProjection): Promise<void> {
     await assertReplayAdmissionIfEnabled({profile:projection.profile,
       taskId:projection.taskId,eventIds:[projection.eventId]});
-    // Once the event-side marker exists it is immutable. A retry must neither
-    // reset the seven-day clock nor recreate a task-side index retired by
-    // maintenance. Atomic creation avoids half-written history pairs.
+    // These two immutable markers can expire independently under DynamoDB TTL.
+    // Read both exact keys consistently so an idempotent retry can distinguish
+    // a missing peer from a conflicting historical identity.
     const completedAtMs = Date.parse(projection.completedAt);
     if (!Number.isFinite(completedAtMs) || completedAtMs > Date.now())
       throw new Error("Completed projection requires a valid, non-future completion timestamp");
+    const graceMs = 7 * 24 * 60 * 60_000;
+    const expiresAt = Math.ceil((completedAtMs + graceMs) / 1000);
+    const table = this.ensureTable();
+    const eventKey = key(`COMPLETED_EVENT#${projection.profile}#${projection.eventId}`);
+    const taskKey = key(`COMPLETED_TASK#${projection.profile}#${projection.taskId}`, `EVENT#${projection.eventId}`);
+    const [eventRead, taskRead] = await Promise.all([eventKey, taskKey].map(k => client.send(new GetCommand({
+      TableName: table, Key: k, ConsistentRead: true,
+    }))));
+    const eventRow = eventRead.Item;
+    const taskRow = taskRead.Item;
+    const matchesIdentity = (row: Record<string, unknown> | undefined): boolean => Boolean(row
+      && row.profile === projection.profile && row.taskId === projection.taskId
+      && row.eventId === projection.eventId && row.completedAt === projection.completedAt);
+    if (eventRow && !matchesIdentity(eventRow) || taskRow && !matchesIdentity(taskRow)
+      || eventRow && taskRow && eventRow.expiresAt !== taskRow.expiresAt)
+      throw new Error("Completed projection conflicts with immutable retained history");
+    if (eventRow && taskRow) return;
+    // Once the seven full days have elapsed, do not repair/recreate a marker
+    // that TTL has already removed. This keeps a delayed retry from reviving
+    // history after the maintenance window.
+    if (Date.now() - completedAtMs >= graceMs) return;
+    const retainedExpiry = Number((eventRow || taskRow)?.expiresAt);
     const item = { ...projection, updatedAt: now(),
-      expiresAt: Math.floor(completedAtMs / 1000) + 7 * 24 * 60 * 60 };
+      expiresAt: Number.isSafeInteger(retainedExpiry) ? retainedExpiry : expiresAt };
+    const identityCondition = "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed AND expiresAt = :expires";
+    const conditionNames = { "#profile": "profile" };
+    const conditionValues = { ":profile": projection.profile, ":task": projection.taskId,
+      ":event": projection.eventId, ":completed": projection.completedAt, ":expires": item.expiresAt };
+    const transactionItems: Array<Record<string, unknown>> = [
+      // Completion cannot become durable during an in-flight Calendar write.
+      { ConditionCheck: {
+        TableName: table, Key: key(`CALENDAR_WRITE#${projection.taskId}`),
+        ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
+        ExpressionAttributeValues: { ":now": Date.now() },
+      } },
+    ];
+    for (const [survivor, rowKey] of [[eventRow, eventKey], [taskRow, taskKey]] as const) {
+      if (survivor) transactionItems.push({ ConditionCheck: {
+        TableName: table, Key: rowKey, ConditionExpression: identityCondition,
+        ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues,
+      } });
+      else transactionItems.push({ Put: {
+        TableName: table, Item: { ...item, ...rowKey },
+        ConditionExpression: "attribute_not_exists(pk)",
+      } });
+    }
+    if (projection.terminalVerified === true && projection.seriesId === projection.taskId) {
+      transactionItems.push({ Put: {
+        TableName: table,
+        Item: {
+          ...key(`COMPLETED_SERIES#${projection.profile}#${projection.seriesId}`),
+          profile: projection.profile, seriesId: projection.seriesId,
+          masterEventId: projection.masterEventId,
+          terminalCompletedAt: projection.completedAt, terminalEventId: projection.eventId,
+          expiresAt: item.expiresAt,
+        },
+        ConditionExpression: "attribute_not_exists(pk)",
+      } });
+    }
     try {
       await client.send(new TransactWriteCommand({
-        TransactItems: [
-          // Completion cannot become durable during an in-flight Calendar write.
-          // A contended completion delivery fails and is retried, not acknowledged.
-          { ConditionCheck: {
-            TableName: this.ensureTable(), Key: key(`CALENDAR_WRITE#${projection.taskId}`),
-            ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
-            ExpressionAttributeValues: { ":now": Date.now() },
-          } },
-          {
-            Put: {
-              TableName: this.ensureTable(),
-              Item: { ...item, ...key(`COMPLETED_EVENT#${projection.profile}#${projection.eventId}`) },
-              ConditionExpression: "attribute_not_exists(pk)",
-            },
-          },
-          {
-            Put: {
-              TableName: this.ensureTable(),
-              Item: { ...item, ...key(`COMPLETED_TASK#${projection.profile}#${projection.taskId}`, `EVENT#${projection.eventId}`) },
-              ConditionExpression: "attribute_not_exists(pk)",
-            },
-          },
-          ...(projection.terminalVerified === true && projection.seriesId === projection.taskId
-            ? [{ Put: {
-              TableName: this.ensureTable(),
-              Item: {
-                ...key(`COMPLETED_SERIES#${projection.profile}#${projection.seriesId}`),
-                profile: projection.profile, seriesId: projection.seriesId,
-                masterEventId: projection.masterEventId,
-                terminalCompletedAt: projection.completedAt, terminalEventId: projection.eventId,
-                expiresAt: Math.floor(completedAtMs / 1000) + 7 * 24 * 60 * 60,
-              },
-              ConditionExpression: "attribute_not_exists(pk)",
-            } }] : []),
-        ],
+        TransactItems: transactionItems as never,
       }));
     } catch (error) {
       annotateProviderAction(error, "dynamodb:TransactWriteItems", "dynamodb:ConditionCheckItem");

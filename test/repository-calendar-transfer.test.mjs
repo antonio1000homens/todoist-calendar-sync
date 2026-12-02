@@ -43,9 +43,12 @@ test("exact one-off mapping cleanup refuses a partial index set rather than eras
 
 test("completed projection transaction annotates the actual DynamoDB failure",async t=>{
   const error=Object.assign(new Error("not authorized"),{name:"AccessDeniedException"});
-  t.mock.method(documentClient,"send",async()=>{throw error;});
+  t.mock.method(documentClient,"send",async command=>{
+    if(command.constructor.name==="GetCommand")return {};
+    throw error;
+  });
   await assert.rejects(()=>new StateRepository().putCompletedCalendarProjection({
-    profile:"home",taskId:"task-510",eventId:"event-510",completedAt:"2026-10-20T12:00:00.000Z",
+    profile:"home",taskId:"task-510",eventId:"event-510",completedAt:new Date(Date.now()-60_000).toISOString(),
   }),caught=>caught===error);
   assert.equal(error.providerAction,"dynamodb:TransactWriteItems");
   assert.equal(error.providerSubAction,"dynamodb:ConditionCheckItem");

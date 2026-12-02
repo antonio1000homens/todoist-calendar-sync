@@ -135,6 +135,7 @@ test("completed recurrence retention stores exact IDs without a permanent recurr
   const original = documentClient.send;
   let writes;
   documentClient.send = async (command) => {
+    if (command instanceof GetCommand) return {};
     if (command instanceof TransactWriteCommand) { writes = command.input.TransactItems; return {}; }
     throw new Error("Unexpected operation: " + command.constructor.name);
   };
@@ -147,7 +148,7 @@ test("completed recurrence retention stores exact IDs without a permanent recurr
     assert.ok(persistedItems.length >= 3, "completion history and terminal series retain their exact provider IDs");
     for (const item of persistedItems) {
       assert.equal(Object.hasOwn(item, "recurrenceOwner"), false);
-      assert.equal(item.expiresAt, Math.floor(Date.parse(completedAt) / 1000) + 7 * 24 * 60 * 60,
+      assert.equal(item.expiresAt, Math.ceil((Date.parse(completedAt) + 7 * 24 * 60 * 60_000) / 1000),
         "terminal provider identity expires after the seven-day retention window");
     }
   } finally { documentClient.send = original; }

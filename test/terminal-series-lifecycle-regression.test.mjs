@@ -11,7 +11,7 @@ const {StateRepository}=await import("../dist/repository.js");
 const {runCompletedHistoryCleanup}=await import("../dist/completed-history-cleanup.js");
 const {SnapshotReconciler}=await import("../dist/reconciliation.js");
 
-const completedAt="2026-10-22T12:00:00.000Z";
+const completedAt=new Date(Date.now()-60_000).toISOString();
 const at=(days,extra=0)=>Date.parse(completedAt)+days*86_400_000+extra;
 const storageKey=({pk,sk="STATE"})=>pk+"|"+sk;
 const providerMutation=()=>{throw new Error("No Todoist or Google Calendar mutation is permitted");};
