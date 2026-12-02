@@ -1288,7 +1288,7 @@ test(`missing Calendar-native recurring mirror retires stale correlation, then f
 }
 
 
-for (const variant of ["historical_mapping", "shared_identity", "malformed_comment", "etag_changed"]) {
+for (const variant of ["historical_mapping", "shared_identity", "legacy_owner", "active_shared_identity", "malformed_comment", "etag_changed", "readback_shared_identity"]) {
   test(`stale birthday link cleanup explains and preserves rejected candidate: ${variant}`, async t => {
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T08:04:24Z") });
     const projectId = profiles.home.todoistProjectId;
@@ -1297,13 +1297,16 @@ for (const variant of ["historical_mapping", "shared_identity", "malformed_comme
       summary: "Annual birthday", description: "", start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
       recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId: "missing-task",
         syncTaskId: "missing-task", syncProfile: "home",
-        ...(variant === "shared_identity" ? { syncSeriesId: "different-series" } : {}) } },
+        ...(variant === "shared_identity" ? { syncSeriesId: "different-series" } : {}),
+        ...(variant === "legacy_owner" ? { syncSeriesId: "missing-task", syncRecurrenceOwner: "todoist", syncHistoryOnly: "false", syncHistoryMasterId: "old-master" } : {}),
+        humanKey: "do-not-log-this" } },
     };
     const active = {
       id: "birthday-master_20270816", recurringEventId: master.id, status: "confirmed", etag: "active-v1",
       summary: master.summary, description: "", originalStartTime: { date: "2027-08-16" },
       start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
-      extendedProperties: { shared: { taskId: "missing-task" } },
+      extendedProperties: { shared: { taskId: "missing-task",
+        ...(variant === "active_shared_identity" ? { syncMasterEventId: "wrong-master" } : {}) } },
     };
     const state = fakeState(), clients = fakeClients([master]);
     const projectMapping = { profile: "home", projectId, taskId: "missing-task", eventId: master.id,
@@ -1321,7 +1324,8 @@ for (const variant of ["historical_mapping", "shared_identity", "malformed_comme
     clients.pair.todoist.listProjectComments = async id => id === projectId ? clients.projectComments : [];
     clients.pair.calendar.listInstances = async () => [structuredClone(active)];
     clients.pair.calendar.getEvent = async id => structuredClone(id === master.id
-      ? { ...master, etag: variant === "etag_changed" ? "master-v2" : master.etag } : active);
+      ? { ...master, etag: variant === "etag_changed" ? "master-v2" : master.etag,
+        ...(variant === "readback_shared_identity" ? { extendedProperties: { shared: { ...master.extendedProperties.shared, syncProfile: "work" } } } : {}) } : active);
     state.purgeDeletedPair = async () => { throw new Error("unexpected state purge"); };
     clients.pair.calendar.updateSharedEventPropertiesIfUnchanged = async () => { throw new Error("unexpected calendar unlink"); };
     clients.pair.todoist.deleteComment = async () => { throw new Error("unexpected comment deletion"); };
@@ -1332,11 +1336,32 @@ for (const variant of ["historical_mapping", "shared_identity", "malformed_comme
     assert.equal(diagnostic.detail.reason, {
       historical_mapping: "mapping_identity_or_occurrence_mismatch",
       shared_identity: "master_shared_identity_mismatch",
+      legacy_owner: "master_shared_identity_mismatch",
+      active_shared_identity: "active_shared_identity_mismatch",
+      readback_shared_identity: "calendar_readback_identity_or_etag_changed",
       malformed_comment: "malformed_project_mapping_comment",
       etag_changed: "calendar_readback_identity_or_etag_changed",
     }[variant]);
     assert.deepEqual(diagnostic.detail.candidateTaskIds, ["missing-task"]);
     assert.equal(diagnostic.detail.masterEventId, master.id);
+    const mismatch = (property, observed, expected) => ({ property, observed, expected });
+    if (variant === "shared_identity") assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
+      mismatch("syncSeriesId", "different-series", master.iCalUID),
+    ]);
+    if (variant === "legacy_owner") assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
+      mismatch("syncSeriesId", "missing-task", master.iCalUID),
+      mismatch("syncRecurrenceOwner", "todoist", "not todoist"),
+      mismatch("syncHistoryOnly", "false", "absent or empty"),
+      mismatch("syncHistoryMasterId", "old-master", "absent or empty"),
+    ]);
+    if (variant === "active_shared_identity") assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
+      mismatch("syncMasterEventId", "wrong-master", master.id),
+    ]);
+    if (variant === "readback_shared_identity") {
+      assert.deepEqual(diagnostic.detail.masterSharedPropertyMismatches, [mismatch("syncProfile", "work", "home")]);
+      assert.deepEqual(diagnostic.detail.activeSharedPropertyMismatches, []);
+    }
+    assert.ok(!JSON.stringify(diagnostic.detail).includes("do-not-log-this"));
     assert.equal(state.mutations, 0);
     assert.equal(clients.created, 0);
     assert.equal(clients.deletedEvents, 0);
