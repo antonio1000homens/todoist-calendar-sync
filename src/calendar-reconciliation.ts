@@ -487,9 +487,8 @@ export async function reconcileUnmappedCalendar(
       check("syncCalendarId", props.syncCalendarId, profiles[profile].calendarId);
       check("syncMasterEventId", props.syncMasterEventId, master.id);
       check("syncSeriesId", props.syncSeriesId, seriesId);
-      if (props.syncRecurrenceOwner === "todoist") {
-        mismatches.push({ property: "syncRecurrenceOwner", observed: props.syncRecurrenceOwner, expected: "not todoist" });
-      }
+      // Legacy owner metadata alone does not establish Todoist origin. The
+      // identity/history checks still apply; unlink removes obsolete sync tags.
       for (const property of ["syncHistoryOnly", "syncHistoryTaskId", "syncHistoryMasterId", "syncHistorySuccessorId"]) {
         const observed = props[property];
         if (observed) mismatches.push({ property, observed, expected: "absent or empty" });
