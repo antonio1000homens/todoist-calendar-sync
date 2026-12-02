@@ -586,7 +586,7 @@ export class ProjectAwareSynchronizer {
     // A missing project comment is not evidence that a live recurring
     // task needs a new projection. Only ordinary same-project upserts may
     // use recurrence-aware alias resolution; explicit moves remain strict.
-    if (!mapping && !explicitProjectChange && transition.action === "create_projection"
+    if (!mapping && !explicitProjectChange && ["create_projection", "upsert_projection"].includes(transition.action)
       && lifecycle.action === "upsert" && task.due?.is_recurring
       && transition.toProfile === delivery.profile) {
       const { calendar } = await this.clients(delivery.profile);
@@ -595,7 +595,9 @@ export class ProjectAwareSynchronizer {
         && linked.extendedProperties?.shared?.taskId === task.id) {
         for (const other of (["home", "antonio", "work"] as Profile[]).filter(p => p !== delivery.profile)) {
           const otherCalendar = (await this.clients(other)).calendar;
-          if (await otherCalendar.findByTodoistTaskId(task.id)) {
+          if (typeof otherCalendar.listLinkedEventsByTodoistTaskId === "function"
+            ? (await otherCalendar.listLinkedEventsByTodoistTaskId(task.id)).length > 0
+            : Boolean(await otherCalendar.findByTodoistTaskId(task.id))) {
             return this.state.audit(delivery.profile, "todoist_recurring_cross_profile_link_conflict", { taskId: task.id, toProfile: other });
           }
         }
