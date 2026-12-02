@@ -3629,7 +3629,7 @@ export class Synchronizer {
     });
     const rule = zone && await verifiedCalendarOwnedRecurrence(master, instances, zone,
       calendar.listExplicitSeriesExceptions?.bind(calendar));
-    if (!rule || !matchesCalendarOwnedRecurringRuleAtOccurrence(task, rule, active, zone!))
+    if (!rule || !matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, rule, zone!))
       return decline("native_recovery_rule_unverified");
     if ((await this.providerMappingsForCalendarIdentity(profile, [master.id, active.id], todoist)).length
       || await this.providerMappingByTaskAnyProfile(task.id))
