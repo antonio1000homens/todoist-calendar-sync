@@ -6,7 +6,7 @@ import { otherProfileCalendarOrganizer } from "./calendar-profile-ownership.js";
 import { attachProjectCommentReference, buildProjectMappingIndex,
   deleteExactTaskProjectMappingComments, deleteMappingComments, mappingFromProjectMappingComment,
   upsertProjectMappingComment, serializeMappingComment } from "./mapping-comments.js";
-import { GoogleCalendar, Todoist, withTodoistInventoryScope, readScopedExactState, invalidateScopedExactState } from "./providers.js";
+import { GoogleCalendar, Todoist, withTodoistInventoryScope, readScopedExactState, invalidateScopedExactState, resolveLiveRecurringCalendarAlias, AmbiguousCalendarLinkError } from "./providers.js";
 import { StateRepository } from "./repository.js";
 import { ReconciliationItemError } from "./reconciliation-diagnostics.js";
 import { normalizedDescription, normalizedStart, normalizedText } from "./security.js";
@@ -2398,7 +2398,24 @@ export class Synchronizer {
         if (!task.due?.is_recurring || task.is_deleted || task.is_completed || task.completed_at
           || profileForTodoistProject(task.project_id) !== profile || mappedTaskIds.has(task.id)) continue;
         const linked = await calendar.listLinkedEventsByTodoistTaskId(task.id);
-        const masterIds = [...new Set(linked
+        // The native recurrence pass must use the same proof as the ordinary
+        // linked-event lookup, including cancelled aliases: never discard an
+        // independent cancelled projection merely to make a live one unique.
+        let proven = linked;
+        if (linked.length > 1) {
+          try {
+            const resolved = await resolveLiveRecurringCalendarAlias(task.id, linked, profile, id => calendar.getEvent(id));
+            proven = resolved ? [resolved] : [];
+          } catch (error) {
+            if (!(error instanceof AmbiguousCalendarLinkError)) throw error;
+            await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {
+              taskId: task.id, candidateEventIds: error.eventIds,
+            });
+            recordOutcome("blocked");
+            continue;
+          }
+        }
+        const masterIds = [...new Set(proven
           .filter(event => event.extendedProperties?.shared?.taskId === task.id && event.status !== "cancelled")
           .map(event => event.recurringEventId || event.id))].sort();
         if (!masterIds.length) {
