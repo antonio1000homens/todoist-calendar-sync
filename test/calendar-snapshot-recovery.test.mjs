@@ -1293,7 +1293,7 @@ for (const variant of ["historical_mapping", "shared_identity", "malformed_comme
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T08:04:24Z") });
     const projectId = profiles.home.todoistProjectId;
     const master = {
-      id: "birthday-master", iCalUID: "birthday-series@google.com", status: "confirmed", etag: "master-v1",
+      id: "birthday-master", iCalUID: "birthday-series@example.test", status: "confirmed", etag: "master-v1",
       summary: "Annual birthday", description: "", start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
       recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId: "missing-task",
         syncTaskId: "missing-task", syncProfile: "home",
