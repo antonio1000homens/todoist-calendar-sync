@@ -143,3 +143,39 @@ test("TTL disappearance after a consistent read defers instead of recreating an 
     assert.equal(reads, 4, "the cancelled transaction is followed by consistent reads of both exact keys");
   } finally { documentClient.send = original; }
 });
+
+test("verified standalone retirement conditionally clears only its exact indexes and optional history rows", async t => {
+  const mapping = { profile: "home", taskId: "synthetic-task", eventId: "synthetic-event",
+    projectId: "synthetic-project", updatedAt: "2026-09-01T00:00:00.000Z" };
+  const completedAt = "2026-09-02T00:00:00.000Z";
+  let transaction;
+  t.mock.method(documentClient, "send", async command => {
+    if (command instanceof TransactWriteCommand) transaction = command.input.TransactItems;
+    return {};
+  });
+  assert.equal(await state.retireVerifiedCompletedStandaloneMapping(mapping, completedAt,
+    "2026-09-01T12:00:00.000Z"), true);
+  assert.equal(transaction.length, 14);
+  const deletes = transaction.filter(item => item.Delete);
+  assert.equal(deletes.length, 6, "three mappings, two optional completion rows, and one baseline");
+  for (const item of deletes.filter(item => item.Delete.Key.sk === "MAP")) {
+    assert.match(item.Delete.ConditionExpression, /updatedAt = :updated/);
+    assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(seriesId\)/);
+  }
+  for (const item of deletes.filter(item => item.Delete.Key.pk.startsWith("COMPLETED_")))
+    assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(pk\) OR/);
+  assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "CALENDAR_WRITE#synthetic-task"));
+  assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "ERASURE#home"));
+  assert.equal(transaction.filter(item => item.ConditionCheck?.Key.pk?.startsWith("TASK#")
+    || item.ConditionCheck?.Key.pk?.startsWith("EVENT#")).length, 4, "other profiles must not claim either ID");
+});
+
+test("verified completed retirement rejects recurring mappings before transaction", async t => {
+  let writes = 0;
+  t.mock.method(documentClient, "send", async () => { writes++; return {}; });
+  assert.equal(await state.retireVerifiedCompletedStandaloneMapping({
+    profile: "home", taskId: "synthetic-task", eventId: "synthetic-event", seriesId: "series",
+    updatedAt: "2026-09-01T00:00:00.000Z",
+  }, "2026-09-02T00:00:00.000Z"), false);
+  assert.equal(writes, 0);
+});

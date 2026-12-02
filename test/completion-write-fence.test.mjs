@@ -26,7 +26,7 @@ test("uncompletion submits only used DynamoDB expression values and checks every
     assert.equal(await state.reopenRetainedStandaloneMapping(mapping(), now()), true);
     assert.equal(submitted.length, 6);
     for (const item of submitted) {
-      const op = item.Delete || item.ConditionCheck;
+      const op = item.Delete || item.ConditionCheck || item.Update;
       const expression = op.ConditionExpression;
       for (const attribute of Object.keys(op.ExpressionAttributeValues || {})) {
         assert.ok(expression.includes(attribute), "unused attribute " + attribute + " in " + expression);

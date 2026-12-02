@@ -109,6 +109,14 @@ class FakeState {
   async getCompletedCalendarProjectionByEvent(profile, eventId) {
     return this.completedProjections.get(`${profile}:${eventId}`);
   }
+  async readCompletedCalendarProjectionPair() { return this.completedPair || {}; }
+  async retireVerifiedCompletedStandaloneMapping(mapping, completedAt, baselineUpdatedAt) {
+    this.retirement = { mapping, completedAt, baselineUpdatedAt };
+    const retired = this.retirementResult ?? true;
+    if (retired && this.mapping?.taskId === mapping.taskId) this.mapping = undefined;
+    if (retired) this.operations.push(`retire-completed:${mapping.taskId}`);
+    return retired;
+  }
   async putCompletedCalendarProjection(projection) {
     this.completedProjections.set(`${projection.profile}:${projection.eventId}`, projection);
     this.operations.push(`completed:${projection.eventId}`);
@@ -132,16 +140,17 @@ class FakeStore {
   async deleteBaseline(profile, taskId) { this.baselines.delete(`${profile}:${taskId}`); }
 }
 
-function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError }) {
+function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, projectComment }) {
   const todoistUpdates = [];
   const calendarUpdates = [];
   const calendarDeletes = [];
   const todoistDeletes = [];
   const comments = [];
+  const commentDeletes = [];
   const factoryCalls = [];
 
   return {
-    metrics: { todoistUpdates, calendarUpdates, calendarDeletes, todoistDeletes, comments, factoryCalls },
+    metrics: { todoistUpdates, calendarUpdates, calendarDeletes, todoistDeletes, comments, commentDeletes, factoryCalls },
     factory: async (profile) => {
       factoryCalls.push(profile);
       return {
@@ -168,7 +177,14 @@ function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError })
             comments.push({ taskId, content, existingId });
             return { id: existingId || "comment-1" };
           },
-          async deleteComment() {},
+          async getComment(id) {
+            if (projectComment && projectComment.id === id) return structuredClone(projectComment);
+            throw Object.assign(new Error("not found"), { status: 404 });
+          },
+          async deleteComment(id) {
+            commentDeletes.push(id);
+            if (projectComment?.id === id) projectComment.is_deleted = true;
+          },
         },
         calendar: {
           async getEvent(eventId) {
@@ -266,6 +282,87 @@ test("a missing baseline retains an exact Calendar projection when Todoist repor
   assert.equal(state.mapping.eventId, e.id);
 });
 
+test("a fresh exact completed standalone pair retires its mapping after seven full days", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const completed = task({ is_completed: true, completed_at: completedAt });
+  const e = event();
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  const store = new FakeStore(m, baseline(task(), e));
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+
+  assert.equal(result.counts.completed_retired, 1);
+  assert.equal(state.mapping, undefined);
+  assert.equal(state.retirement.completedAt, completedAt);
+  assert.equal(state.retirement.baselineUpdatedAt, store.baselines.get(`home:${m.taskId}`).updatedAt);
+  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+});
+
+test("a conflicting surviving completion marker prevents comment and mapping retirement", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const completed = task({ is_completed: true, completed_at: completedAt });
+  const e = event();
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  state.completedPair = { event: { profile: "home", taskId: "different-task", eventId: m.eventId, completedAt } };
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+
+  assert.equal(result.counts.blocked, 1);
+  assert.equal(state.mapping.taskId, m.taskId);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
+test("retirement resumes after project-comment deletion when the state transaction first loses a race", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const completed = task({ is_completed: true, completed_at: completedAt });
+  const e = event();
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  state.retirementResult = false;
+  const store = new FakeStore(m, baseline(task(), e));
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+
+  const first = await makeReconciler({ state, store, clients }).reconcile("home");
+  assert.equal(first.counts.blocked, 1);
+  assert.equal(state.mapping.taskId, m.taskId, "the mapping keeps the exact deleted-comment ID for retry");
+  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"]);
+
+  state.retirementResult = true;
+  const second = await makeReconciler({ state, store, clients }).reconcile("home");
+  assert.equal(second.counts.completed_retired, 1);
+  assert.equal(state.mapping, undefined);
+  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"], "retry recognizes the already deleted exact comment");
+});
+
+test("completed recurring mappings without terminal-series proof are preserved", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", seriesId: "finite-series", masterEventId: "event-1" };
+  const completed = task({ is_completed: true, completed_at: completedAt, due: { date: "2026-09-10", is_recurring: false } });
+  const e = event();
+  const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+
+  assert.equal(result.counts.recurrence_unverified + result.counts.recurrence_blocked + result.counts.blocked > 0, true);
+  assert.equal(state.mapping.taskId, m.taskId);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
 test("a completion flag without a trustworthy completion timestamp cannot fall back to updated_at", async () => {
   const m = mapping();
   const claimed = task({ is_completed: true, updated_at: new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString() });
@@ -329,12 +426,12 @@ test("retained completion wins over a missing Todoist task during snapshot recon
 
   const result = await makeReconciler({ state, store, clients }).reconcile("home");
 
-  assert.equal(result.counts.completed_retained, 1);
+  assert.equal(result.counts.blocked, 1);
   assert.equal(state.mapping?.eventId, m.eventId, "completed mapping is retained for seven days");
   assert.equal(store.baselines.has(`home:${m.taskId}`), true);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
-  assert.equal(state.audits.some((audit) => audit.action === "todoist_snapshot_completed_projection_retained"), true);
+  assert.equal(state.audits.some((audit) => audit.action === "todoist_snapshot_reconcile_exact_task_missing_deferred"), true);
 });
 
 test("an exact active-only Todoist 404 defers a mapped pair before missing-baseline repair", async () => {
