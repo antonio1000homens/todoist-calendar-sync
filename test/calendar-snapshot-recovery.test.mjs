@@ -1252,21 +1252,40 @@ for (const shared of [true,false]) {
 
 
 for (const hasProjectMapping of [true, false]) {
-test(`missing Calendar-native recurring mirror retires stale correlation, then fresh snapshot creates exactly one recurring task (project mapping: ${hasProjectMapping})`,async()=>{
-  const master={...futureEvent("stale-series",15,"Birthday"),etag:"master-1",iCalUID:"stale-series@example.test",recurrence:["RRULE:FREQ=YEARLY"],extendedProperties:{shared:{taskId:"missing-task",syncTaskId:"missing-task",syncProfile:"home",humanKey:"keep"}}};
-  const active={...futureEvent("stale-series_20990115",15,"Birthday"),etag:"instance-1",recurringEventId:master.id,originalStartTime:{date:master.start.date},extendedProperties:{shared:{taskId:"missing-task",humanKey:"keep"}}};
+for (const legacyOwner of [false, true]) {
+test(`missing Calendar-native recurring mirror retires stale correlation, then fresh snapshot creates exactly one recurring task (project mapping: ${hasProjectMapping}, legacy owner: ${legacyOwner})`,async()=>{
+  const master={...futureEvent("stale-series.test",15,"Birthday"),etag:"master-1",iCalUID:"stale-series@example.test",recurrence:["RRULE:FREQ=YEARLY"],extendedProperties:{shared:{taskId:"missing-task.test",syncTaskId:"missing-task.test",syncProfile:"home",humanKey:"keep"}}};
+  const active={...futureEvent("stale-series_20990115.test",15,"Birthday"),etag:"instance-1",recurringEventId:master.id,originalStartTime:{date:master.start.date},extendedProperties:{shared:{taskId:"missing-task.test",humanKey:"keep"}}};
   const state=fakeState(),clients=fakeClients([master]);
+  if (legacyOwner) {
+    master.extendedProperties.shared.syncRecurrenceOwner = "todoist";
+    active.extendedProperties.shared.syncRecurrenceOwner = "todoist";
+  }
+  const upsertTask = clients.pair.todoist.upsertTask;
+  clients.pair.todoist.upsertTask = async (...args) => {
+    const task = await upsertTask(...args);
+    clients.tasks.push(task);
+    return task;
+  };
   const deleted=[];const writes=[];const deletedComments=[];
   const projectId=profiles.home.todoistProjectId;
-  const oldMapping={profile:"home",projectId,taskId:"missing-task",eventId:master.id,seriesId:master.iCalUID,masterEventId:master.id,activeInstanceId:active.id,updatedAt:"2026-11-01T12:00:00Z"};
-  const comment={id:"obsolete-project-comment",project_id:projectId,content:serializeMappingComment(oldMapping,projectId)};
-  const human={id:"human-comment",project_id:projectId,content:"A normal project note"};
+  const oldMapping={profile:"home",projectId,taskId:"missing-task.test",eventId:master.id,seriesId:master.iCalUID,masterEventId:master.id,activeInstanceId:active.id,updatedAt:"2026-11-01T12:00:00Z"};
+  const comment={id:"obsolete-project-comment.test",project_id:projectId,content:serializeMappingComment(oldMapping,projectId)};
+  const human={id:"human-comment.test",project_id:projectId,content:"A normal project note"};
   if (hasProjectMapping) clients.projectComments.push(comment);
   clients.projectComments.push(human);
   clients.pair.todoist.listProjectComments=async id=>id===projectId?clients.projectComments.filter(c=>!c.is_deleted):[];
   clients.pair.todoist.getComment=async id=>{const c=clients.projectComments.find(c=>c.id===id);assert.ok(c);return structuredClone(c);};
   clients.pair.todoist.deleteComment=async id=>{assert.equal(id,comment.id);comment.is_deleted=true;deletedComments.push(id);};
-  state.purgeDeletedPair=async input=>{deleted.push(input);return true;};
+  // Model the recurrence-only legacy row left after its task/mapping vanished.
+  let legacyRecurrence = { pk: `RECURRENCE#home#${master.id}`, sk: "STATE", recurrence: [...master.recurrence], updatedAt: oldMapping.updatedAt };
+  state.getRecurrenceLink = async (_profile, id) => id === master.id ? legacyRecurrence : undefined;
+  state.purgeDeletedPair=async input=>{
+    assert.equal(input.profile, "home");
+    assert.equal(input.taskId, "missing-task.test");
+    assert.equal(`RECURRENCE#${input.profile}#${input.verifiedLegacyRecurrenceEventId}`, legacyRecurrence.pk);
+    deleted.push(input);legacyRecurrence=undefined;return true;
+  };
   clients.pair.calendar.listInstances=async()=>[structuredClone(active)];
   clients.pair.calendar.getEvent=async id=>structuredClone(id===master.id?master:active);
   clients.pair.calendar.updateSharedEventPropertiesIfUnchanged=async(id,etag,patch)=>{
@@ -1280,46 +1299,59 @@ test(`missing Calendar-native recurring mirror retires stale correlation, then f
   assert.deepEqual(deleted[0].eventIds,[master.id,active.id]);assert.equal(deleted[0].verifiedLegacyRecurrenceEventId,master.id);assert.ok(deleted[0].seriesIds.includes(master.id));assert.deepEqual(deletedComments,hasProjectMapping ? [comment.id] : []);assert.equal(human.is_deleted,undefined);assert.deepEqual(writes,[master.id,active.id]);
   assert.deepEqual(master.extendedProperties.shared,{humanKey:"keep"});assert.deepEqual(active.extendedProperties.shared,{humanKey:"keep"});
   assert.deepEqual(master.recurrence,["RRULE:FREQ=YEARLY"]);assert.equal(clients.deletedEvents,0);
+  assert.equal(legacyRecurrence, undefined);
+  assert.equal(state.mappings.length, 0);
+  assert.ok(state.audits.some(({action}) => action === "calendar_snapshot_missing_recurring_link_retired"));
   const second=await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
   assert.equal(second.imported,1);assert.equal(clients.created,1);assert.equal(state.mappings.length,1);
+  assert.equal(state.mappings[0].seriesId, master.iCalUID);
+  assert.equal(state.mappings[0].masterEventId, master.id);
+  assert.equal(state.mappings[0].activeInstanceId, active.id);
+  assert.equal(clients.tasks[0].due.is_recurring, true);
+  assert.equal(clients.tasks[0].due.string, "every 15 Jan starting 15 Jan 2099");
   await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
   assert.equal(clients.created,1);
 });
 }
+}
 
 
-for (const variant of ["historical_mapping", "shared_identity", "legacy_owner", "active_shared_identity", "malformed_comment", "etag_changed", "readback_shared_identity"]) {
+const legacyHistoryMarkers = ["syncHistoryOnly", "syncHistoryTaskId", "syncHistoryMasterId", "syncHistorySuccessorId"];
+for (const variant of ["historical_mapping", "shared_identity", "legacy_owner", ...legacyHistoryMarkers,
+  "active_shared_identity", "malformed_comment", "etag_changed", "readback_shared_identity"]) {
   test(`stale birthday link cleanup explains and preserves rejected candidate: ${variant}`, async t => {
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T08:04:24Z") });
     const projectId = profiles.home.todoistProjectId;
     const master = {
-      id: "birthday-master", iCalUID: "birthday-series@example.test", status: "confirmed", etag: "master-v1",
+      id: "birthday-master.test", iCalUID: "birthday-series@example.test", status: "confirmed", etag: "master-v1",
       summary: "Annual birthday", description: "", start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
-      recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId: "missing-task",
-        syncTaskId: "missing-task", syncProfile: "home",
-        ...(variant === "shared_identity" ? { syncSeriesId: "different-series" } : {}),
-        ...(variant === "legacy_owner" ? { syncSeriesId: "missing-task", syncRecurrenceOwner: "todoist", syncHistoryOnly: "false", syncHistoryMasterId: "old-master" } : {}),
+      recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId: "missing-task.test",
+        syncTaskId: "missing-task.test", syncProfile: "home",
+        ...(variant === "shared_identity" ? { syncSeriesId: "different-series.test" } : {}),
+        syncRecurrenceOwner: "todoist",
+        ...(legacyHistoryMarkers.includes(variant) ? { [variant]: variant === "syncHistoryOnly" ? "false" : "old-history.test" } : {}),
+        ...(variant === "legacy_owner" ? { syncSeriesId: "missing-task.test", syncRecurrenceOwner: "todoist", syncHistoryOnly: "false", syncHistoryMasterId: "old-master.test" } : {}),
         humanKey: "do-not-log-this" } },
     };
     const active = {
-      id: "birthday-master_20270816", recurringEventId: master.id, status: "confirmed", etag: "active-v1",
+      id: "birthday-master_20270816.test", recurringEventId: master.id, status: "confirmed", etag: "active-v1",
       summary: master.summary, description: "", originalStartTime: { date: "2027-08-16" },
       start: { date: "2027-08-16" }, end: { date: "2027-08-17" },
-      extendedProperties: { shared: { taskId: "missing-task",
-        ...(variant === "active_shared_identity" ? { syncMasterEventId: "wrong-master" } : {}) } },
+      extendedProperties: { shared: { taskId: "missing-task.test", syncRecurrenceOwner: "todoist",
+        ...(variant === "active_shared_identity" ? { syncMasterEventId: "wrong-master.test" } : {}) } },
     };
     const state = fakeState(), clients = fakeClients([master]);
-    const projectMapping = { profile: "home", projectId, taskId: "missing-task", eventId: master.id,
-      masterEventId: master.id, seriesId: master.iCalUID, activeInstanceId: "birthday-master_20260816",
+    const projectMapping = { profile: "home", projectId, taskId: "missing-task.test", eventId: master.id,
+      masterEventId: master.id, seriesId: master.iCalUID, activeInstanceId: "birthday-master_20260816.test",
       originalStart: "2026-08-16", activeEffectiveStart: "2026-08-16", updatedAt: "2026-11-07T16:49:54Z" };
     if (variant === "historical_mapping") {
-      clients.projectComments.push({ id: "historical-mapping", project_id: projectId,
+      clients.projectComments.push({ id: "historical-mapping.test", project_id: projectId,
         content: serializeMappingComment(projectMapping, projectId) });
     }
     if (variant === "malformed_comment") {
       const valid = serializeMappingComment(projectMapping, projectId);
-      clients.projectComments.push({ id: "malformed-mapping", project_id: projectId,
-        content: valid.split("\n")[0] + "\n{ invalid json for missing-task" });
+      clients.projectComments.push({ id: "malformed-mapping.test", project_id: projectId,
+        content: valid.split("\n")[0] + "\n{ invalid json for missing-task.test" });
     }
     clients.pair.todoist.listProjectComments = async id => id === projectId ? clients.projectComments : [];
     clients.pair.calendar.listInstances = async () => [structuredClone(active)];
@@ -1337,25 +1369,28 @@ for (const variant of ["historical_mapping", "shared_identity", "legacy_owner", 
       historical_mapping: "mapping_identity_or_occurrence_mismatch",
       shared_identity: "master_shared_identity_mismatch",
       legacy_owner: "master_shared_identity_mismatch",
+      ...Object.fromEntries(legacyHistoryMarkers.map(marker => [marker, "master_shared_identity_mismatch"])),
       active_shared_identity: "active_shared_identity_mismatch",
       readback_shared_identity: "calendar_readback_identity_or_etag_changed",
       malformed_comment: "malformed_project_mapping_comment",
       etag_changed: "calendar_readback_identity_or_etag_changed",
     }[variant]);
-    assert.deepEqual(diagnostic.detail.candidateTaskIds, ["missing-task"]);
+    assert.deepEqual(diagnostic.detail.candidateTaskIds, ["missing-task.test"]);
     assert.equal(diagnostic.detail.masterEventId, master.id);
     const mismatch = (property, observed, expected) => ({ property, observed, expected });
     if (variant === "shared_identity") assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
-      mismatch("syncSeriesId", "different-series", master.iCalUID),
+      mismatch("syncSeriesId", "different-series.test", master.iCalUID),
     ]);
     if (variant === "legacy_owner") assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
-      mismatch("syncSeriesId", "missing-task", master.iCalUID),
-      mismatch("syncRecurrenceOwner", "todoist", "not todoist"),
+      mismatch("syncSeriesId", "missing-task.test", master.iCalUID),
       mismatch("syncHistoryOnly", "false", "absent or empty"),
-      mismatch("syncHistoryMasterId", "old-master", "absent or empty"),
+      mismatch("syncHistoryMasterId", "old-master.test", "absent or empty"),
+    ]);
+    if (legacyHistoryMarkers.includes(variant)) assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
+      mismatch(variant, variant === "syncHistoryOnly" ? "false" : "old-history.test", "absent or empty"),
     ]);
     if (variant === "active_shared_identity") assert.deepEqual(diagnostic.detail.sharedPropertyMismatches, [
-      mismatch("syncMasterEventId", "wrong-master", master.id),
+      mismatch("syncMasterEventId", "wrong-master.test", master.id),
     ]);
     if (variant === "readback_shared_identity") {
       assert.deepEqual(diagnostic.detail.masterSharedPropertyMismatches, [mismatch("syncProfile", "work", "home")]);
