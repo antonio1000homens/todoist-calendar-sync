@@ -3605,7 +3605,9 @@ export class Synchronizer {
         return decline("native_recovery_cross_profile_identity_unverified");
     }
     const shared = master.extendedProperties?.shared || {};
-    const seriesId = shared.syncSeriesId || master.iCalUID || master.id;
+    const calendarProgress = shared.syncProgressVersion === "1"
+      || (shared.syncSeriesId !== task.id && !shared.todoistRecurrence);
+    const seriesId = shared.syncSeriesId || (calendarProgress ? master.iCalUID || master.id : task.id);
     const due = taskDateTime(task) || task.due?.date;
     const instances = await listBoundedRecurrenceInstances(calendar, master.id, due);
     const matches = instances.filter(e => e.status === "confirmed" && e.recurringEventId === master!.id && startsMatch(e, task));
@@ -3631,17 +3633,29 @@ export class Synchronizer {
       calendar.listExplicitSeriesExceptions?.bind(calendar));
     if (!rule || !matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, rule, zone!))
       return decline("native_recovery_rule_unverified");
-    if ((await this.providerMappingsForCalendarIdentity(profile, [master.id, active.id], todoist)).length
-      || await this.providerMappingByTaskAnyProfile(task.id))
+    const claims = await this.providerMappingsForCalendarIdentity(profile, [master.id, active.id], todoist);
+    const byTask = await this.providerMappingByTaskAnyProfile(task.id);
+    const sameLegacy = (m: Mapping) => m.profile === profile && m.taskId === task.id
+      && (!m.projectId || m.projectId === task.project_id)
+      && (!m.calendarId || m.calendarId === profiles[profile].calendarId)
+      && m.masterEventId === master!.id && m.seriesId === seriesId
+      && (m.eventId === master!.id || m.eventId === active.id)
+      && m.activeInstanceId === active.id
+      && Boolean(m.originalStart && sameOccurrenceStart(m.originalStart, original))
+      && Boolean(m.activeEffectiveStart && sameOccurrenceStart(m.activeEffectiveStart, effective))
+      && (!m.completedThroughOriginalStart || compareLogicalStarts(original, m.completedThroughOriginalStart) > 0)
+      && !m.projectCommentId;
+    if (claims.some(m => !sameLegacy(m)) || byTask && !sameLegacy(byTask))
       return decline("native_recovery_competing_mapping");
     if (await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id }, true)
       || await this.state.syncBlocked(profile, { taskId: task.id, eventId: active.id }, true)
       || !modeAllowsMutations(delivery, await this.state.mutationAllowed(profile))) return decline("native_recovery_control_blocked");
     if (await this.getCompletedProjection(profile, active.id)) return decline("native_recovery_completed_occurrence");
     await this.persistProviderMapping({
-      profile, taskId: task.id, projectId: task.project_id, eventId: active.id, seriesId,
+      profile, taskId: task.id, projectId: task.project_id, eventId: calendarProgress ? active.id : master.id, seriesId,
       masterEventId: master.id, activeInstanceId: active.id, originalStart: original, activeEffectiveStart: effective,
-      calendarProgressVersion: 1, completedThroughOriginalStart: shared.syncCompletedThrough,
+      ...(calendarProgress ? { calendarProgressVersion: 1 as const } : {}),
+      completedThroughOriginalStart: shared.syncCompletedThrough,
       updatedAt: new Date().toISOString(),
     }, todoist, { masterEtag: master.etag!, task, occurrence: active });
     await this.state.recordMutation(profile);
