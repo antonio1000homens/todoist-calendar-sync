@@ -256,13 +256,15 @@ async function processReconciliationInScope(
   try {
     snapshot = continuation?.phase === "calendar" ? undefined : await reconciler.reconcile(delivery.profile, continuation);
   } catch (error) {
-    if (!isMutationBudgetExhausted(error)) throw error;
+    const budgetError = isMutationBudgetExhausted(error) ? error
+      : error instanceof Error && isMutationBudgetExhausted(error.cause) ? error.cause : undefined;
+    if (!budgetError) throw error;
     // Recurrence prelude has no per-series cursor. Retry its fresh inventory
     // only within the same bounded no-progress policy; never fake completion.
     const next=boundedBudgetContinuation(continuation,{
       ...continuation, sequence:(continuation?.sequence||0)+1,phase:continuation?.phase||"mapped",
     },true);
-    if (!next || error.requested>error.limit) return deferForMutationBudget("mapped_state", { budgetError: serializeError(error) });
+    if (!next || budgetError.requested>budgetError.limit) return deferForMutationBudget("mapped_state", { budgetError: serializeError(budgetError) });
     try {
       await enqueueReconciliationContinuation(delivery,state,next);
       return { continuationRequired:false, continuationQueued:true };
@@ -279,7 +281,7 @@ async function processReconciliationInScope(
         observedAt: new Date().toISOString(),
       });
       const planned = boundedBudgetContinuation(continuation,snapshot.continuation,Boolean(snapshot.budgetDeferred));
-      if (!planned) return deferForMutationBudget("mapped_state",{continuation:snapshot.continuation});
+      if (!planned || snapshot.budgetCannotFit) return deferForMutationBudget("mapped_state",{continuation:snapshot.continuation});
       const next = await enqueueReconciliationContinuation(delivery, state, planned);
       await state.audit(delivery.profile, "reconciliation_chunk_queued", {
         deliveryId: delivery.id,
@@ -348,7 +350,7 @@ async function processReconciliationInScope(
   if (calendarRecovery.continuation) {
     try {
       const planned = boundedBudgetContinuation(continuation,calendarRecovery.continuation,calendarRecovery.mutationCapReached);
-      if (!planned) return deferForMutationBudget("calendar_snapshot",{calendarRecovery});
+      if (!planned || calendarRecovery.budgetCannotFit) return deferForMutationBudget("calendar_snapshot",{calendarRecovery});
       const next = await enqueueReconciliationContinuation(delivery, state, planned);
       await state.audit(delivery.profile, "reconciliation_chunk_queued", {
         deliveryId: delivery.id, generation, reason, continuation:planned,
