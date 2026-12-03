@@ -2520,7 +2520,7 @@ export class StateRepository {
    * the final retirement transaction all honor this short lease. */
   async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string }): Promise<string | undefined> {
-    if (!mapping.updatedAt) return undefined;
+    if (!mapping.updatedAt || input.kind === "completed" && !input.completedAt) return undefined;
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
     const table = this.ensureTable(), token = randomUUID(), nowMs = Date.now();
     const mapKeys = [key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"),
