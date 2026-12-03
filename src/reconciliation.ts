@@ -84,6 +84,7 @@ type ReconcileRecurrence = (profile: Profile) => Promise<RecurrenceReconciliatio
 
 type ReconcileOutcome =
   | "noop"
+  | "excluded"
   | "baseline"
   | "converged"
   | "todoist_to_calendar"
@@ -283,12 +284,13 @@ function unmappedMismatchCategories(event: CalendarEvent, task: TodoistTask): st
 }
 
 function isResolvedConflictOutcome(outcome: ReconcileOutcome): boolean {
-  return !["conflict", "blocked"].includes(outcome);
+  return !["conflict", "blocked", "excluded"].includes(outcome);
 }
 
 function emptyCounts(): Record<ReconcileOutcome, number> {
   return {
     noop: 0,
+    excluded: 0,
     baseline: 0,
     converged: 0,
     todoist_to_calendar: 0,
@@ -1495,6 +1497,7 @@ export class SnapshotReconciler {
     listedTask: TodoistTask | undefined,
     clients: ClientPair,
   ): Promise<ReconcileOutcome> {
+    if (await this.state.explicitlyExcluded?.(profile, { taskId: mapping.taskId, eventId: mapping.eventId })) return "excluded";
     // Check for an active reopen before the short completion grace can return
     // early. GET /tasks/{id} is active-only and returns checked=false,
     // completed_at=null after reopening; use the retained timestamp to mark
@@ -1812,6 +1815,7 @@ export class SnapshotReconciler {
     clients: ClientPair,
     calendarInventory?: CalendarEvent[],
   ): Promise<ReconcileOutcome> {
+    if (await this.state.explicitlyExcluded?.(profile, { taskId: listedTask.id })) return "excluded";
     // listTasks is a paginated snapshot, not proof the source still exists.
     // Re-read the exact Todoist ID before repairing an unmapped projection so
     // a concurrent deletion cannot be replayed into a new Calendar event.
@@ -2085,9 +2089,9 @@ export class SnapshotReconciler {
       ?? (await this.reconcileExistingRecurrence(profile))
       ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
 
-    const tasks = (await clients.todoist.listTasks()).slice().sort((a, b) => a.id.localeCompare(b.id));
+    const tasks = (await clients.todoist.listTasks()).slice().sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const taskById = new Map(tasks.map((task) => [task.id, task]));
-    const mappings = (await this.providerMappings(profile, clients.todoist)).slice().sort((a, b) => a.taskId.localeCompare(b.taskId));
+    const mappings = (await this.providerMappings(profile, clients.todoist)).slice().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
     await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
     const mappedTaskIds = new Set(mappings.map((mapping) => mapping.taskId));
     const unmappedTasks = tasks.filter((task) => !mappedTaskIds.has(task.id));

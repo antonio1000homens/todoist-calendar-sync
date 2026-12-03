@@ -1155,7 +1155,7 @@ export async function reconcileUnmappedCalendar(
   // Keep cancelled events, recurrence masters/instances and unknown dates.
   const candidates = snapshot.items
     .slice()
-    .sort((a, b) => a.id.localeCompare(b.id))
+    .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
     .filter((event) => (!afterEventId || event.id > afterEventId)
       && !ignorableElapsedStandaloneCalendarEvent(event, now, calendarTimeZone));
 

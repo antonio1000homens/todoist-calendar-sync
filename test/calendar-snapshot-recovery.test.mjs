@@ -1502,3 +1502,23 @@ for (const outcome of ["identity_conflict", "transaction_conflict"]) {
     assert.deepEqual([master, active], before);
   });
 }
+
+test("Calendar mixed-case cursor visits each candidate exactly once", async () => {
+  const ids = ["event-A", "event-a", "event-Z", "event-z"];
+  const state = fakeState();
+  const clients = fakeClients(ids.map(id => ({ ...futureEvent(id, 15, "Excluded test"), status: "cancelled" })));
+  const cursors = [];
+  let continuation, scanned = 0;
+  for (let i = 0; i < 6; i++) {
+    const result = await reconcileUnmappedCalendar("home", state, async () => clients.pair,
+      new ReconciliationMutationBudget(10), continuation, 1);
+    scanned += result.scanned;
+    continuation = result.continuation;
+    if (!continuation) break;
+    cursors.push(continuation.afterEventId);
+  }
+  assert.equal(continuation, undefined);
+  assert.equal(scanned, ids.length);
+  assert.deepEqual(cursors, ids.slice().sort().slice(0,-1));
+  assert.equal(clients.created, 0);
+});

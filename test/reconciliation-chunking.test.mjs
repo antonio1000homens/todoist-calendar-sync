@@ -185,3 +185,47 @@ test("mapped recurring occurrence 400 fails closed with the exact item and permi
   assert.equal(retry.counts.noop, 3);
   assert.equal(deletedTasks, 0);
 });
+
+test("mixed-case mapped and unmapped cursors inspect each exact candidate once and report exclusions separately", async () => {
+  const mappedIds = ["6hA", "6ha", "6hZ", "6hz"];
+  const unmappedIds = ["6jA", "6ja", "6jZ", "6jz"];
+  const tasks = [...mappedIds, ...unmappedIds].map(task);
+  const mappings = mappedIds.map(id => ({ profile: "home", projectId: HOME, taskId: id,
+    eventId: `event-${id}`, updatedAt: "2026-09-08T08:00:00Z" }));
+  const visited = [], reads = [], repairs = [];
+  const excluded = new Set(["6hZ", ...unmappedIds]);
+  const state = {
+    async explicitlyExcluded(_profile, {taskId}) { visited.push(taskId); return excluded.has(taskId); },
+    async syncBlocked() { return false; },
+    async audit() {},
+  };
+  const store = { async getBaseline(_profile, id) { return baseline(task(id), event(id)); } };
+  const clients = async () => ({
+    todoist: {
+      async listTasks() { return [...tasks].reverse(); },
+      async getTask(id) { reads.push(id); return tasks.find(t => t.id === id); },
+      async listProjectComments() { return commentsFor([...mappings].reverse()); },
+    },
+    calendar: { async getEvent(id) { return event(id.slice("event-".length)); } },
+  });
+  const recurrence = { total: 0, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 0 };
+  const reconciler = new SnapshotReconciler(state, clients, store, async delivery => repairs.push(delivery), async () => recurrence);
+  let continuation, total = 0, blocked = 0, excludedCount = 0, noop = 0;
+  for (let i = 0; i < 12; i++) {
+    const result = await reconciler.reconcile("home", continuation, 1);
+    total += result.processedCandidates;
+    blocked += result.counts.blocked;
+    excludedCount += result.counts.excluded;
+    noop += result.counts.noop;
+    continuation = result.continuation;
+    if (!continuation) break;
+  }
+  assert.equal(continuation, undefined);
+  assert.equal(total, 8);
+  assert.deepEqual(visited, [...mappedIds.sort(), ...unmappedIds.sort()]);
+  assert.deepEqual(reads, mappedIds.filter(id => !excluded.has(id)));
+  assert.equal(excludedCount, 5);
+  assert.equal(noop, 3);
+  assert.equal(blocked, 0);
+  assert.deepEqual(repairs, []);
+});
