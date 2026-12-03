@@ -652,6 +652,14 @@ export class SnapshotReconciler {
     return new ProjectAwareSynchronizer(this.state).process(delivery);
   }
 
+  private async handleCandidateError(profile:Profile,error:unknown,context:ReconciliationFailureContext):Promise<ReconcileOutcome> {
+    if (!(error instanceof VerifiedDeletionCleanupError)) return this.rethrowCandidateError(profile,error,context);
+    const detail=reconciliationFailureDetails(new ReconciliationItemError(error,context));
+    logEvent("todoist_snapshot_reconcile_cleanup_blocked",{profile,...detail},"reconciliation");
+    await this.state.audit(profile,"todoist_snapshot_reconcile_cleanup_blocked",detail);
+    return "blocked";
+  }
+
   private async rethrowCandidateError(
     profile: Profile, error: unknown, context: ReconciliationFailureContext,
   ): Promise<never> {
@@ -1491,6 +1499,104 @@ export class SnapshotReconciler {
     return "completed_retired";
   }
 
+  /** A task may have two legacy project breadcrumbs after an occurrence
+   * was replaced by its master. Never feed the obsolete alias to ordinary
+   * bidirectional deletion. Process the identity once per snapshot. */
+  private async reconcileMappedIdentity(profile: Profile, candidates: Mapping[],
+    listedTask: TodoistTask | undefined, clients: ClientPair): Promise<ReconcileOutcome> {
+    const first=candidates[0];
+    const occurrenceLike=candidates.some(m=>/_\d{8}(?:T\d{6}Z)?$/.test(m.eventId));
+    const persisted=occurrenceLike || candidates.length>1
+      ? await this.state.getMappingByTask?.(profile,first.taskId) : undefined;
+    if (candidates.length===1 && (!persisted || persisted.eventId===first.eventId))
+      return this.reconcileMapping(profile,first,listedTask,clients);
+    const block=async(reason:string):Promise<ReconcileOutcome>=>{
+      await this.state.audit(profile,"todoist_snapshot_obsolete_occurrence_alias_blocked",{
+        taskId:first.taskId,eventId:first.eventId,masterEventId:persisted?.eventId,reason});
+      return "blocked";
+    };
+    if (!persisted || persisted.profile!==profile || persisted.taskId!==first.taskId
+      || !persisted.projectCommentId || !this.state.purgeObsoleteLegacyOccurrenceAlias
+      || typeof clients.todoist.listProjectComments!=="function") return block("master_identity_unverified");
+    const masterId=persisted.eventId, projectId=profiles[profile].todoistProjectId;
+    const aliases=candidates.filter(m=>m.eventId!==masterId);
+    if (aliases.length!==1 || candidates.length>2) return block("ambiguous_mapping_candidates");
+    const aliasId=aliases[0].eventId;
+    const suffix=aliasId.startsWith(masterId+"_")?aliasId.slice(masterId.length+1):"";
+    if (!/^\d{8}(?:T\d{6}Z)?$/.test(suffix)) return block("not_exact_occurrence_alias");
+    const day=suffix.slice(0,8), date=`${day.slice(0,4)}-${day.slice(4,6)}-${day.slice(6,8)}`;
+    if (!Number.isFinite(Date.parse(date)) || Date.parse(date+"T23:59:59Z")>=Date.now())
+      return block("occurrence_not_historical");
+    if (await this.state.explicitlyExcluded?.(profile,{taskId:first.taskId,eventId:aliasId})
+      || await this.state.explicitlyExcluded?.(profile,{eventId:masterId})) return "excluded";
+    if (await this.state.syncBlocked?.(profile,{taskId:first.taskId,eventId:aliasId})
+      || await this.state.syncBlocked?.(profile,{eventId:masterId})) return block("identity_control");
+    const readComments=async()=>{
+      const index=buildProjectMappingIndex(await clients.todoist.listProjectComments(projectId,true));
+      const related=index.parsed.filter(entry=>entry.payload.taskId===first.taskId
+        || [masterId,aliasId].includes(entry.payload.eventId)
+        || [masterId,aliasId].includes(entry.payload.masterEventId||"")
+        || [masterId,aliasId].includes(entry.payload.activeInstanceId||""));
+      if (related.length!==2 || index.malformed.some(entry=>[first.taskId,masterId,aliasId]
+        .some(id=>entry.comment.content?.includes(id)))) return undefined;
+      const master=related.find(entry=>entry.payload.eventId===masterId && entry.comment.id===persisted.projectCommentId);
+      const alias=related.find(entry=>entry.payload.eventId===aliasId);
+      if (!master || !alias || [master,alias].some(entry=>entry.payload.taskId!==first.taskId
+        || entry.payload.profile!==profile || entry.payload.projectId!==projectId
+        || entry.comment.project_id!==projectId || entry.comment.task_id || entry.comment.is_deleted
+        || entry.payload.seriesId || entry.payload.masterEventId || entry.payload.activeInstanceId
+        || entry.payload.recurrenceOwner || entry.payload.calendarNativeRecurring || entry.payload.todoistPhaseBVersion)
+        || Date.parse(alias.payload.updatedAt)>Date.parse(master.payload.updatedAt)) return undefined;
+      return {master,alias};
+    };
+    const comments=await readComments();
+    if (!comments) return block("provider_project_comments_unverified");
+    const verifyCalendar=async()=>{
+      const master=await this.currentEvent(clients.calendar,masterId);
+      const alias=await this.currentEvent(clients.calendar,aliasId);
+      if (!master || master.id!==masterId || !["confirmed","cancelled"].includes(master.status||"")
+        || master.recurringEventId || !(master.etag||master.updated)
+        || alias && (alias.id!==aliasId || alias.status!=="cancelled" || alias.recurringEventId!==masterId)) return undefined;
+      const shared=master.extendedProperties?.shared||{};
+      if ([shared.taskId,shared.syncTaskId].some(id=>id && id!==first.taskId)
+        || shared.syncProfile && shared.syncProfile!==profile) return undefined;
+      return JSON.stringify([master.etag||master.updated,master.status,alias?.etag||alias?.updated||null,alias?.status||null]);
+    };
+    const calendarVersion=await verifyCalendar();
+    if (!calendarVersion) return block("occurrence_or_master_unverified");
+    const task=await this.currentTask(clients.todoist,first.taskId);
+    if (task && (task.id!==first.taskId || task.project_id!==projectId)) return block("task_identity_changed");
+    const fresh=await readComments();
+    if (!fresh || fresh.master.comment.content!==comments.master.comment.content
+      || fresh.alias.comment.content!==comments.alias.comment.content || fresh.alias.comment.id!==comments.alias.comment.id
+      || await verifyCalendar()!==calendarVersion) return block("provider_evidence_changed");
+    const result=await this.state.purgeObsoleteLegacyOccurrenceAlias(
+      mappingFromProjectMappingComment(fresh.master),mappingFromProjectMappingComment(fresh.alias));
+    if (!result.ok) throw new VerifiedDeletionCleanupError(result.outcome);
+    // Only delete the verified obsolete PROJECT comment; never the master
+    // comment or a task comment. A retry can fence an already absent alias.
+    const after=await readComments();
+    if (!after || after.alias.comment.id!==fresh.alias.comment.id || after.alias.comment.content!==fresh.alias.comment.content
+      || after.master.comment.content!==fresh.master.comment.content || await verifyCalendar()!==calendarVersion)
+      return block("provider_evidence_changed_after_alias_cleanup");
+    let oldComment;
+    try { oldComment=await clients.todoist.getComment(after.alias.comment.id); }
+    catch(error) { if (Number((error as {status?:number}).status)!==404) throw error; }
+    if (oldComment && !oldComment.is_deleted) {
+      if (oldComment.id!==after.alias.comment.id || oldComment.project_id!==projectId || oldComment.task_id
+        || oldComment.content!==after.alias.comment.content) return block("obsolete_comment_changed");
+      await clients.todoist.deleteComment(oldComment.id);
+    }
+    const final=buildProjectMappingIndex(await clients.todoist.listProjectComments(projectId,true));
+    if (final.parsed.some(entry=>entry.payload.eventId===aliasId || entry.comment.id===fresh.alias.comment.id)
+      || !final.parsed.some(entry=>entry.comment.id===fresh.master.comment.id
+        && entry.comment.content===fresh.master.comment.content)) return block("comment_cleanup_unverified");
+    await this.state.audit(profile,"todoist_snapshot_obsolete_occurrence_alias_retired",{
+      taskId:first.taskId,eventId:aliasId,masterEventId:masterId});
+    // Do not apply deletion or changes to the master during alias retirement.
+    return "deleted_retired";
+  }
+
   private async reconcileMapping(
     profile: Profile,
     mapping: Mapping,
@@ -2125,11 +2231,15 @@ export class SnapshotReconciler {
 
     if (!continuation || continuation.phase === "mapped") {
       const afterTaskId = continuation?.phase === "mapped" ? continuation.afterTaskId : undefined;
-      const candidates = mappings.filter((mapping) => !afterTaskId || mapping.taskId > afterTaskId);
+      const groups = new Map<string, Mapping[]>();
+      for (const mapping of mappings.filter(mapping => !afterTaskId || mapping.taskId > afterTaskId)) {
+        const group=groups.get(mapping.taskId) || []; group.push(mapping); groups.set(mapping.taskId,group);
+      }
+      const candidates=[...groups.values()];
       for (let index = 0; index < candidates.length; index += 1) {
-        const mapping = candidates[index];
-        const outcome = await this.reconcileMapping(profile, mapping, taskById.get(mapping.taskId), clients)
-          .catch((error: unknown) => this.rethrowCandidateError(profile, error, { stage: "mapped", taskId: mapping.taskId, eventId: mapping.eventId }));
+        const group = candidates[index], mapping=group[0];
+        const outcome = await this.reconcileMappedIdentity(profile, group, taskById.get(mapping.taskId), clients)
+          .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "mapped", taskId: mapping.taskId, eventId: mapping.eventId }));
         counts[outcome] += 1;
         if (isResolvedConflictOutcome(outcome)) {
           const resolve = (this.state as StateRepository & { resolveConflictAudits?: StateRepository["resolveConflictAudits"] }).resolveConflictAudits;
@@ -2156,7 +2266,7 @@ export class SnapshotReconciler {
     for (let index = 0; index < unmappedCandidates.length; index += 1) {
       const task = unmappedCandidates[index];
         const outcome = await this.reconcileUnmappedTask(profile, task, clients, calendarInventory)
-        .catch((error: unknown) => this.rethrowCandidateError(profile, error, { stage: "unmapped", taskId: task.id }));
+        .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "unmapped", taskId: task.id }));
       counts[outcome] += 1;
       if (isResolvedConflictOutcome(outcome)) {
         const resolve = (this.state as StateRepository & { resolveConflictAudits?: StateRepository["resolveConflictAudits"] }).resolveConflictAudits;
