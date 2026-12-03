@@ -134,6 +134,22 @@ interface ReconciliationProcessingResult {
   continuationQueued?: boolean;
 }
 
+/** Bound auto-renewals independently of candidate chunk size. Two retries
+ * at an unchanged cursor allow a partial write to converge, but not an
+ * endlessly expensive candidate or recurring prelude. */
+export function boundedBudgetContinuation(
+  previous: ReconciliationContinuation | undefined, next: ReconciliationContinuation, budgetStop: boolean,
+): ReconciliationContinuation | undefined {
+  const {budgetResumes=0,budgetStalls=0}=previous||{};
+  if (!budgetStop) return {...next,...(budgetResumes ? {budgetResumes,budgetStalls:0} : {})};
+  const progressed = next.phase !== (previous?.phase || "mapped")
+    || (next.afterTaskId || "") > (previous?.afterTaskId || "")
+    || (next.afterEventId || "") > (previous?.afterEventId || "");
+  const stalls=progressed?0:budgetStalls+1;
+  if (budgetResumes>=25 || stalls>2) return undefined;
+  return {...next,budgetResumes:budgetResumes+1,budgetStalls:stalls};
+}
+
 async function enqueueReconciliationContinuation(
   delivery: Delivery,
   state: StateRepository,
@@ -156,6 +172,8 @@ async function enqueueReconciliationContinuation(
   await state.markReconciliationEnqueued(delivery.profile, delivery.reconcile.generation, next.id, {
     phase: continuation.phase, sequence: continuation.sequence, deliveryId: next.id,
     afterTaskId: continuation.afterTaskId, afterEventId: continuation.afterEventId,
+    budgetResumes: continuation.budgetResumes, budgetStalls: continuation.budgetStalls,
+    retryTaskId: continuation.retryTaskId, recurrence: continuation.recurrence,
   });
   return next;
 }
@@ -239,7 +257,18 @@ async function processReconciliationInScope(
     snapshot = continuation?.phase === "calendar" ? undefined : await reconciler.reconcile(delivery.profile, continuation);
   } catch (error) {
     if (!isMutationBudgetExhausted(error)) throw error;
-    return deferForMutationBudget("mapped_state", { budgetError: serializeError(error) });
+    // Recurrence prelude has no per-series cursor. Retry its fresh inventory
+    // only within the same bounded no-progress policy; never fake completion.
+    const next=boundedBudgetContinuation(continuation,{
+      ...continuation, sequence:(continuation?.sequence||0)+1,phase:continuation?.phase||"mapped",
+    },true);
+    if (!next || error.requested>error.limit) return deferForMutationBudget("mapped_state", { budgetError: serializeError(error) });
+    try {
+      await enqueueReconciliationContinuation(delivery,state,next);
+      return { continuationRequired:false, continuationQueued:true };
+    } catch (enqueueError) {
+      return deferContinuation("reconciliation_chunk_enqueue_deferred","mapped_state",{enqueueError:serializeError(enqueueError)});
+    }
   }
 
   if (snapshot?.continuation) {
@@ -249,7 +278,9 @@ async function processReconciliationInScope(
         afterTaskId: continuation?.afterTaskId, afterEventId: continuation?.afterEventId,
         observedAt: new Date().toISOString(),
       });
-      const next = await enqueueReconciliationContinuation(delivery, state, snapshot.continuation);
+      const planned = boundedBudgetContinuation(continuation,snapshot.continuation,Boolean(snapshot.budgetDeferred));
+      if (!planned) return deferForMutationBudget("mapped_state",{continuation:snapshot.continuation});
+      const next = await enqueueReconciliationContinuation(delivery, state, planned);
       await state.audit(delivery.profile, "reconciliation_chunk_queued", {
         deliveryId: delivery.id,
         generation,
@@ -281,7 +312,16 @@ async function processReconciliationInScope(
     afterTaskId: continuation?.afterTaskId, afterEventId: continuation?.afterEventId,
     observedAt: new Date().toISOString(),
   });
-  if (mutationBudget.exhausted) return deferForMutationBudget("mapped_state");
+  if (mutationBudget.exhausted) {
+    const planned=boundedBudgetContinuation(continuation,{phase:"calendar",sequence:(continuation?.sequence||0)+1},true);
+    if (!planned) return deferForMutationBudget("mapped_state");
+    try {
+      await enqueueReconciliationContinuation(delivery,state,planned);
+      return {continuationRequired:false,continuationQueued:true};
+    } catch(error) {
+      return deferContinuation("reconciliation_calendar_chunk_enqueue_deferred","calendar_snapshot",{enqueueError:serializeError(error)});
+    }
+  }
 
   const calendarRecovery = await reconcileUnmappedCalendar(
     delivery.profile,
@@ -304,12 +344,14 @@ async function processReconciliationInScope(
     observedAt: new Date().toISOString(),
   });
 
+  if (calendarRecovery.circuitBlocked) return deferContinuation("reconciliation_calendar_snapshot_circuit_deferred", "calendar_snapshot", { calendarRecovery });
   if (calendarRecovery.continuation) {
     try {
-      const continuation = { ...calendarRecovery.continuation, phase: "calendar" as const };
-      const next = await enqueueReconciliationContinuation(delivery, state, continuation);
+      const planned = boundedBudgetContinuation(continuation,calendarRecovery.continuation,calendarRecovery.mutationCapReached);
+      if (!planned) return deferForMutationBudget("calendar_snapshot",{calendarRecovery});
+      const next = await enqueueReconciliationContinuation(delivery, state, planned);
       await state.audit(delivery.profile, "reconciliation_chunk_queued", {
-        deliveryId: delivery.id, generation, reason, continuation,
+        deliveryId: delivery.id, generation, reason, continuation:planned,
         nextDeliveryId: next.id, phase: "calendar", calendarRecovery,
       });
       return { continuationRequired: false, continuationQueued: true };
@@ -320,11 +362,10 @@ async function processReconciliationInScope(
     }
   }
 
-  if (calendarRecovery.mutationCapReached || mutationBudget.exhausted) {
+  // Exactly consuming the limit on the final completed event is success.
+  // Expected per-item blocks contribute to needs_review, not circuit failure.
+  if (calendarRecovery.mutationCapReached && calendarRecovery.scanned === 0) {
     return deferForMutationBudget("calendar_snapshot", { calendarRecovery });
-  }
-  if (calendarRecovery.blocked > 0) {
-    return deferContinuation("reconciliation_calendar_snapshot_circuit_deferred", "calendar_snapshot", { calendarRecovery });
   }
 
   const aggregate = (await state.getReconciliationState(delivery.profile))?.result || {};
