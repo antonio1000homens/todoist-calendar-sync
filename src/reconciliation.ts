@@ -476,6 +476,17 @@ export class SnapshotReconciler {
     const owner = state.beginMappingRetirement ? state : (this.store || state);
     if (!owner.beginMappingRetirement) return { owner };
     const token = await owner.beginMappingRetirement(mapping, input);
+    if (!token) {
+      try {
+        await this.state.audit(mapping.profile, "todoist_mapping_retirement_deferred", {
+          reason: "persisted_mapping_snapshot_changed_or_conflicted",
+        });
+      } catch {
+        logEvent("todoist_mapping_retirement_deferred_audit_failed", {
+          profile: mapping.profile, reason: "persisted_mapping_snapshot_changed_or_conflicted",
+        }, "reconciliation");
+      }
+    }
     return token ? { owner, token } : undefined;
   }
 
@@ -1117,7 +1128,8 @@ export class SnapshotReconciler {
         || comment.project_id !== expectedProjectId || comment.task_id
         || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
         || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
-        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision) return false;
+          || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
+          || parsed.payload.updatedAt !== mapping.updatedAt) return false;
     }
     const verifyLivePair = async () => {
       const [freshTask, freshEvent] = await Promise.all([
@@ -1145,7 +1157,8 @@ export class SnapshotReconciler {
           || protectedComment.project_id !== expectedProjectId || protectedComment.task_id
           || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
           || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
-          || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision) return false;
+          || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
+        || parsed.payload.updatedAt !== mapping.updatedAt) return false;
       }
       if (!await verifyLivePair()) return false;
       if (protectedComment && protectedComment.is_deleted !== true) {
@@ -1199,7 +1212,8 @@ export class SnapshotReconciler {
         || comment.project_id !== expectedProjectId || comment.task_id
         || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
         || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
-        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision) return false;
+          || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
+          || parsed.payload.updatedAt !== mapping.updatedAt) return false;
     }
     const sameHistoricalState = async () => {
       if (!await this.exactTask404(clients.todoist, mapping.taskId)) return false;
@@ -1220,7 +1234,8 @@ export class SnapshotReconciler {
         || protectedComment.project_id !== expectedProjectId || protectedComment.task_id
         || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
         || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
-        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision) return false;
+        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
+        || parsed.payload.updatedAt !== mapping.updatedAt) return false;
     }
     if (!await sameHistoricalState()) return false;
     if (protectedComment && protectedComment.is_deleted !== true) {
@@ -1376,7 +1391,8 @@ export class SnapshotReconciler {
         || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
         || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
         || parsed.payload.seriesId !== mapping.seriesId || parsed.payload.masterEventId !== mapping.masterEventId
-        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision) return "blocked";
+        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
+        || parsed.payload.updatedAt !== mapping.updatedAt) return "blocked";
     }
     const verify = async () => {
       const [freshTask, freshEvent] = await Promise.all([
@@ -1405,7 +1421,8 @@ export class SnapshotReconciler {
         || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
         || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
         || parsed.payload.seriesId !== mapping.seriesId || parsed.payload.masterEventId !== mapping.masterEventId
-        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision) return "blocked";
+        || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
+        || parsed.payload.updatedAt !== mapping.updatedAt) return "blocked";
     }
     if (!await verify()) return "blocked";
     if (protectedComment && protectedComment.is_deleted !== true) {
@@ -1538,8 +1555,7 @@ export class SnapshotReconciler {
           const orphanState = this.state as unknown as StateRepository;
           await orphanState.recordOrphanRetirementCandidate?.(mapping, eventVersion!);
           const candidate = await orphanState.getOrphanRetirementCandidate?.(profile, mapping.taskId, mapping.eventId);
-          if (candidate?.mappingUpdatedAt === mapping.updatedAt
-            && candidate.calendarVersion === eventVersion
+          if (candidate && candidate.calendarVersion === eventVersion
             && Date.now() - Date.parse(candidate.firstAbsentAt) >= COMPLETED_TASK_GRACE_MS
             && await this.retireConfirmedLegacyOrphan(profile, mapping, candidate.firstAbsentAt,
               candidate.calendarVersion, clients)) {
