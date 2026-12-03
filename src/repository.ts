@@ -1912,6 +1912,78 @@ export class StateRepository {
   }
 
 
+  /** Remove only a verified obsolete occurrence alias. The caller verifies
+   * current provider comments and exact Calendar absence; no master or task
+   * state is deleted, even when the master itself is cancelled. */
+  async purgeObsoleteLegacyOccurrenceAlias(current: Mapping, occurrence: Mapping): Promise<DeletedPairCleanupOutcome> {
+    const {profile,taskId,eventId:masterId}=current, occurrenceId=occurrence.eventId;
+    const conflict = {ok:false, deletedCount:0, outcome:"identity_conflict"} as const;
+    const suffix=occurrenceId.startsWith(masterId+"_") ? occurrenceId.slice(masterId.length+1) : "";
+    if (!/^\d{8}(?:T\d{6}Z)?$/.test(suffix) || current.profile!==occurrence.profile
+      || taskId!==occurrence.taskId || !current.projectId || current.projectId!==occurrence.projectId
+      || current.projectId!==profiles[profile].todoistProjectId || !current.projectCommentId
+      || !occurrence.projectCommentId || current.projectCommentId===occurrence.projectCommentId) return conflict;
+    await assertReplayAdmissionIfEnabled({profile,taskId,eventIds:[masterId,occurrenceId]});
+    const table=this.ensureTable();
+    const keys=[key(`TASK#${profile}#${taskId}`,"MAP"),key(`TASKOWNER#${taskId}`,"MAP"),
+      key(`EVENT#${profile}#${masterId}`,"MAP"),key(`EVENT#${profile}#${occurrenceId}`,"MAP")];
+    const snapshots=await Promise.all(keys.map(Key=>client.send(new GetCommand({TableName:table,Key,ConsistentRead:true}))));
+    const rows=snapshots.map(r=>r.Item);
+    const standalone=(row:Record<string,unknown>)=>["recurrenceOwner","recurrenceId","seriesId","masterEventId",
+      "activeInstanceId","originalStart","activeEffectiveStart","calendarProgressVersion","completedThroughOriginalStart",
+      "calendarNativeRecurring","todoistPhaseBVersion"].every(field=>row[field]===undefined);
+    const exact=(row:Record<string,unknown>|undefined,eventId:string)=>Boolean(row && row.profile===profile
+      && row.taskId===taskId && row.eventId===eventId && row.projectId===current.projectId
+      && (row.calendarId===undefined || row.calendarId===profiles[profile].calendarId)
+      && typeof row.updatedAt==="string" && Number.isFinite(Date.parse(row.updatedAt)) && standalone(row));
+    const masterMatches=(row:Record<string,unknown>|undefined)=>Boolean(exact(row,masterId)
+      && row!.projectCommentId===current.projectCommentId
+      && (row!.mappingRevision===undefined || typeof row!.mappingRevision==="number"
+        && row!.mappingRevision<=(current.mappingRevision||0)));
+    if (!standalone(current as unknown as Record<string,unknown>) || !standalone(occurrence as unknown as Record<string,unknown>)
+      || !masterMatches(rows[0]) || !masterMatches(rows[1]) || rows[2] && !masterMatches(rows[2])) return conflict;
+    const old=rows[3];
+    if (old && (!exact(old,occurrenceId)
+      || (old.projectCommentId??old.commentId)!==occurrence.projectCommentId
+      || old.projectCommentId!==undefined && old.projectCommentId!==occurrence.projectCommentId
+      || old.mappingRevision!==undefined && old.mappingRevision!==occurrence.mappingRevision
+      || Date.parse(String(old.updatedAt))>Math.min(Date.parse(String(rows[0]!.updatedAt)),Date.parse(String(rows[1]!.updatedAt))))) return conflict;
+    // Fence the actual observed fields and their absence, not provider revision
+    // equality. Historical commentId is never used to fetch a task comment.
+    const fields=[...new Set([...retirementIdentityFields,"updatedAt","commentId","taskCommentId","lookupPk","lookupSk",
+      "calendarNativeRecurring","todoistPhaseBVersion","syncedTitle","syncedDescription","syncedDue","syncBaseline"])];
+    const condition=(row:Record<string,unknown>|undefined)=>{
+      if (!row) return {ConditionExpression:"attribute_not_exists(pk)"};
+      return {ConditionExpression:fields.map((field,i)=>Object.hasOwn(row,field)
+        ? `#f${i} = :v${i}` : `attribute_not_exists(#f${i})`).join(" AND "),
+        ExpressionAttributeNames:Object.fromEntries(fields.map((field,i)=>[`#f${i}`,field])),
+        ExpressionAttributeValues:Object.fromEntries(fields.flatMap((field,i)=>Object.hasOwn(row,field)?[[`:v${i}`,row[field]]]:[]))};
+    };
+    const tx:NonNullable<TransactWriteCommandInput["TransactItems"]>=[
+      ...keys.slice(0,3).map((Key,i)=>({ConditionCheck:{TableName:table,Key,...condition(rows[i])}})),
+      {Delete:{TableName:table,Key:keys[3],...condition(old)}},
+      ...[key(`ERASURE#${profile}`,"FENCE"),key(`MAPPING_RETIREMENT#${taskId}`),
+        key(`CALENDAR_WRITE#${taskId}`),key(`ANNUAL_RECOVERY#${profile}#${taskId}`),key(`FUTURE_SPLIT#TASK#${taskId}`),
+        key(`RECURRENCE#${profile}#${masterId}`),key(`RECURRENCE#${profile}#${taskId}`),
+        key(`RECURRENCE#${profile}#${occurrenceId}`),key(`CANONICAL#${profile}#calendar#${occurrenceId}`),
+        key(`COMPLETED_EVENT#${profile}#${occurrenceId}`),key(`COMPLETED_TASK#${profile}#${taskId}`,`EVENT#${occurrenceId}`),
+        ...allProfiles.filter(p=>p!==profile).flatMap(p=>[key(`TASK#${p}#${taskId}`,"MAP"),
+          key(`EVENT#${p}#${masterId}`,"MAP"),key(`EVENT#${p}#${occurrenceId}`,"MAP")])]
+        .map(Key=>({ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}})),
+      ...[`todoist:${taskId}`,`calendar:${masterId}`,`calendar:${occurrenceId}`].map(id=>({ConditionCheck:{
+        TableName:table,Key:key(`SYNC_CONTROL#${profile}:${id}`),
+        ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
+        ExpressionAttributeValues:{":no":false}}})),
+    ];
+    try {
+      await client.send(new TransactWriteCommand({TransactItems:tx}));
+      return {ok:true,deletedCount:old?1:0,outcome:old?"deleted":"already_absent"};
+    } catch(error) {
+      if (conditionalTransactionCancellation(error)) return {ok:false,deletedCount:0,outcome:"transaction_conflict"};
+      throw error;
+    }
+  }
+
   /**
    * An earlier cancelled Calendar instance is not the series's live mirror.
    * Purge ONLY that instance's EVENT/canonical rows, plus historical task

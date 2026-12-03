@@ -1180,7 +1180,12 @@ export async function reconcileUnmappedCalendar(
         await createOrBindStandalone(event);
       }
     } catch (error) {
-      if (!isMutationBudgetExhausted(error)) {
+      if (error instanceof VerifiedDeletionCleanupError) {
+        const detail = reconciliationFailureDetails(new ReconciliationItemError(error, { stage: "calendar", eventId: event.id }));
+        summary.blocked += 1;
+        logEvent("calendar_snapshot_reconcile_cleanup_blocked", { profile, ...detail }, "reconciliation");
+        await state.audit(profile, "calendar_snapshot_reconcile_cleanup_blocked", detail);
+      } else if (!isMutationBudgetExhausted(error)) {
         const failure = new ReconciliationItemError(error, { stage: "calendar", eventId: event.id });
         const detail = reconciliationFailureDetails(failure);
         logEvent("calendar_snapshot_reconcile_item_failed", { profile, ...detail }, "reconciliation");
@@ -1191,14 +1196,16 @@ export async function reconcileUnmappedCalendar(
         }
         throw failure;
       }
-      summary.mutationCapReached = true;
-      await state.audit(profile, "calendar_snapshot_reconcile_mutation_budget_exhausted", {
-        eventId: event.id,
-        reason: "mutation_budget_exhausted",
-        error: error.message,
-        mutationBudget: mutationBudget.snapshot(),
-      });
-      break;
+      else {
+        summary.mutationCapReached = true;
+        await state.audit(profile, "calendar_snapshot_reconcile_mutation_budget_exhausted", {
+          eventId: event.id,
+          reason: "mutation_budget_exhausted",
+          error: error.message,
+          mutationBudget: mutationBudget.snapshot(),
+        });
+        break;
+      }
     }
 
     if (mutationBudget.exhausted) {
