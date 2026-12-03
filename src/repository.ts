@@ -2390,8 +2390,8 @@ export class StateRepository {
     const rows = projections.filter(row => row.profile === profile && row.taskId === taskId
       && row.seriesId === seriesId && row.masterEventId === certificate.masterEventId
       && row.eventId !== terminalEventId && Number.isFinite(Date.parse(row.completedAt)));
-    if (!rows.length) return false;
-    const tx: Array<Record<string, unknown>> = [{ ConditionCheck: {
+    if (!rows.length || new Set(rows.map(row => row.eventId)).size !== rows.length) return false;
+    const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [{ ConditionCheck: {
       TableName: this.ensureTable(), Key: key(`COMPLETED_SERIES#${profile}#${seriesId}`),
       ConditionExpression: "profile = :profile AND seriesId = :series AND masterEventId = :master"
         + " AND terminalCompletedAt = :completed AND terminalEventId = :terminal",
@@ -2413,7 +2413,7 @@ export class StateRepository {
           + " AND completedAt = :completed AND seriesId = :series AND masterEventId = :master",
         ExpressionAttributeValues: values } });
     }
-    try { await client.send(new TransactWriteCommand({ TransactItems: tx as never })); return true; }
+    try { await client.send(new TransactWriteCommand({ TransactItems: tx })); return true; }
     catch (error) {
       const canceled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
       if (canceled.name === "TransactionCanceledException"
@@ -2528,7 +2528,7 @@ export class StateRepository {
         : `#identity${index} = :identity${index}`;
     }).concat("updatedAt = :updated").join(" AND ");
     const identityNames = Object.fromEntries(identityFields.map((field, index) => [`#identity${index}`, field]));
-    const tx: Array<Record<string, unknown>> = [
+    const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       ...mapKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key, ConditionExpression: mapCondition,
         ExpressionAttributeNames: identityNames, ExpressionAttributeValues: {
           ...Object.fromEntries(identityFields.flatMap((field, fieldIndex) => {
@@ -2609,7 +2609,7 @@ export class StateRepository {
       leaseUntilMs: nowMs + 16 * 60_000, expiresAt: Math.ceil((nowMs + 16 * 60_000) / 1000) },
       ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
       ExpressionAttributeValues: { ":now": nowMs } } });
-    try { await client.send(new TransactWriteCommand({ TransactItems: tx as never })); return token; }
+    try { await client.send(new TransactWriteCommand({ TransactItems: tx })); return token; }
     catch (error) { if (conditionalFailure(error) || conditionalTransactionCancellation(error)) return undefined; throw error; }
   }
 
@@ -2847,7 +2847,7 @@ export class StateRepository {
     ];
     const absentCrossProfile = (["home", "antonio", "work"] as Profile[]).filter(p => p !== mapping.profile)
       .flatMap(p => [key(`TASK#${p}#${mapping.taskId}`, "MAP"), key(`EVENT#${p}#${mapping.eventId}`, "MAP")]);
-    const tx: Array<Record<string, unknown>> = [
+    const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       ...mapKeys.map((Key, index) => ({ Delete: { TableName: table, Key, ConditionExpression: mapCondition,
         ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: { ...mapValues,
           ":updated": retirementSnapshot ? [retirementSnapshot.eventUpdatedAt, retirementSnapshot.taskUpdatedAt,
@@ -2862,7 +2862,7 @@ export class StateRepository {
         ExpressionAttributeValues: { ":now": Date.now() } } },
       { ConditionCheck: { TableName: table, Key: key(`ERASURE#${mapping.profile}`, "FENCE"),
         ConditionExpression: "attribute_not_exists(pk)" } },
-      ...controlKeys.map(Key => ({ ConditionCheck: { TableName: table, Key,
+      ...controlKeys.map(pk => ({ ConditionCheck: { TableName: table, Key: key(pk),
         ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
         ExpressionAttributeValues: { ":no": false } } })),
       ...absentCrossProfile.map(Key => ({ ConditionCheck: { TableName: table, Key,
@@ -2879,7 +2879,7 @@ export class StateRepository {
         ...(persistedBaseline ? { ExpressionAttributeValues: { ":baseline": persistedBaseline.updatedAt } } : {}) } },
     ];
     try {
-      await client.send(new TransactWriteCommand({ TransactItems: tx as never }));
+      await client.send(new TransactWriteCommand({ TransactItems: tx }));
       return true;
     } catch (error) {
       const cancelled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
@@ -2986,7 +2986,7 @@ export class StateRepository {
       || candidate.Item?.calendarVersion !== calendarVersion) return false;
     const otherClaims = (["home", "antonio", "work"] as Profile[]).filter(p => p !== mapping.profile)
       .flatMap(p => [key(`TASK#${p}#${mapping.taskId}`, "MAP"), key(`EVENT#${p}#${mapping.eventId}`, "MAP")]);
-    const tx: Array<Record<string, unknown>> = [
+    const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       ...keys.map((Key, index) => ({ Delete: { TableName: table, Key, ConditionExpression: condition,
         ExpressionAttributeNames: names, ExpressionAttributeValues: { ...values,
           ":updated": retirementSnapshot ? [retirementSnapshot.eventUpdatedAt, retirementSnapshot.taskUpdatedAt,
@@ -3027,7 +3027,7 @@ export class StateRepository {
         ...(baseline ? { ExpressionAttributeValues: { ":baseline": baseline.updatedAt } } : {}) } },
     ];
     try {
-      await client.send(new TransactWriteCommand({ TransactItems: tx as never }));
+      await client.send(new TransactWriteCommand({ TransactItems: tx }));
       return true;
     } catch (error) {
       const cancelled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
@@ -3095,7 +3095,7 @@ export class StateRepository {
       }
     }
     const mappingCondition = mappingTerms.join(" AND ");
-    const tx: Array<Record<string, unknown>> = [
+    const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       ...[
         key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"),
         key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"),
@@ -3194,7 +3194,7 @@ export class StateRepository {
         ":event": mapping.eventId, ":updated": mapping.updatedAt } } });
     if (tx.length > 100) return false;
     try {
-      await client.send(new TransactWriteCommand({ TransactItems: tx as never }));
+      await client.send(new TransactWriteCommand({ TransactItems: tx }));
       return true;
     } catch (error) {
       const cancelled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
