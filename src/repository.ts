@@ -2686,14 +2686,18 @@ export class StateRepository {
     }))));
     const eventRow = eventRead.Item;
     const taskRow = taskRead.Item;
-    const previousCompletion = typeof eventRow?.completedAt === "string" ? eventRow.completedAt : undefined;
+    const previousCompletion = typeof eventRow?.completedAt === "string" ? eventRow.completedAt
+      : typeof taskRow?.completedAt === "string" ? taskRow.completedAt : undefined;
     const reopenedRows = [eventRow, taskRow].filter((row): row is Record<string, unknown> => Boolean(row));
-    const canReplaceReopenedProof = Boolean(reopenedRows.length > 0 && previousCompletion
+    const canReplaceReopenedProof = Boolean(projection.recurrenceOwner === undefined && projection.seriesId === undefined
+      && projection.masterEventId === undefined && projection.originalStart === undefined && projection.terminalVerified === undefined
+      && reopenedRows.length > 0 && previousCompletion
       && previousCompletion !== projection.completedAt
       && Number.isFinite(Date.parse(previousCompletion)) && Date.parse(previousCompletion) < completedAtMs
       && reopenedRows.every(row => row.profile === projection.profile
         && row.taskId === projection.taskId && row.eventId === projection.eventId
-        && row.completedAt === previousCompletion && typeof row.reopenedAt === "string"
+        && typeof row.completedAt === "string" && Number.isFinite(Date.parse(row.completedAt))
+        && Date.parse(row.completedAt) < completedAtMs && typeof row.reopenedAt === "string"
         && Number.isFinite(Date.parse(row.reopenedAt)) && Date.parse(row.reopenedAt) <= completedAtMs
         && row.recurrenceOwner === undefined && row.seriesId === undefined && row.masterEventId === undefined
         && row.originalStart === undefined && row.terminalVerified === undefined));
@@ -2758,7 +2762,7 @@ export class StateRepository {
         // This branch's condition uses :previous and :reopened, not
         // :completed. DynamoDB rejects unused ExpressionAttributeValues.
         ExpressionAttributeValues: { ":profile": projection.profile, ":task": projection.taskId,
-          ":event": projection.eventId, ":previous": previousCompletion,
+          ":event": projection.eventId, ":previous": survivor.completedAt,
           ":reopened": (survivor as Record<string, unknown>).reopenedAt },
       } });
       else if (survivor && standalone && needsAgeRefresh(survivor)) transactionItems.push({ Put: {
@@ -2766,14 +2770,12 @@ export class StateRepository {
       } });
       else if (survivor && Number.isSafeInteger(survivor.expiresAt)) transactionItems.push({ Update: {
         TableName: table, Key: rowKey, UpdateExpression: "REMOVE expiresAt",
-        ConditionExpression: identityCondition,
-        ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: standalone
-          ? { ...conditionValues, ":completed": survivor.completedAt } : conditionValues,
+        ...(standalone ? standaloneProofCondition(survivor, projection) : {
+          ConditionExpression: identityCondition, ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues }),
       } });
       else if (survivor) transactionItems.push({ ConditionCheck: {
-        TableName: table, Key: rowKey, ConditionExpression: identityCondition,
-        ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: standalone
-          ? { ...conditionValues, ":completed": survivor.completedAt } : conditionValues,
+        TableName: table, Key: rowKey, ...(standalone ? standaloneProofCondition(survivor, projection) : {
+          ConditionExpression: identityCondition, ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues }),
       } });
       else transactionItems.push({ Put: {
         TableName: table, Item: { ...item, ...rowKey },
@@ -3354,7 +3356,7 @@ export class StateRepository {
   /** A fresh unchecked exact task read invalidates standalone completion proof
    * without deleting the Calendar history guard. */
   async invalidateReopenedStandaloneCompletion(profile: Profile, taskId: string, eventId: string,
-    completedAt: string, reopenedAt: string): Promise<void> {
+    completedAt: string, reopenedAt: string, currentActive = false): Promise<void> {
     await assertReplayAdmissionIfEnabled({ profile, taskId, eventIds: [eventId] });
     const table = this.ensureTable();
     const keys = [key(`COMPLETED_EVENT#${profile}#${eventId}`),
@@ -3365,7 +3367,10 @@ export class StateRepository {
     const rows = reads.map((result, index) => ({ row: result.Item, Key: keys[index] }))
       .filter((entry): entry is { row: Record<string, unknown>; Key: typeof keys[number] } => Boolean(entry.row));
     if (!rows.length || rows.some(({ row }) => row.profile !== profile || row.taskId !== taskId
-      || row.eventId !== eventId || row.completedAt !== completedAt)) return;
+      || row.eventId !== eventId || (!currentActive && row.completedAt !== completedAt)
+      || row.seriesId !== undefined || row.masterEventId !== undefined || row.recurrenceOwner !== undefined
+      || row.originalStart !== undefined || row.terminalVerified !== undefined
+      || typeof row.completedAt !== "string" || !Number.isFinite(Date.parse(row.completedAt)))) return;
     await client.send(new TransactWriteCommand({ TransactItems: rows.map(({ row, Key }) => ({ Update: {
       TableName: table,
       Key,
@@ -3373,7 +3378,7 @@ export class StateRepository {
       ConditionExpression: "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed",
       ExpressionAttributeNames: { "#profile": "profile" },
       ExpressionAttributeValues: { ":profile": profile, ":task": taskId, ":event": eventId,
-        ":completed": completedAt, ":reopened": reopenedAt },
+        ":completed": row.completedAt, ":reopened": reopenedAt },
     } })) as never }));
   }
 
