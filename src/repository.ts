@@ -1,3 +1,4 @@
+import { profiles } from "./config.js";
 import { ReviewStore as SyncReviewStore, SyncControls, reviewHash } from "./review-store.js";
 import { dismissResolvedPrewriteRecoveryIncidents } from "./guarded-recovery-incidents.js";
 import { recoveryCounterpartEventId, type RecoveryPolicy } from "./cancelled-mapping-recovery-policy.js";
