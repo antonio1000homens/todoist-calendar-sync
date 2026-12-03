@@ -1549,3 +1549,26 @@ for (const scenario of ["safe", "identity_conflict", "transaction_conflict", "li
     assert.deepEqual(clients.metrics.todoistDeletes,[]);
   });
 }
+
+for(const scenario of ["safe","reopened","recurring","young","foreign_claim","calendar_410","calendar_live","state_conflict","changed_comment"]){
+  test("missing Calendar completed comment: "+scenario,async()=>{
+    const m={...mapping(),projectCommentId:"obsolete-comment",mappingRevision:1,updatedAt:"2020-01-01T00:00:00Z"};
+    const done=task({is_completed:true,completed_at:scenario==="young"?new Date().toISOString():"2020-01-02T00:00:00Z",
+      due:{date:"2020-01-01",is_recurring:scenario==="recurring"}});
+    let comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
+    let deletes=0,leases=0,releases=0,reads=0;
+    const state={async mutationAllowed(){return true;},async syncBlocked(){return false;},
+      async fenceMissingCalendarCompletedComment(_m,_at,token){leases++;return scenario==="state_conflict"?undefined:token||"lease";},
+      async endMappingRetirement(){releases++;}};
+    const pair={todoist:{
+      async listProjectComments(project){return project===HOME?(comment?[comment]:[]):scenario==="foreign_claim"?[comment]:[];},
+      async getTask(){reads++;return scenario==="reopened"?{...done,is_completed:false}:done;},
+      async getComment(){return scenario==="changed_comment"?{...comment,content:"changed"}:comment;},
+      async deleteComment(){deletes++;comment=undefined;}
+    },calendar:{async getEvent(){if(scenario==="calendar_live")return event();throw Object.assign(new Error("gone"),{status:scenario==="calendar_410"?410:404});}}};
+    const reconciler=new SnapshotReconciler(state,async()=>pair);
+    assert.equal(await reconciler.retireMissingCalendarCompletedComment("home",m,done,pair),scenario==="safe");
+    assert.equal(deletes,scenario==="safe"?1:0);
+    if(scenario==="safe"){assert.equal(leases,2);assert.equal(releases,1);assert.ok(reads>=2);}
+  });
+}
