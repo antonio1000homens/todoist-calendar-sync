@@ -110,6 +110,7 @@ type ReconcileOutcome =
 
 export interface SnapshotReconciliationResult {
   continuation?: ReconciliationContinuation;
+  budgetDeferred?: boolean;
   processedCandidates: number;
   counts: Record<ReconcileOutcome, number>;
   recurrence?: RecurrenceReconciliationSummary;
@@ -2216,7 +2217,7 @@ export class SnapshotReconciler {
     let processedCandidates = 0;
     const nextSequence = (continuation?.sequence || 0) + 1;
 
-    const finishChunk = async (next: ReconciliationContinuation): Promise<SnapshotReconciliationResult> => {
+    const finishChunk = async (next: ReconciliationContinuation, budgetDeferred = false): Promise<SnapshotReconciliationResult> => {
       await this.state.audit(profile, "todoist_snapshot_reconcile_chunk_completed", {
         processedCandidates,
         candidateLimit: maxCandidates,
@@ -2226,7 +2227,7 @@ export class SnapshotReconciler {
         counts,
         recurrence,
       });
-      return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence };
+      return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}) };
     };
 
     if (!continuation || continuation.phase === "mapped") {
@@ -2236,16 +2237,24 @@ export class SnapshotReconciler {
         const group=groups.get(mapping.taskId) || []; group.push(mapping); groups.set(mapping.taskId,group);
       }
       const candidates=[...groups.values()];
+      let lastCompletedTaskId = afterTaskId;
       for (let index = 0; index < candidates.length; index += 1) {
         const group = candidates[index], mapping=group[0];
-        const outcome = await this.reconcileMappedIdentity(profile, group, taskById.get(mapping.taskId), clients)
-          .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "mapped", taskId: mapping.taskId, eventId: mapping.eventId }));
+        let outcome: ReconcileOutcome;
+        try {
+          outcome = await this.reconcileMappedIdentity(profile, group, taskById.get(mapping.taskId), clients)
+            .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "mapped", taskId: mapping.taskId, eventId: mapping.eventId }));
+        } catch (error) {
+          if (!isMutationBudgetExhausted(error)) throw error;
+          return finishChunk({ sequence: nextSequence, phase: "mapped", afterTaskId: lastCompletedTaskId }, true);
+        }
         counts[outcome] += 1;
         if (isResolvedConflictOutcome(outcome)) {
           const resolve = (this.state as StateRepository & { resolveConflictAudits?: StateRepository["resolveConflictAudits"] }).resolveConflictAudits;
           await resolve?.call(this.state, profile, { taskId: mapping.taskId });
         }
         processedCandidates += 1;
+        lastCompletedTaskId = mapping.taskId;
 
         if (processedCandidates >= maxCandidates) {
           const moreMapped = index < candidates.length - 1;
@@ -2260,19 +2269,36 @@ export class SnapshotReconciler {
     }
 
     const afterUnmappedTaskId = continuation?.phase === "unmapped" ? continuation.afterTaskId : undefined;
-    const unmappedCandidates = unmappedTasks.filter((task) => !afterUnmappedTaskId || task.id > afterUnmappedTaskId);
+    // A budget stop may occur after repair created the mapping but before
+    // its readback. Include that exact task even if it is now mapped, and
+    // reconcile the fresh mapping rather than repeating its creation.
+    const retryTaskId = continuation?.phase === "unmapped" ? continuation.retryTaskId : undefined;
+    const unmappedCandidates = tasks.filter(task =>
+      (!mappedTaskIds.has(task.id) || task.id === retryTaskId)
+      && (!afterUnmappedTaskId || task.id > afterUnmappedTaskId));
+    let lastCompletedUnmappedId = afterUnmappedTaskId;
     const calendarInventory = unmappedCandidates.length && typeof clients.calendar.listDelta === "function"
       ? (await clients.calendar.listDelta()).items : undefined;
     for (let index = 0; index < unmappedCandidates.length; index += 1) {
       const task = unmappedCandidates[index];
-        const outcome = await this.reconcileUnmappedTask(profile, task, clients, calendarInventory)
-        .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "unmapped", taskId: task.id }));
+      let outcome: ReconcileOutcome;
+      try {
+        const freshMappings = task.id === retryTaskId ? mappings.filter(mapping => mapping.taskId === task.id) : [];
+        outcome = await (freshMappings.length
+          ? this.reconcileMappedIdentity(profile, freshMappings, task, clients)
+          : this.reconcileUnmappedTask(profile, task, clients, calendarInventory))
+          .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "unmapped", taskId: task.id }));
+      } catch (error) {
+        if (!isMutationBudgetExhausted(error)) throw error;
+        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: lastCompletedUnmappedId, retryTaskId: task.id }, true);
+      }
       counts[outcome] += 1;
       if (isResolvedConflictOutcome(outcome)) {
         const resolve = (this.state as StateRepository & { resolveConflictAudits?: StateRepository["resolveConflictAudits"] }).resolveConflictAudits;
         await resolve?.call(this.state, profile, { taskId: task.id });
       }
       processedCandidates += 1;
+      lastCompletedUnmappedId = task.id;
 
       if (processedCandidates >= maxCandidates && index < unmappedCandidates.length - 1) {
         return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: task.id });
