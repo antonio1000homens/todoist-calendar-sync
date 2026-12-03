@@ -2291,35 +2291,36 @@ export class SnapshotReconciler {
     // its readback. Include that exact task even if it is now mapped, and
     // reconcile the fresh mapping rather than repeating its creation.
     const retryTaskId = continuation?.phase === "unmapped" ? continuation.retryTaskId : undefined;
-    const unmappedCandidates = tasks.filter(task =>
-      (!mappedTaskIds.has(task.id) || task.id === retryTaskId)
-      && (!afterUnmappedTaskId || task.id > afterUnmappedTaskId));
+    const unmappedCandidates = [...new Set([
+      ...tasks.filter(task => !mappedTaskIds.has(task.id) || task.id === retryTaskId).map(task=>task.id),
+      ...(retryTaskId && mappedTaskIds.has(retryTaskId) ? [retryTaskId] : []),
+    ])].filter(id=>!afterUnmappedTaskId || id>afterUnmappedTaskId).sort();
     let lastCompletedUnmappedId = afterUnmappedTaskId;
     const calendarInventory = unmappedCandidates.length && typeof clients.calendar.listDelta === "function"
       ? (await clients.calendar.listDelta()).items : undefined;
     for (let index = 0; index < unmappedCandidates.length; index += 1) {
-      const task = unmappedCandidates[index];
+      const taskId = unmappedCandidates[index], task = taskById.get(taskId);
       let outcome: ReconcileOutcome;
       try {
-        const freshMappings = task.id === retryTaskId ? mappings.filter(mapping => mapping.taskId === task.id) : [];
+        const freshMappings = taskId === retryTaskId ? mappings.filter(mapping => mapping.taskId === taskId) : [];
         outcome = await (freshMappings.length
           ? this.reconcileMappedIdentity(profile, freshMappings, task, clients)
-          : this.reconcileUnmappedTask(profile, task, clients, calendarInventory))
-          .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "unmapped", taskId: task.id }));
+          : this.reconcileUnmappedTask(profile, task!, clients, calendarInventory))
+          .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "unmapped", taskId }));
       } catch (error) {
         if (!isMutationBudgetExhausted(error)) throw error;
-        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: lastCompletedUnmappedId, retryTaskId: task.id }, true, error.requested > error.limit);
+        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: lastCompletedUnmappedId, retryTaskId: taskId }, true, error.requested > error.limit);
       }
       counts[outcome] += 1;
       if (isResolvedConflictOutcome(outcome)) {
         const resolve = (this.state as StateRepository & { resolveConflictAudits?: StateRepository["resolveConflictAudits"] }).resolveConflictAudits;
-        await resolve?.call(this.state, profile, { taskId: task.id });
+        await resolve?.call(this.state, profile, { taskId });
       }
       processedCandidates += 1;
-      lastCompletedUnmappedId = task.id;
+      lastCompletedUnmappedId = taskId;
 
       if (processedCandidates >= maxCandidates && index < unmappedCandidates.length - 1) {
-        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: task.id });
+        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: taskId });
       }
     }
 
