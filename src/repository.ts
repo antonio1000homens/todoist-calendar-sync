@@ -2723,6 +2723,11 @@ export class StateRepository {
       ...allProfiles.filter(profile => profile !== mapping.profile).flatMap(profile => [
         key(`TASK#${profile}#${mapping.taskId}`, "MAP"), key(`EVENT#${profile}#${mapping.eventId}`, "MAP"),
       ]).map(Key => ({ ConditionCheck: { TableName: table, Key, ConditionExpression: "attribute_not_exists(pk)" } })),
+      ...(commentless ? [...new Map([
+        key(`ANNUAL_RECOVERY#${mapping.profile}#${mapping.taskId}`),key(`FUTURE_SPLIT#TASK#${mapping.taskId}`),
+        ...allProfiles.flatMap(p=>[key(`RECURRENCE#${p}#${mapping.taskId}`),key(`RECURRENCE#${p}#${mapping.eventId}`)])
+      ].map(k=>[k.pk,k])).values()].map(Key=>({ConditionCheck:{TableName:table,Key,
+        ConditionExpression:"attribute_not_exists(pk)"}})) : []),
     ];
     const markerKeys = [key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
       key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`)];
@@ -3187,6 +3192,11 @@ export class StateRepository {
       { Delete: { TableName: table, Key: baselineKey,
         ConditionExpression: baseline ? "updatedAt = :baseline" : "attribute_not_exists(pk)",
         ...(baseline ? { ExpressionAttributeValues: { ":baseline": baseline.updatedAt } } : {}) } },
+      ...(commentless ? [...new Map([
+        key(`ANNUAL_RECOVERY#${mapping.profile}#${mapping.taskId}`),key(`FUTURE_SPLIT#TASK#${mapping.taskId}`),
+        ...allProfiles.flatMap(p=>[key(`RECURRENCE#${p}#${mapping.taskId}`),key(`RECURRENCE#${p}#${mapping.eventId}`)])
+      ].map(k=>[k.pk,k])).values()].map(Key=>({ConditionCheck:{TableName:table,Key,
+        ConditionExpression:"attribute_not_exists(pk)"}})) : []),
     ];
     try {
       await client.send(new TransactWriteCommand({ TransactItems: tx }));
