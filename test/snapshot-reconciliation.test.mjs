@@ -1578,27 +1578,36 @@ for(const scenario of ["safe","reopened","recurring","young","foreign_claim","ca
   });
 }
 
-for(const scenario of ["young","mature","foreign_claim","reopened","missing_tag","changed_version","alternate_tag","canonical","canonical_changed","canonical_mismatch","contradictory_tag"]){
+for(const scenario of ["young","mature","foreign_claim","reopened","missing_tag","changed_version","alternate_tag","canonical","canonical_changed","canonical_mismatch","contradictory_tag","future_observation","invalid_observation","missing_observation","wrong_version","reservation_conflict","grace_evidence_changed"]){
   test("commentless legacy orphan: "+scenario,async()=>{
     const m={profile:"home",taskId:"legacy-orphan",eventId:"legacy-event",updatedAt:"2020-01-01T00:00:00Z"};
     const old="2020-01-01T00:00:00Z",start={date:"2020-01-01"};
-    let candidate,retired=0,released=0,reads=0,canonicalReads=0;const diagnostics=[];
+    let candidate,retired=0,released=0,reads=0,canonicalReads=0,reservations=0;const diagnostics=[];
     const state={async syncBlocked(){return false;},async audit(_p,_e,d){diagnostics.push(d.reason);},
       async commentlessOrphanCanonicalFingerprint(_m,title,date){assert.equal(title,"task");assert.equal(date,"2020-01-01");canonicalReads++;return scenario==="canonical"?"a".repeat(64):scenario==="canonical_changed"?(canonicalReads===1?"a":"b").repeat(64):undefined;},
-      async recordOrphanRetirementCandidate(_m,version){candidate={firstAbsentAt:scenario==="young"?new Date().toISOString():old,calendarVersion:version};},
+      async recordOrphanRetirementCandidate(_m,version){
+        if(scenario==="missing_observation")return;
+        const firstAbsentAt=scenario==="future_observation"?new Date(Date.now()+60_000).toISOString():scenario==="invalid_observation"?"invalid":
+          ["young","reservation_conflict","grace_evidence_changed"].includes(scenario)?new Date().toISOString():old;
+        candidate={firstAbsentAt,calendarVersion:scenario==="wrong_version"?"foreign":version};
+      },
       async getOrphanRetirementCandidate(){return candidate;},async clearOrphanRetirementCandidate(){candidate=undefined;},
-      async beginMappingRetirement(){return "lease";},async endMappingRetirement(){released++;},
+      async beginMappingRetirement(){reservations++;return scenario==="reservation_conflict"?undefined:"lease";},async endMappingRetirement(){released++;},
       async retireConfirmedOrphanStandaloneMapping(){retired++;return true;}};
     const claim={id:"foreign",project_id:WORK,content:serializeMappingComment({...m,profile:"work",projectId:WORK,mappingRevision:1},WORK)};
     const pair={todoist:{async getTask(){if(scenario==="reopened")return task({id:m.taskId});throw Object.assign(new Error("gone"),{status:404});},
       async listProjectComments(project){return scenario==="foreign_claim"&&project===WORK?[claim]:[];}},
-      calendar:{async getEvent(){reads++;return event({id:m.eventId,start,etag:scenario==="changed_version"&&reads>1?"v2":"v1",
+      calendar:{async getEvent(){reads++;return event({id:m.eventId,start,etag:["changed_version","grace_evidence_changed"].includes(scenario)&&reads>1?"v2":"v1",
         extendedProperties:{shared:scenario==="alternate_tag"?{syncTaskId:m.taskId}:scenario==="contradictory_tag"?{taskId:m.taskId,syncTaskId:"foreign"}:["missing_tag","canonical","canonical_changed","canonical_mismatch"].includes(scenario)?{}:{taskId:m.taskId}}});}}};
     const reconciler=new SnapshotReconciler(state,async()=>pair);
     const success=["mature","alternate_tag","canonical"].includes(scenario);
-    assert.equal(await reconciler.reconcileCommentlessLegacyOrphan("home",m,pair),success?"orphan_retired":"blocked");
+    assert.equal(await reconciler.reconcileCommentlessLegacyOrphan("home",m,pair),success?"orphan_retired":scenario==="young"?"orphan_grace_pending":"blocked");
     assert.equal(retired,success?1:0);
-    if(success)assert.equal(released,1);
+    if(success||scenario==="young")assert.equal(released,1);
+    if(scenario==="young"){assert.equal(reservations,1);assert.ok(diagnostics.includes("seven_day_absence_grace"));}
+    if(["future_observation","invalid_observation","missing_observation","wrong_version"].includes(scenario)){assert.equal(reservations,0);assert.ok(diagnostics.includes("legacy_mapping_identity_unverified"));}
+    if(scenario==="reservation_conflict")assert.ok(diagnostics.includes("legacy_orphan_retirement_reservation_conflict"));
+    if(scenario==="grace_evidence_changed")assert.ok(diagnostics.includes("legacy_orphan_evidence_changed"));
     if(scenario==="canonical_mismatch")assert.ok(diagnostics.includes("legacy_orphan_canonical_evidence_unverified"));
     if(scenario==="contradictory_tag")assert.ok(diagnostics.includes("legacy_orphan_calendar_identity_conflict"));
     if(scenario==="canonical_changed")assert.ok(diagnostics.includes("legacy_orphan_evidence_changed"));
@@ -1632,5 +1641,59 @@ for(const scenario of ["cancelled","changed_version","foreign_tag","recurring","
     const success=scenario==="cancelled"||scenario==="delete_retry";
     assert.equal(await reconciler.retireMissingCalendarCompletedComment("home",m,done,pair,true),success);
     assert.equal(deletes,success?1:0);
+  });
+}
+
+for(const scenario of ["verified","competing_state","changed_comment","foreign_calendar_tag","mature_failure","foreign_project_claim"]){
+  test("comment-backed orphan grace reporting: "+scenario,async()=>{
+    const m={...mapping(),projectCommentId:"comment-1",mappingRevision:1};
+    const oldEvent=event({start:{date:"2020-01-01"},etag:"v1",
+      extendedProperties:{shared:{taskId:m.taskId,...(scenario==="foreign_calendar_tag"?{syncTaskId:"other"}:{})}}});
+    const state=new FakeState(m);
+    state.beginMappingRetirement=async()=>scenario==="competing_state"||scenario==="mature_failure"?undefined:"lease";
+    state.endMappingRetirement=async()=>{};
+    if(scenario==="mature_failure")state.orphanCandidates.set(`home:${m.taskId}:${m.eventId}`,{
+      firstAbsentAt:"2020-01-02T00:00:00Z",mappingUpdatedAt:m.updatedAt,calendarVersion:"v1"});
+    const comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(scenario==="changed_comment"?{...m,eventId:"foreign"}:m,HOME)};
+    const foreign={id:"foreign-comment",project_id:WORK,content:serializeMappingComment({...m,profile:"work",projectId:WORK},WORK)};
+    const clients=fakeClients({listedTasks:[],taskById:new Map(),calendarEvents:new Map([[oldEvent.id,oldEvent]]),projectComment:comment});
+    const factory=async p=>{const pair=await clients.factory(p);pair.todoist.listProjectComments=async project=>project===HOME?[comment]:scenario==="foreign_project_claim"&&project===WORK?[foreign]:[];return pair;};
+    // Call mapped path directly, so provider inventory cannot change the
+    // original legacy candidate used by this test.
+    const reconciler=new SnapshotReconciler(state,factory,new FakeStore(m),async()=>{},async()=>{});
+    const result=await reconciler.reconcileMapping("home",m,undefined,await factory("home"));
+    assert.equal(result,scenario==="verified"?"orphan_grace_pending":"blocked");
+    assert.deepEqual(clients.metrics.commentDeletes,[]);
+    assert.deepEqual(clients.metrics.calendarDeletes,[]);
+    assert.deepEqual(clients.metrics.todoistDeletes,[]);
+  });
+}
+for(const scenario of ["young","young_conflict","young_reservation_conflict","young_truncated","pruned","prune_failed","foreign_history"]){
+  test("finite-series automatic cleanup reporting: "+scenario,async()=>{
+    const young=scenario.startsWith("young");
+    const completedAt=new Date(Date.now()-(young?60_000:30*86400_000)).toISOString();
+    const m={...mapping(),calendarId:profiles.home.calendarId,projectCommentId:"comment-1",mappingRevision:4,
+      seriesId:"finite-series",masterEventId:"event-1"};
+    const done=task({is_completed:true,completed_at:completedAt,due:{date:"2020-01-01",is_recurring:false}});
+    const projection={profile:"home",taskId:m.taskId,eventId:m.eventId,completedAt,seriesId:m.seriesId,
+      masterEventId:m.masterEventId,terminalVerified:true};
+    const certificate={profile:"home",seriesId:m.seriesId,masterEventId:m.masterEventId,
+      terminalCompletedAt:completedAt,terminalEventId:m.eventId};
+    const state=new FakeState(m);
+    state.seriesEvidence={certificate,projections:[scenario==="foreign_history"?{...projection,masterEventId:"other"}:projection],
+      hasMore:["young_truncated","pruned","prune_failed","foreign_history"].includes(scenario)};
+    if(scenario==="young_conflict")state.completedPair={event:{...projection,reopenedAt:completedAt}};
+    state.beginMappingRetirement=async()=>scenario==="young_reservation_conflict"?undefined:"lease";
+    state.endMappingRetirement=async()=>{};
+    state.pruneCompletedSeriesTaskHistoryBatch=async()=>scenario==="pruned";
+    const comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
+    const e=event();
+    const clients=fakeClients({listedTasks:[done],taskById:new Map([[done.id,done]]),calendarEvents:new Map([[e.id,e]]),projectComment:comment});
+    const reconciler=makeReconciler({state,store:new FakeStore(m),clients});
+    const outcome=await reconciler.retireCompletedSeriesCandidate("home",m,await clients.factory("home"));
+    assert.equal(outcome,scenario==="young"?"completed_retained":scenario==="pruned"?"series_history_prune_pending":"blocked");
+    assert.deepEqual(clients.metrics.commentDeletes,[]);
+    assert.deepEqual(clients.metrics.calendarDeletes,[]);
+    assert.deepEqual(clients.metrics.todoistDeletes,[]);
   });
 }
