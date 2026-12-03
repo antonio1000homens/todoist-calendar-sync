@@ -217,7 +217,7 @@ test("verified standalone retirement conditionally clears only its exact indexes
   assert.deepEqual(mapDeletes.map(item => item.Delete.ExpressionAttributeValues[":updated"]),
     ["2026-09-01T00:01:00.000Z", "2026-09-01T00:02:00.000Z", "2026-09-01T00:03:00.000Z"]);
   for (const item of deletes.filter(item => item.Delete.Key.pk.startsWith("COMPLETED_")))
-    assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(pk\) OR/);
+    assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(pk\)|completedAt = :completed/);
   assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "CALENDAR_WRITE#synthetic-task"));
   assert.ok(transaction.some(item => item.ConditionCheck?.Key.pk === "ERASURE#home"));
   assert.equal(transaction.filter(item => item.ConditionCheck?.Key.pk?.startsWith("TASK#")
@@ -232,4 +232,33 @@ test("verified completed retirement rejects recurring mappings before transactio
     updatedAt: "2026-09-01T00:00:00.000Z",
   }, "2026-09-02T00:00:00.000Z"), false);
   assert.equal(writes, 0);
+});
+
+test("standalone receipt-time drift is accepted without rewriting durable proof backwards", async t => {
+  const p = projection(new Date(Date.now() - 30 * 86400000).toISOString());
+  const stored = { ...p, completedAt: new Date(Date.parse(p.completedAt) + 1185).toISOString() };
+  t.mock.method(documentClient, "send", async command => {
+    if (command instanceof GetCommand) return { Item: stored };
+    throw new Error("unexpected write");
+  });
+  await state.putCompletedCalendarProjection(p);
+});
+
+test("standalone new age anchor is conditionally written rather than rejected", async t => {
+  const p = projection(new Date(Date.now() - 60000).toISOString());
+  const stored = { ...p, completedAt: new Date(Date.now() - 30 * 86400000).toISOString() };
+  let transaction;
+  t.mock.method(documentClient, "send", async command => {
+    if (command instanceof GetCommand) return { Item: stored };
+    if (command instanceof TransactWriteCommand) { transaction = command.input.TransactItems; return {}; }
+    throw new Error("unexpected command");
+  });
+  await state.putCompletedCalendarProjection(p);
+  const writes = transaction.filter(item => item.Put);
+  assert.equal(writes.length, 2);
+  for (const { Put } of writes) {
+    assert.equal(Put.Item.completedAt, p.completedAt);
+    assert.equal(Put.ExpressionAttributeValues[":completed"], stored.completedAt);
+    assert.match(Put.ConditionExpression, /attribute_not_exists\(reopenedAt\)/);
+  }
 });

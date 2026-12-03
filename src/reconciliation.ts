@@ -623,11 +623,11 @@ export class SnapshotReconciler {
       .readCompletedCalendarProjectionPair?.(profile, mapping.taskId, mapping.eventId);
     const timestamps = [...new Set([pair?.event?.completedAt, pair?.task?.completedAt]
       .filter((value): value is string => typeof value === "string" && Number.isFinite(Date.parse(value))))];
-    // Conflicting one-sided generations are ambiguous; leave them for review.
-    if (timestamps.length !== 1) return;
+    // A fresh active task invalidates standalone evidence regardless of receipt-time drift.
+    if (!timestamps.length) return;
     await (this.state as unknown as StateRepository).invalidateReopenedStandaloneCompletion?.(
       profile, mapping.taskId, mapping.eventId, timestamps[0],
-      task.updated_at || new Date().toISOString());
+      task.updated_at || new Date().toISOString(), true);
   }
 
   private async repair(delivery: Delivery): Promise<void> {
@@ -1101,11 +1101,13 @@ export class SnapshotReconciler {
     if (typeof readPair !== "function" || typeof retire !== "function") return false;
     const matchesMarker = (row: Record<string, unknown> | undefined) => !row || (
       row.profile === profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
-      && row.completedAt === completedAt && !row.recurrenceOwner && !row.seriesId
+      && typeof row.completedAt === "string" && Number.isFinite(Date.parse(row.completedAt))
+      && Date.now() - Date.parse(row.completedAt) >= COMPLETED_TASK_GRACE_MS
+      && !row.recurrenceOwner && !row.seriesId
       && !row.masterEventId && !row.originalStart && row.terminalVerified === undefined
       && row.reopenedAt === undefined
       && (row.expiresAt === undefined
-        || row.expiresAt === Math.ceil((Date.parse(completedAt) + COMPLETED_TASK_GRACE_MS) / 1000))
+        || row.expiresAt === Math.ceil((Date.parse(row.completedAt as string) + COMPLETED_TASK_GRACE_MS) / 1000))
     );
     const pair = await readPair.call(pairOwner, profile, mapping.taskId, mapping.eventId);
     if (!matchesMarker(pair.event) || !matchesMarker(pair.task)
@@ -1138,7 +1140,9 @@ export class SnapshotReconciler {
       ]);
       return Boolean((!freshTask || freshTask.id === mapping.taskId && freshTask.is_completed === true
         && !freshTask.is_deleted && freshTask.due?.is_recurring !== true
-        && freshTask.completed_at === completedAt && freshTask.project_id === expectedProjectId)
+        && typeof freshTask.completed_at === "string" && Number.isFinite(Date.parse(freshTask.completed_at))
+        && Date.now() - Date.parse(freshTask.completed_at) >= COMPLETED_TASK_GRACE_MS
+        && freshTask.project_id === expectedProjectId)
         && freshEvent?.id === mapping.eventId && freshEvent.status === "confirmed"
         && freshEvent.extendedProperties?.shared?.taskId === mapping.taskId);
     };
@@ -1169,6 +1173,11 @@ export class SnapshotReconciler {
         } catch (error) {
           if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
         }
+      }
+      if (typeof clients.todoist.listProjectComments === "function") {
+        const index = buildProjectMappingIndex(await clients.todoist.listProjectComments(expectedProjectId, true));
+        if (index.parsed.some(entry => entry.payload.taskId === mapping.taskId
+          || entry.payload.eventId === mapping.eventId)) return false;
       }
       if (!await verifyLivePair()) return false;
       return await retire.call(retirementOwner, mapping, completedAt, baseline?.updatedAt, reservation.token);
@@ -1464,7 +1473,8 @@ export class SnapshotReconciler {
     }
     // Operator retirement is a terminal no-op, not another blocked or deferred
     // diagnostic. The future Apply transaction will remove this mapping.
-    const completedOutcome = await this.retainCompletedProjectionIfMarked(profile, mapping, retained || null);
+    const completedOutcome = await this.retainCompletedProjectionIfMarked(profile, mapping,
+      retained ? await this.completedProjection(profile, mapping.eventId) || null : null);
     if (completedOutcome) return completedOutcome;
     const completedSeriesOutcome = await this.retireCompletedSeriesCandidate(profile, mapping, clients);
     if (completedSeriesOutcome) return completedSeriesOutcome;
@@ -1525,15 +1535,20 @@ export class SnapshotReconciler {
         const pair = typeof readPair === "function"
           ? await readPair.call(evidenceOwner, profile, mapping.taskId, mapping.eventId) : undefined;
         const proof = pair?.event || pair?.task;
-        const proofCompletedAt = typeof proof?.completedAt === "string" ? proof.completedAt : "";
+        const timestamps = [pair?.event, pair?.task].filter(Boolean)
+          .map(row => typeof row!.completedAt === "string" ? row!.completedAt : "");
+        const proofCompletedAt = timestamps.reduce((latest, value) =>
+          Date.parse(value) > Date.parse(latest) ? value : latest, timestamps[0] || "");
         const proofAt = Date.parse(proofCompletedAt);
         const validProof = Boolean(proof && pair && [pair.event, pair.task].filter(Boolean).every(row =>
           row!.profile === profile && row!.taskId === mapping.taskId && row!.eventId === mapping.eventId
-          && row!.completedAt === proofCompletedAt && row!.recurrenceOwner === undefined
+          && typeof row!.completedAt === "string" && Number.isFinite(Date.parse(row!.completedAt))
+           && Date.now() - Date.parse(row!.completedAt) >= COMPLETED_TASK_GRACE_MS
+           && row!.recurrenceOwner === undefined
           && row!.seriesId === undefined && row!.masterEventId === undefined
           && row!.originalStart === undefined && row!.terminalVerified === undefined && row!.reopenedAt === undefined
           && (row!.expiresAt === undefined
-            || row!.expiresAt === Math.ceil((proofAt + COMPLETED_TASK_GRACE_MS) / 1000)))
+            || row!.expiresAt === Math.ceil((Date.parse(row!.completedAt as string) + COMPLETED_TASK_GRACE_MS) / 1000)))
           && Number.isFinite(proofAt) && Date.now() - proofAt >= COMPLETED_TASK_GRACE_MS
           && proofAt <= Date.now());
         if (validProof && await this.retireCompletedStandaloneCandidate(profile, mapping, proofCompletedAt, clients)) {

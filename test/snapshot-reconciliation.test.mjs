@@ -113,10 +113,10 @@ class FakeState {
     return this.completedProjections.get(`${profile}:${eventId}`);
   }
   async readCompletedCalendarProjectionPair() { return this.completedPair || {}; }
-  async invalidateReopenedStandaloneCompletion(profile, taskId, eventId, completedAt, reopenedAt) {
+  async invalidateReopenedStandaloneCompletion(profile, taskId, eventId, completedAt, reopenedAt, currentActive = false) {
     for (const row of [this.completedPair?.event, this.completedPair?.task]) {
       if (row?.profile === profile && row.taskId === taskId && row.eventId === eventId
-        && row.completedAt === completedAt) row.reopenedAt = reopenedAt;
+        && (currentActive || row.completedAt === completedAt)) row.reopenedAt = reopenedAt;
     }
   }
   async recordOrphanRetirementCandidate(m, calendarVersion) {
@@ -1425,4 +1425,41 @@ test("a completed task without an exact Calendar pair is deferred before deletio
   assert.equal(cleanups, 0);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
   assert.equal(state.mapping?.eventId, m.eventId);
+});
+
+test("verified completed standalone retirement ignores legacy receipt-time drift", async () => {
+  const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const completed = task({ is_completed: true, completed_at: completedAt });
+  const e = event();
+  const state = new FakeState(m);
+  const proof = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt };
+  state.completedPair = {
+    event: { ...proof, completedAt: new Date(Date.parse(completedAt) + 618).toISOString() },
+    task: { ...proof, completedAt: new Date(Date.parse(completedAt) + 1185).toISOString() },
+  };
+  const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[m.taskId, completed]]),
+    calendarEvents: new Map([[e.id, e]]), projectComment });
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+  assert.equal(result.counts.completed_retired, 1);
+  assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+  assert.deepEqual(clients.metrics.todoistUpdates, []);
+});
+
+test("active-only absence with two different historical completion timestamps still retires", async () => {
+  const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+  const e = event();
+  const state = new FakeState(m);
+  const proof = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt };
+  state.completedPair = { event: proof, task: { ...proof, completedAt: new Date(Date.parse(completedAt) + 1185).toISOString() } };
+  const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: new Map([[e.id, e]]), projectComment });
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+  assert.equal(result.counts.completed_retired, 1);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistUpdates, []);
 });

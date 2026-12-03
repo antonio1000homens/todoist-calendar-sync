@@ -171,7 +171,8 @@ test("Calendar write lease release still ignores a replaced lease but propagates
   }
 });
 
-const retirementTime = new Date(Date.now() - 60_000).toISOString();
+// Retirement is eligible only after the seven-day completion grace.
+const retirementTime = new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString();
 test("mapping retirement reservation atomically checks mapping revision, ownership, proof and fences", async () => {
   const original = documentClient.send;
   let transaction;
@@ -188,6 +189,9 @@ test("mapping retirement reservation atomically checks mapping revision, ownersh
   };
   try {
     const m = mapping({ projectId: "synthetic-project", projectCommentId: "synthetic-comment", mappingRevision: 3 });
+    assert.equal(await state.beginMappingRetirement(m, { kind: "completed",
+      completedAt: new Date(Date.now() - 60_000).toISOString() }), undefined);
+    assert.equal(transaction, undefined, "a recent completion must not acquire a retirement reservation");
     const token = await state.beginMappingRetirement(m, { kind: "completed", completedAt: retirementTime });
     assert.equal(typeof token, "string");
     assert.equal(transaction.filter(item => item.ConditionCheck?.Key.sk === "MAP"

@@ -206,7 +206,33 @@ function conditionalFailure(error: unknown): boolean {
   return (error as { name?: string }).name === "ConditionalCheckFailedException";
 }
 
-type RetirementSnapshot = { eventUpdatedAt: string; taskUpdatedAt: string; ownerUpdatedAt: string };
+type RetirementSnapshot = { eventUpdatedAt: string | null; taskUpdatedAt: string | null; ownerUpdatedAt: string | null };
+const standaloneGraceMs = 7 * 24 * 60 * 60_000;
+function standaloneCompletionMatches(row: Record<string, unknown> | undefined,
+  identity: { profile: Profile; taskId: string; eventId: string }): boolean {
+  return Boolean(row && row.profile === identity.profile && row.taskId === identity.taskId
+    && row.eventId === identity.eventId && typeof row.completedAt === "string"
+    && Number.isFinite(Date.parse(row.completedAt)) && Date.parse(row.completedAt) <= Date.now()
+    && row.reopenedAt === undefined && row.terminalVerified === undefined
+    && row.seriesId === undefined && row.masterEventId === undefined
+    && row.originalStart === undefined && row.recurrenceOwner === undefined
+    && (row.expiresAt === undefined || row.expiresAt === Math.ceil((Date.parse(row.completedAt) + standaloneGraceMs) / 1000)));
+}
+function standaloneProofCondition(row: Record<string, unknown> | undefined,
+  identity: { profile: Profile; taskId: string; eventId: string }) {
+  if (!row) return { ConditionExpression: "attribute_not_exists(pk)" };
+  // The observed timestamp is only a CAS operand, never a provider-equality test.
+  return { ConditionExpression: "#profile = :profile AND taskId = :task AND eventId = :event"
+      + " AND completedAt = :completed AND attribute_not_exists(reopenedAt)"
+      + " AND attribute_not_exists(terminalVerified) AND attribute_not_exists(seriesId)"
+      + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)"
+      + " AND attribute_not_exists(recurrenceOwner)"
+      + (row.expiresAt === undefined ? " AND attribute_not_exists(expiresAt)" : " AND expiresAt = :expiry"),
+    ExpressionAttributeNames: { "#profile": "profile" },
+    ExpressionAttributeValues: { ":profile": identity.profile, ":task": identity.taskId,
+      ":event": identity.eventId, ":completed": row.completedAt,
+      ...(row.expiresAt === undefined ? {} : { ":expiry": row.expiresAt }) } };
+}
 function conditionalTransactionCancellation(error: unknown): boolean {
   const value = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
   return value.name === "TransactionCanceledException" && Array.isArray(value.CancellationReasons)
@@ -2494,7 +2520,7 @@ export class StateRepository {
    * the final retirement transaction all honor this short lease. */
   async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string }): Promise<string | undefined> {
-    if (!mapping.updatedAt) return undefined;
+    if (!mapping.updatedAt || input.kind === "completed" && !input.completedAt) return undefined;
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
     const table = this.ensureTable(), token = randomUUID(), nowMs = Date.now();
     const mapKeys = [key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"),
@@ -2513,10 +2539,14 @@ export class StateRepository {
         return expected === undefined || expected === null ? row[field] === undefined || row[field] === null
           : row[field] === expected;
       }));
-    if (!rowValues.every(same) || !mapping.projectCommentId || !mapping.mappingRevision) return undefined;
-    const snapshot: RetirementSnapshot = { eventUpdatedAt: rowValues[0]!.updatedAt as string,
-      taskUpdatedAt: rowValues[1]!.updatedAt as string, ownerUpdatedAt: rowValues[2]!.updatedAt as string };
-    const mappingIdentity = await this.persistedMappingIdentity(mapping);
+    // A provider-owned project mapping can survive after all three legacy MAP
+    // rows have gone. Only completed retirement may fence this exact absence.
+    const absentMapping = input.kind === "completed" && rowValues.every(row => !row);
+    if ((!absentMapping && !rowValues.every(same)) || !mapping.projectCommentId || !mapping.mappingRevision) return undefined;
+    const snapshot: RetirementSnapshot = { eventUpdatedAt: absentMapping ? null : rowValues[0]!.updatedAt as string,
+      taskUpdatedAt: absentMapping ? null : rowValues[1]!.updatedAt as string,
+      ownerUpdatedAt: absentMapping ? null : rowValues[2]!.updatedAt as string };
+    const mappingIdentity = absentMapping ? "absent" : await this.persistedMappingIdentity(mapping);
     if (!mappingIdentity) return undefined;
     const versionValues = [snapshot.eventUpdatedAt, snapshot.taskUpdatedAt, snapshot.ownerUpdatedAt];
     const identityFields = ["profile", "taskId", "eventId", "projectId", "projectCommentId", "mappingRevision",
@@ -2529,13 +2559,14 @@ export class StateRepository {
     }).concat("updatedAt = :updated").join(" AND ");
     const identityNames = Object.fromEntries(identityFields.map((field, index) => [`#identity${index}`, field]));
     const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
-      ...mapKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key, ConditionExpression: mapCondition,
-        ExpressionAttributeNames: identityNames, ExpressionAttributeValues: {
+      ...mapKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key, ...(absentMapping
+        ? { ConditionExpression: "attribute_not_exists(pk)" }
+        : { ConditionExpression: mapCondition, ExpressionAttributeNames: identityNames, ExpressionAttributeValues: {
           ...Object.fromEntries(identityFields.flatMap((field, fieldIndex) => {
             const value = (mapping as unknown as Record<string, unknown>)[field];
             return value === undefined || value === null ? [] : [[`:identity${fieldIndex}`, value]];
           })), ":updated": versionValues[index],
-        } } })),
+        } }) } })),
       { ConditionCheck: { TableName: table, Key: key(`CALENDAR_WRITE#${mapping.taskId}`),
         ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now", ExpressionAttributeValues: { ":now": nowMs } } },
       { ConditionCheck: { TableName: table, Key: key(`ERASURE#${mapping.profile}`, "FENCE"),
@@ -2568,29 +2599,12 @@ export class StateRepository {
       const markerReads = await Promise.all(markerKeys.map(Key => client.send(new GetCommand({
         TableName: table, Key, ConsistentRead: true,
       }))));
-      const expiry = Math.ceil((Date.parse(input.completedAt) + 7 * 24 * 60 * 60_000) / 1000);
-      const isMatchingProof = (row: Record<string, unknown> | undefined) => Boolean(row
-        && row.profile === mapping.profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
-        && row.completedAt === input.completedAt && row.reopenedAt === undefined
-        && row.terminalVerified === undefined && row.seriesId === undefined && row.masterEventId === undefined
-        && row.originalStart === undefined && row.recurrenceOwner === undefined
-        && (row.expiresAt === undefined || row.expiresAt === expiry));
-      if (!markerReads.some(read => isMatchingProof(read.Item))) return undefined;
-      tx.push(...markerKeys.map((Key, index) => {
-        const row = markerReads[index].Item;
-        const proofCondition = row ? "#profile = :profile AND taskId = :task AND eventId = :event"
-          + " AND completedAt = :completed AND attribute_not_exists(reopenedAt)"
-          + " AND attribute_not_exists(terminalVerified) AND attribute_not_exists(seriesId)"
-          + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)"
-          + " AND attribute_not_exists(recurrenceOwner)"
-          + (row.expiresAt === undefined ? " AND attribute_not_exists(expiresAt)" : " AND expiresAt = :expiry")
-          : "attribute_not_exists(pk)";
-        const expressionValues: Record<string, unknown> = row ? { ":profile": mapping.profile,
-          ":task": mapping.taskId, ":event": mapping.eventId, ":completed": input.completedAt,
-          ...(row.expiresAt === undefined ? {} : { ":expiry": expiry }) } : {};
-        return { ConditionCheck: { TableName: table, Key, ConditionExpression: proofCondition,
-          ...(row ? { ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: expressionValues } : {}) } };
-      }));
+      if (!Number.isFinite(Date.parse(input.completedAt)) || nowMs - Date.parse(input.completedAt) < standaloneGraceMs
+        || !markerReads.some(read => standaloneCompletionMatches(read.Item, mapping))
+        || markerReads.some(read => read.Item && (!standaloneCompletionMatches(read.Item, mapping)
+          || nowMs - Date.parse(String(read.Item.completedAt)) < standaloneGraceMs))) return undefined;
+      tx.push(...markerKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key,
+        ...standaloneProofCondition(markerReads[index].Item, mapping) } })));
     } else if (input.kind === "series") {
       tx.push({ ConditionCheck: { TableName: table,
         Key: key(`COMPLETED_SERIES#${mapping.profile}#${mapping.seriesId}`),
@@ -2624,8 +2638,9 @@ export class StateRepository {
       || typeof row.persistedSnapshot !== "string") return undefined;
     try {
       const snapshot = JSON.parse(row.persistedSnapshot) as RetirementSnapshot;
-      return [snapshot.eventUpdatedAt, snapshot.taskUpdatedAt, snapshot.ownerUpdatedAt]
-        .every(value => typeof value === "string" && value.length > 0) ? snapshot : undefined;
+      const versions = [snapshot.eventUpdatedAt, snapshot.taskUpdatedAt, snapshot.ownerUpdatedAt];
+      return versions.every(value => typeof value === "string" && value.length > 0)
+        || row.kind === "completed" && versions.every(value => value === null) ? snapshot : undefined;
     } catch { return undefined; }
   }
 
@@ -2671,20 +2686,28 @@ export class StateRepository {
     }))));
     const eventRow = eventRead.Item;
     const taskRow = taskRead.Item;
-    const previousCompletion = typeof eventRow?.completedAt === "string" ? eventRow.completedAt : undefined;
+    const previousCompletion = typeof eventRow?.completedAt === "string" ? eventRow.completedAt
+      : typeof taskRow?.completedAt === "string" ? taskRow.completedAt : undefined;
     const reopenedRows = [eventRow, taskRow].filter((row): row is Record<string, unknown> => Boolean(row));
-    const canReplaceReopenedProof = Boolean(reopenedRows.length > 0 && previousCompletion
+    const canReplaceReopenedProof = Boolean(projection.recurrenceOwner === undefined && projection.seriesId === undefined
+      && projection.masterEventId === undefined && projection.originalStart === undefined && projection.terminalVerified === undefined
+      && reopenedRows.length > 0 && previousCompletion
       && previousCompletion !== projection.completedAt
       && Number.isFinite(Date.parse(previousCompletion)) && Date.parse(previousCompletion) < completedAtMs
       && reopenedRows.every(row => row.profile === projection.profile
         && row.taskId === projection.taskId && row.eventId === projection.eventId
-        && row.completedAt === previousCompletion && typeof row.reopenedAt === "string"
+        && typeof row.completedAt === "string" && Number.isFinite(Date.parse(row.completedAt))
+        && Date.parse(row.completedAt) < completedAtMs && typeof row.reopenedAt === "string"
         && Number.isFinite(Date.parse(row.reopenedAt)) && Date.parse(row.reopenedAt) <= completedAtMs
         && row.recurrenceOwner === undefined && row.seriesId === undefined && row.masterEventId === undefined
         && row.originalStart === undefined && row.terminalVerified === undefined));
+    const standalone = projection.recurrenceOwner === undefined && projection.seriesId === undefined
+      && projection.masterEventId === undefined && projection.originalStart === undefined
+      && projection.terminalVerified === undefined;
     const matchesIdentity = (row: Record<string, unknown> | undefined): boolean => Boolean(row
       && row.profile === projection.profile && row.taskId === projection.taskId
-      && row.eventId === projection.eventId && row.completedAt === projection.completedAt
+      && row.eventId === projection.eventId && (standalone
+        ? standaloneCompletionMatches(row, projection) : row.completedAt === projection.completedAt)
       && row.recurrenceOwner === projection.recurrenceOwner
       && row.terminalVerified === projection.terminalVerified
       && row.seriesId === projection.seriesId && row.masterEventId === projection.masterEventId
@@ -2692,9 +2715,17 @@ export class StateRepository {
     if (eventRow && !matchesIdentity(eventRow) && !canReplaceReopenedProof
       || taskRow && !matchesIdentity(taskRow) && !canReplaceReopenedProof)
       throw new Error("Completed projection conflicts with immutable retained history");
+    // Retain the later age anchor conservatively; no equality or tolerance
+    // requirement is imposed on verified standalone completion observations.
+    const anchor = standalone && !canReplaceReopenedProof
+      ? [projection.completedAt, ...reopenedRows.map(row => String(row.completedAt))]
+          .reduce((latest, value) => Date.parse(value) > Date.parse(latest) ? value : latest)
+      : projection.completedAt;
+    const needsAgeRefresh = (row: Record<string, unknown> | undefined) =>
+      standalone && row && Date.parse(String(row.completedAt)) < Date.parse(anchor);
     if (eventRow && taskRow && eventRow.expiresAt === undefined && taskRow.expiresAt === undefined
-      && !canReplaceReopenedProof) return;
-    const item = { ...projection, updatedAt: now() };
+      && !canReplaceReopenedProof && !needsAgeRefresh(eventRow) && !needsAgeRefresh(taskRow)) return;
+    const item = { ...projection, completedAt: anchor, updatedAt: now() };
     delete (item as Partial<CompletedCalendarProjection>).expiresAt;
     const identityTerms = ["#profile = :profile", "taskId = :task", "eventId = :event", "completedAt = :completed"];
     const optionalValues: Record<string, unknown> = {};
@@ -2731,17 +2762,20 @@ export class StateRepository {
         // This branch's condition uses :previous and :reopened, not
         // :completed. DynamoDB rejects unused ExpressionAttributeValues.
         ExpressionAttributeValues: { ":profile": projection.profile, ":task": projection.taskId,
-          ":event": projection.eventId, ":previous": previousCompletion,
+          ":event": projection.eventId, ":previous": survivor.completedAt,
           ":reopened": (survivor as Record<string, unknown>).reopenedAt },
+      } });
+      else if (survivor && standalone && needsAgeRefresh(survivor)) transactionItems.push({ Put: {
+        TableName: table, Item: { ...item, ...rowKey }, ...standaloneProofCondition(survivor, projection),
       } });
       else if (survivor && Number.isSafeInteger(survivor.expiresAt)) transactionItems.push({ Update: {
         TableName: table, Key: rowKey, UpdateExpression: "REMOVE expiresAt",
-        ConditionExpression: identityCondition,
-        ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues,
+        ...(standalone ? standaloneProofCondition(survivor, projection) : {
+          ConditionExpression: identityCondition, ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues }),
       } });
       else if (survivor) transactionItems.push({ ConditionCheck: {
-        TableName: table, Key: rowKey, ConditionExpression: identityCondition,
-        ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues,
+        TableName: table, Key: rowKey, ...(standalone ? standaloneProofCondition(survivor, projection) : {
+          ConditionExpression: identityCondition, ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues }),
       } });
       else transactionItems.push({ Put: {
         TableName: table, Item: { ...item, ...rowKey },
@@ -2773,6 +2807,7 @@ export class StateRepository {
       const eventAfterRow = eventAfter.Item;
       const taskAfterRow = taskAfter.Item;
       if (matchesIdentity(eventAfterRow) && matchesIdentity(taskAfterRow)
+        && !needsAgeRefresh(eventAfterRow) && !needsAgeRefresh(taskAfterRow)
         && eventAfterRow!.expiresAt === taskAfterRow!.expiresAt) return;
       // In particular, do not recreate a peer from the other row if TTL
       // removed that survivor after the consistent reads. Leave the next
@@ -2793,13 +2828,13 @@ export class StateRepository {
     mapping: Mapping, completedAt: string, baselineUpdatedAt?: string, reservationToken?: string,
   ): Promise<boolean> {
     if (!reservationToken || !mapping.updatedAt || !Number.isFinite(Date.parse(completedAt))
+      || Date.now() - Date.parse(completedAt) < standaloneGraceMs
       || mapping.recurrenceOwner || mapping.recurrenceId || mapping.seriesId || mapping.masterEventId
       || mapping.activeInstanceId || mapping.originalStart || mapping.activeEffectiveStart) return false;
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
     const table = this.ensureTable();
     const retirementSnapshot = await this.mappingRetirementSnapshot(mapping, reservationToken);
     if (reservationToken && !retirementSnapshot) return false;
-    const expectedExpiry = Math.ceil((Date.parse(completedAt) + 7 * 24 * 60 * 60_000) / 1000);
     if (baselineUpdatedAt !== undefined && (!Number.isFinite(Date.parse(baselineUpdatedAt))
       || Date.parse(baselineUpdatedAt) > Date.parse(completedAt))) return false;
     const baselineKey = key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`, "RECONCILE");
@@ -2822,25 +2857,13 @@ export class StateRepository {
       key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"),
       key(`TASKOWNER#${mapping.taskId}`, "MAP"),
     ];
-    const markerCondition = "attribute_not_exists(pk) OR (#profile = :profile AND taskId = :task"
-      + " AND eventId = :event AND completedAt = :completed"
-      + " AND (attribute_not_exists(expiresAt) OR expiresAt = :expiry)"
-      + " AND attribute_not_exists(recurrenceOwner) AND attribute_not_exists(seriesId)"
-      + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)"
-      + " AND attribute_not_exists(reopenedAt)"
-      + " AND attribute_not_exists(terminalVerified))";
-    const markerValues = { ":profile": mapping.profile, ":task": mapping.taskId,
-      ":event": mapping.eventId, ":completed": completedAt, ":expiry": expectedExpiry };
-    const [proofEvent, proofTask] = await Promise.all([
-      key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
-      key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`),
-    ].map(Key => client.send(new GetCommand({ TableName: table, Key, ConsistentRead: true }))));
-    const isProof = (row: Record<string, unknown> | undefined) => Boolean(row
-      && row.profile === mapping.profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
-      && row.completedAt === completedAt && (row.expiresAt === undefined || row.expiresAt === expectedExpiry)
-      && row.recurrenceOwner === undefined && row.seriesId === undefined && row.masterEventId === undefined
-      && row.originalStart === undefined && row.terminalVerified === undefined && row.reopenedAt === undefined);
-    if (!isProof(proofEvent.Item) && !isProof(proofTask.Item)) return false;
+    const markerKeys = [key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
+      key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`)];
+    const proofs = await Promise.all(markerKeys.map(Key => client.send(new GetCommand({ TableName: table, Key, ConsistentRead: true }))));
+    if (!proofs.some(read => standaloneCompletionMatches(read.Item, mapping))
+      || proofs.some(read => read.Item && (!standaloneCompletionMatches(read.Item, mapping)
+        || Date.now() - Date.parse(String(read.Item.completedAt)) < standaloneGraceMs))) return false;
+    const versions = [retirementSnapshot!.eventUpdatedAt, retirementSnapshot!.taskUpdatedAt, retirementSnapshot!.ownerUpdatedAt];
     const controlKeys = [
       `SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,
       `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`,
@@ -2848,15 +2871,12 @@ export class StateRepository {
     const absentCrossProfile = (["home", "antonio", "work"] as Profile[]).filter(p => p !== mapping.profile)
       .flatMap(p => [key(`TASK#${p}#${mapping.taskId}`, "MAP"), key(`EVENT#${p}#${mapping.eventId}`, "MAP")]);
     const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
-      ...mapKeys.map((Key, index) => ({ Delete: { TableName: table, Key, ConditionExpression: mapCondition,
-        ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: { ...mapValues,
-          ":updated": retirementSnapshot ? [retirementSnapshot.eventUpdatedAt, retirementSnapshot.taskUpdatedAt,
-            retirementSnapshot.ownerUpdatedAt][index] : mapping.updatedAt } } })),
-      ...[
-        key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
-        key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`),
-      ].map(Key => ({ Delete: { TableName: table, Key, ConditionExpression: markerCondition,
-        ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: markerValues } })),
+      ...mapKeys.map((Key, index) => ({ Delete: { TableName: table, Key, ...(versions[index] === null
+        ? { ConditionExpression: "attribute_not_exists(pk)" }
+        : { ConditionExpression: mapCondition, ExpressionAttributeNames: { "#profile": "profile" },
+          ExpressionAttributeValues: { ...mapValues, ":updated": versions[index] } }) } })),
+      ...markerKeys.map((Key, index) => ({ Delete: { TableName: table, Key,
+        ...standaloneProofCondition(proofs[index].Item, mapping) } })),
       { ConditionCheck: { TableName: table, Key: key(`CALENDAR_WRITE#${mapping.taskId}`),
         ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now",
         ExpressionAttributeValues: { ":now": Date.now() } } },
@@ -3336,7 +3356,7 @@ export class StateRepository {
   /** A fresh unchecked exact task read invalidates standalone completion proof
    * without deleting the Calendar history guard. */
   async invalidateReopenedStandaloneCompletion(profile: Profile, taskId: string, eventId: string,
-    completedAt: string, reopenedAt: string): Promise<void> {
+    completedAt: string, reopenedAt: string, currentActive = false): Promise<void> {
     await assertReplayAdmissionIfEnabled({ profile, taskId, eventIds: [eventId] });
     const table = this.ensureTable();
     const keys = [key(`COMPLETED_EVENT#${profile}#${eventId}`),
@@ -3347,7 +3367,10 @@ export class StateRepository {
     const rows = reads.map((result, index) => ({ row: result.Item, Key: keys[index] }))
       .filter((entry): entry is { row: Record<string, unknown>; Key: typeof keys[number] } => Boolean(entry.row));
     if (!rows.length || rows.some(({ row }) => row.profile !== profile || row.taskId !== taskId
-      || row.eventId !== eventId || row.completedAt !== completedAt)) return;
+      || row.eventId !== eventId || (!currentActive && row.completedAt !== completedAt)
+      || row.seriesId !== undefined || row.masterEventId !== undefined || row.recurrenceOwner !== undefined
+      || row.originalStart !== undefined || row.terminalVerified !== undefined
+      || typeof row.completedAt !== "string" || !Number.isFinite(Date.parse(row.completedAt)))) return;
     await client.send(new TransactWriteCommand({ TransactItems: rows.map(({ row, Key }) => ({ Update: {
       TableName: table,
       Key,
@@ -3355,7 +3378,7 @@ export class StateRepository {
       ConditionExpression: "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed",
       ExpressionAttributeNames: { "#profile": "profile" },
       ExpressionAttributeValues: { ":profile": profile, ":task": taskId, ":event": eventId,
-        ":completed": completedAt, ":reopened": reopenedAt },
+        ":completed": row.completedAt, ":reopened": reopenedAt },
     } })) as never }));
   }
 
