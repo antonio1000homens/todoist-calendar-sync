@@ -56,6 +56,7 @@ export interface CalendarRecoverySummary {
   providerMutations: number;
   mutationCapReached: boolean;
   circuitBlocked?: boolean;
+  budgetCannotFit?: boolean;
   continuation?: ReconciliationContinuation;
 }
 
@@ -1206,6 +1207,7 @@ export async function reconcileUnmappedCalendar(
       else {
         Object.assign(summary, before);
         summary.mutationCapReached = true;
+        if (error.requested > error.limit) summary.budgetCannotFit = true;
         summary.continuation = { sequence: (continuation?.sequence || 0) + 1,
           phase: "calendar", afterEventId: lastCompletedEventId };
         await state.audit(profile, "calendar_snapshot_reconcile_mutation_budget_deferred", {
