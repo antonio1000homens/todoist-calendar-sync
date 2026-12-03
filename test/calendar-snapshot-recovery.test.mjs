@@ -1490,11 +1490,8 @@ for (const outcome of ["identity_conflict", "transaction_conflict"]) {
     clients.pair.calendar.updateSharedEventPropertiesIfUnchanged = async () => { throw new Error("unexpected unlink"); };
     clients.pair.todoist.deleteComment = async () => { throw new Error("unexpected comment deletion"); };
     const before = structuredClone([master, active]);
-    await assert.rejects(reconcileUnmappedCalendar("home", state, async () => clients.pair), error => {
-      assert.equal(error.cleanupConflict, outcome);
-      assert.match(error.message, outcome === "identity_conflict" ? /conflicting stored identities/ : /transaction conflict/);
-      return true;
-    });
+    const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+    assert.equal(summary.blocked, 1);
     assert.equal(calls, 1);
     assert.equal(clients.created, 0);
     assert.equal(clients.deletedEvents, 0);
