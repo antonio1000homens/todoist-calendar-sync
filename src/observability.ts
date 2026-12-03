@@ -145,6 +145,11 @@ export function sanitizeTelemetryDetail(detail: Record<string, unknown>): Record
     } else if (SHARED_IDENTITY_MISMATCH_KEYS.has(key)) {
       const mismatches = sanitizeSharedIdentityMismatches(value);
       if (mismatches) safe[key] = mismatches;
+    } else if (key === "checks" && value && typeof value === "object" && !Array.isArray(value)) {
+      const allowed = ["completed","deleted","recurring","validCompletionAge","projectMatches","mappingProfileMatches",
+        "calendarConfirmed","calendarIdentityMatches","calendarIdentityCompatible","retainedEvidencePresent"];
+      const flags=Object.fromEntries(Object.entries(value).filter(([name,v])=>allowed.includes(name)&&typeof v==="boolean"));
+      if(Object.keys(flags).length)safe[key]=flags;
     } else if (key === "expected" || key === "observed") {
       const recurrence = sanitizeRecurrenceDiagnostic(value, key === "observed");
       if (recurrence) safe[key] = recurrence;

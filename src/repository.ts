@@ -2630,6 +2630,48 @@ export class StateRepository {
   /** Reserve an exact mapping while reconciliation validates and removes its
    * project comment. Mapping writers, completion writers, repair claims and
    * the final retirement transaction all honor this short lease. */
+  /** Provider-only stale comment: fence exact absence of legacy correlation
+   * and completion records. No completion proof is invented for a missing
+   * Calendar event. The caller must positively verify the terminal task. */
+  async fenceMissingCalendarCompletedComment(mapping: Mapping, completedAt: string,
+    existingToken?: string): Promise<string | undefined> {
+    const {profile,taskId,eventId}=mapping;
+    if (mapping.projectId!==profiles[profile].todoistProjectId || !mapping.projectCommentId
+      || !mapping.mappingRevision || !Number.isFinite(Date.parse(mapping.updatedAt))
+      || !Number.isFinite(Date.parse(completedAt)) || Date.now()-Date.parse(completedAt)<standaloneGraceMs
+      || mapping.calendarId && mapping.calendarId!==profiles[profile].calendarId
+      || retirementIdentityFields.slice(7).some(field=>mapping[field]!==undefined)
+      || mapping.todoistPhaseBVersion) return undefined;
+    await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
+    const table=this.ensureTable(), token=existingToken||randomUUID(), nowMs=Date.now();
+    const lock=key(`MAPPING_RETIREMENT#${taskId}`);
+    const absent=[key(`TASKOWNER#${taskId}`,"MAP"),key(`ANNUAL_RECOVERY#${profile}#${taskId}`),
+      key(`FUTURE_SPLIT#TASK#${taskId}`),key(`ORPHAN_RETIRE#${profile}#${taskId}`,`EVENT#${eventId}`),
+      ...allProfiles.flatMap(p=>[key(`TASK#${p}#${taskId}`,"MAP"),key(`EVENT#${p}#${eventId}`,"MAP"),
+        key(`RECURRENCE#${p}#${taskId}`),key(`RECURRENCE#${p}#${eventId}`),
+        key(`COMPLETED_EVENT#${p}#${eventId}`),key(`COMPLETED_TASK#${p}#${taskId}`,`EVENT#${eventId}`),
+        key(`ERASURE#${p}`,"FENCE")])];
+    const tx:NonNullable<TransactWriteCommandInput["TransactItems"]>=[
+      ...absent.map(Key=>({ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}})),
+      {ConditionCheck:{TableName:table,Key:key(`CALENDAR_WRITE#${taskId}`),
+        ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":nowMs}}},
+      ...allProfiles.flatMap(p=>[`todoist:${taskId}`,`calendar:${eventId}`].map(id=>({ConditionCheck:{
+        TableName:table,Key:key(`SYNC_CONTROL#${p}:${id}`),
+        ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
+        ExpressionAttributeValues:{":no":false}}}))),
+    ];
+    const identity=createHash("sha256").update(JSON.stringify([profile,taskId,eventId,mapping.projectCommentId,
+      mapping.mappingRevision,mapping.updatedAt,completedAt])).digest("hex");
+    if(existingToken) tx.push({ConditionCheck:{TableName:table,Key:lock,
+      ConditionExpression:"#token = :token AND mappingIdentity = :identity AND leaseUntilMs > :now",
+      ExpressionAttributeNames:{"#token":"token"},ExpressionAttributeValues:{":token":token,":identity":identity,":now":nowMs}}});
+    else tx.push({Put:{TableName:table,Item:{...lock,token,profile,taskId,eventId,mappingIdentity:identity,
+      kind:"missing-calendar-completed-comment",leaseUntilMs:nowMs+16*60_000,expiresAt:Math.ceil((nowMs+16*60_000)/1000)},
+      ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":nowMs}}});
+    try {await client.send(new TransactWriteCommand({TransactItems:tx}));return token;}
+    catch(error){if(conditionalFailure(error)||conditionalTransactionCancellation(error))return undefined;throw error;}
+  }
+
   async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string }): Promise<string | undefined> {
     if (!mapping.updatedAt || input.kind === "completed" && !input.completedAt) return undefined;
