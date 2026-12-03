@@ -1501,7 +1501,7 @@ for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicat
   });
 }
 
-for (const scenario of ["safe", "identity_conflict", "transaction_conflict", "live_occurrence", "foreign_comment"]) {
+for (const scenario of ["safe", "scoped_project_only", "identity_conflict", "transaction_conflict", "live_occurrence", "foreign_comment", "foreign_profile"]) {
   test(`obsolete legacy occurrence alias: ${scenario}; unrelated candidates continue across chunks`, async () => {
     const master = { ...mapping(), taskId: "alias-task", eventId: "legacy-master", projectCommentId: "master-comment", mappingRevision: 1,
       updatedAt: "2026-10-12T12:00:00Z" };
@@ -1509,6 +1509,8 @@ for (const scenario of ["safe", "identity_conflict", "transaction_conflict", "li
       updatedAt: "2026-09-09T12:00:00Z" };
     const other = { ...mapping(), taskId: "other-task", eventId: "other-event", projectCommentId: "other-comment", mappingRevision: 1 };
     const comments = [master,alias,other].map(m=>({id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)}));
+    if (scenario==="scoped_project_only") for(const c of comments)delete c.project_id;
+    const foreign={id:"foreign-profile",project_id:WORK,content:serializeMappingComment({...alias,profile:"work",projectId:WORK},WORK)};
     if (scenario==="foreign_comment") comments.push({id:"foreign",project_id:HOME,
       content:serializeMappingComment({...alias,taskId:"foreign-task"},HOME)});
     const otherTask = task({id:other.taskId});
@@ -1516,16 +1518,18 @@ for (const scenario of ["safe", "identity_conflict", "transaction_conflict", "li
     const events = new Map([[master.eventId,masterEvent],[other.eventId,event({id:other.eventId,extendedProperties:{shared:{taskId:other.taskId}}})]]);
     if (scenario==="live_occurrence") events.set(alias.eventId,event({id:alias.eventId,recurringEventId:master.eventId}));
     const state = new FakeState(master);
+    state.mutationAllowed=async()=>true;
+    const safe=["safe","scoped_project_only"].includes(scenario);
     let purges=0;
     state.purgeObsoleteLegacyOccurrenceAlias=async (current,stale)=>{
       purges++; assert.equal(current.eventId,master.eventId); assert.equal(stale.eventId,alias.eventId);
-      return scenario==="safe"?{ok:true,deletedCount:1,outcome:"deleted"}:{ok:false,deletedCount:0,outcome:scenario};
+      return safe?{ok:true,deletedCount:purges===1?1:0,outcome:purges===1?"deleted":"already_absent"}:{ok:false,deletedCount:0,outcome:scenario};
     };
     const clients=fakeClients({listedTasks:[otherTask],taskById:new Map([[otherTask.id,otherTask]]),calendarEvents:events});
     const factory=clients.factory;
     clients.factory=async profile=>{
       const pair=await factory(profile);
-      pair.todoist.listProjectComments=async()=>structuredClone(comments);
+      pair.todoist.listProjectComments=async project=>structuredClone(project===HOME?comments:scenario==="foreign_profile"&&project===WORK?[foreign]:[]);
       pair.todoist.getComment=async id=>structuredClone(comments.find(c=>c.id===id));
       pair.todoist.deleteComment=async id=>{clients.metrics.commentDeletes.push(id);comments.splice(comments.findIndex(c=>c.id===id),1);};
       return pair;
@@ -1534,16 +1538,17 @@ for (const scenario of ["safe", "identity_conflict", "transaction_conflict", "li
     const reconciler=makeReconciler({state,store,clients});
     const first=await reconciler.reconcile("home",undefined,1);
     assert.equal(first.processedCandidates,1);
-    assert.equal(first.counts.deleted_retired,scenario==="safe"?1:0);
-    assert.equal(first.counts.blocked,scenario==="safe"?0:1);
-    assert.equal(purges,["safe","identity_conflict","transaction_conflict"].includes(scenario)?1:0);
+    assert.equal(first.counts.deleted_retired,safe?1:0);
+    assert.equal(first.counts.blocked,safe?0:1);
+    assert.equal(purges,safe?2:["identity_conflict","transaction_conflict"].includes(scenario)?1:0);
     assert.equal(first.continuation.afterTaskId,master.taskId);
+    if (scenario==="foreign_comment"||scenario==="foreign_profile") assert.ok(state.audits.some(a=>a.detail.reason===(scenario==="foreign_comment"?"alias_comment_related_count_not_two":"alias_comment_foreign_claim")));
     if (scenario!=="foreign_comment") {
       const second=await reconciler.reconcile("home",first.continuation,1);
       assert.equal(second.processedCandidates,1);
       assert.equal(second.counts.baseline+second.counts.noop,1);
     }
-    assert.deepEqual(clients.metrics.commentDeletes,scenario==="safe"?["alias-comment"]:[]);
+    assert.deepEqual(clients.metrics.commentDeletes,safe?["alias-comment"]:[]);
     assert.ok(comments.some(c=>c.id==="master-comment"));
     assert.deepEqual(clients.metrics.calendarDeletes,[]);
     assert.deepEqual(clients.metrics.todoistDeletes,[]);
