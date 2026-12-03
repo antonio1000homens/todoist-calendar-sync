@@ -330,6 +330,23 @@ test("real DynamoDB Local retirement transactions", async t => {
       assert.deepEqual(await cleanup(),{ok:true,deletedCount:0,outcome:"already_absent"});
     });
 
+    await t.test("provider-only completed comment lease fences absent rows and detects competing mapping",async()=>{
+      const {profiles}=await import("../../dist/config.js");
+      const m={profile:"home",taskId:"missing-calendar-task",eventId:"missing-calendar-event",projectId:profiles.home.todoistProjectId,
+        projectCommentId:"obsolete-comment",mappingRevision:1,updatedAt:"2020-01-01T00:00:00Z"};
+      const done="2020-01-02T00:00:00Z", mapKey=key("TASK#work#"+m.taskId,"MAP");
+      const token=await state.fenceMissingCalendarCompletedComment(m,done);
+      assert.ok(token);
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,token),token);
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done),undefined);
+      await put(mapKey,{profile:"work",taskId:m.taskId,eventId:"different"});
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,token),undefined);
+      assert.ok(await get(mapKey));
+      await state.endMappingRetirement(m.taskId,token);await del(mapKey);
+      const fresh=await state.fenceMissingCalendarCompletedComment(m,done);
+      assert.ok(fresh);await state.endMappingRetirement(m.taskId,fresh);
+    });
+
     await t.test("minimal commentless orphan has a real seven-day grace and conditional retirement",async()=>{
       const m={profile:"home",taskId:"commentless-orphan-task",eventId:"commentless-orphan-event",updatedAt:old};
       const keys=[key("TASK#home#"+m.taskId,"MAP"),key("TASKOWNER#"+m.taskId,"MAP"),key("EVENT#home#"+m.eventId,"MAP")];
