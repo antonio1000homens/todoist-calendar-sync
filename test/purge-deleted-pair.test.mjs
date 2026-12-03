@@ -96,6 +96,7 @@ test("verified pair purge refuses newer or unrelated references and reports tran
 
 const legacyKey = "RECURRENCE#home#event-1";
 const legacy = { pk: legacyKey, sk: "STATE", recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TH"], updatedAt: base.updatedAt };
+const indexedLegacy = { ...legacy, lookupPk: "PROFILE#home", lookupSk: "RECURRENCE#event-1" };
 const versionKey = "VERSION#TASK#task-1";
 const verifiedInput = { profile: "home", taskId: "task-1", eventIds: ["event-1"], verifiedLegacyRecurrenceEventId: "event-1" };
 
@@ -103,6 +104,10 @@ test("verified deletion purges exact legacy recurrence and version with atomic r
   for (const [scenario, changedKey, replacement] of [
     ["unchanged"],
     ["unchanged with matching series alias"],
+    ["indexed unchanged"],
+    ["indexed lookup edit", legacyKey, { ...indexedLegacy, lookupSk: "RECURRENCE#other-event" }],
+    ["indexed lookup removal", legacyKey, legacy],
+    ["unindexed lookup added", legacyKey, indexedLegacy],
     ["recurrence edit", legacyKey, { ...legacy, recurrence: ["RRULE:FREQ=DAILY"] }],
     ["new identity on legacy row", legacyKey, { ...legacy, taskId: "new-task" }],
     ["new recurrence link", legacyKey, { ...legacy, ...base, seriesId: "event-1" }],
@@ -112,7 +117,7 @@ test("verified deletion purges exact legacy recurrence and version with atomic r
   ]) {
     await t.test(scenario, async t => {
       const version = { pk: versionKey, sk: "STATE", sourceUpdatedAt: base.updatedAt };
-      const rows = new Map([[legacyKey, legacy], [versionKey, version]]);
+      const rows = new Map([[legacyKey, scenario.startsWith("indexed") ? indexedLegacy : legacy], [versionKey, version]]);
       t.mock.method(documentClient, "send", async command => {
         if (command instanceof GetCommand) {
           assert.equal(command.input.ConsistentRead, true);
@@ -168,6 +173,12 @@ test("legacy recurrence admission requires an exact verified event key and the h
     ["explicit foreign event", { ...legacy, ...base, eventId: "new-event", seriesId: "event-1" }, verifiedInput],
     ["wrong stored series", { ...legacy, ...base, seriesId: "series-2" }, verifiedInput],
     ["invalid payload", { ...legacy, recurrence: "RRULE:FREQ=WEEKLY" }, verifiedInput],
+    ["partial lookupPk", { ...legacy, lookupPk: "PROFILE#home" }, verifiedInput],
+    ["partial lookupSk", { ...legacy, lookupSk: "RECURRENCE#event-1" }, verifiedInput],
+    ["foreign lookup profile", { ...indexedLegacy, lookupPk: "PROFILE#work" }, verifiedInput],
+    ["foreign lookup event", { ...indexedLegacy, lookupSk: "RECURRENCE#other-event" }, verifiedInput],
+    ["indexed ownership", { ...indexedLegacy, owner: "calendar" }, verifiedInput],
+    ["unexpected attribute", { ...indexedLegacy, unknown: true }, verifiedInput],
   ]) {
     await t.test(scenario, async t => {
       t.mock.method(documentClient, "send", async command => {
