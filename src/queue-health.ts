@@ -23,10 +23,19 @@ const classKey = (f: Failure) => JSON.stringify([f.profile, f.workflow, f.error]
 const delta = (a: number | null, b: number | null) => a === null || b === null ? null : a - b;
 const emptyQueue = (q: QueueSnapshot) => q.visible === 0 && q.inFlight === 0 && q.delayed === 0;
 const effectiveAge = (q: QueueSnapshot) => emptyQueue(q) ? 0 : q.oldestAgeSeconds;
+const normalizeQueue = (q: QueueSnapshot): QueueSnapshot => {
+  const gaps = new Set(q.metricGaps);
+  if (q.visible === null) gaps.add("ApproximateNumberOfMessages");
+  if (q.inFlight === null) gaps.add("ApproximateNumberOfMessagesNotVisible");
+  if (q.delayed === null) gaps.add("ApproximateNumberOfMessagesDelayed");
+  if (emptyQueue(q)) gaps.delete("ApproximateAgeOfOldestMessage");
+  else if (q.oldestAgeSeconds === null) gaps.add("ApproximateAgeOfOldestMessage");
+  return { ...q, oldestAgeSeconds: effectiveAge(q), metricGaps: [...gaps].sort() };
+};
 
 export function summarizeQueueTrend(current: QueueSnapshot[], previous?: QueueSnapshot[]) {
-  const old = new Map((previous || []).map(q => [q.name, q]));
-  return current.map(q => {
+  const old = new Map((previous || []).map(q => [q.name, normalizeQueue(q)]));
+  return current.map(normalizeQueue).map(q => {
     const p = old.get(q.name);
     return { ...q, trend: p ? { visible: delta(q.visible, p.visible), inFlight: delta(q.inFlight, p.inFlight),
       delayed: delta(q.delayed, p.delayed), oldestAgeSeconds: delta(effectiveAge(q), effectiveAge(p)) } : null };
@@ -36,7 +45,7 @@ export function summarizeQueueTrend(current: QueueSnapshot[], previous?: QueueSn
 // Compare only material queue health, never historical failure classes or raw timestamps.
 function queueIssues(queues: QueueSnapshot[], depthThreshold: number, ageThresholdSeconds: number): Map<string, number> {
   const issues = new Map<string, number>();
-  for (const q of queues) {
+  for (const q of queues.map(normalizeQueue)) {
     const dlq = q.name.endsWith("-dlq");
     const threshold = dlq ? depthThreshold : Math.max(10, depthThreshold);
     // A DLQ delivery is outstanding even if temporarily hidden or delayed.
@@ -44,10 +53,7 @@ function queueIssues(queues: QueueSnapshot[], depthThreshold: number, ageThresho
     if (count >= threshold) issues.set(q.name + ":depth", dlq ? count : Math.floor(count / threshold));
     const age = effectiveAge(q);
     if (age !== null && age >= ageThresholdSeconds) issues.set(q.name + ":age", 1 + Math.floor((age - ageThresholdSeconds) / 86400));
-    for (const gap of q.metricGaps) {
-      if (emptyQueue(q) && gap === "ApproximateAgeOfOldestMessage") continue;
-      issues.set(q.name + ":gap:" + gap, 1);
-    }
+    for (const gap of q.metricGaps) issues.set(q.name + ":gap:" + gap, 1);
   }
   return issues;
 }
@@ -84,7 +90,7 @@ export function classifyFailureRows(rows: Array<Record<string, unknown>>) {
     const error = /^[45]\d\d$/.test(status) ? "HTTP_" + status
       : safe(row["error.code"] || row["error.name"] || row.errorType, "reported_failure");
     const at = String(row.timestamp || row["@timestamp"] || "unknown");
-    const delivery = row["delivery.deliveryId"] || row["sqs.messageId"] || row.messageId;
+    const delivery = row["delivery.deliveryId"] || row.deliveryId || row["sqs.messageId"] || row.messageId;
     const id = delivery ? JSON.stringify([profile,workflow,error,delivery]) :
       String(row["@ptr"] || row.eventId || JSON.stringify([at,profile,workflow,error,row.event]));
     const duplicate = seen.has(id);
@@ -93,7 +99,7 @@ export function classifyFailureRows(rows: Array<Record<string, unknown>>) {
     const key = classKey(item);
     const found = groups.get(key);
     if (found) { if (!duplicate) found.count++; if (at < found.firstSeen) found.firstSeen = at; if (at > found.lastSeen) found.lastSeen = at; }
-    else groups.set(key, item);
+    else if (!duplicate) groups.set(key, item);
   }
   return [...groups.values()].sort((a,b) => classKey(a).localeCompare(classKey(b)));
 }
@@ -142,7 +148,7 @@ async function queryFailures(start: number, end: number, signal: AbortSignal): P
   const logGroupNames = [process.env.QUEUE_HEALTH_WORKER_LOG_GROUP, process.env.QUEUE_HEALTH_ERASURE_LOG_GROUP];
   if (logGroupNames.some(name => !name)) throw new Error("Queue health log groups are not configured");
   const query = await logs.send(new StartQueryCommand({ logGroupNames: logGroupNames as string[], startTime: start, endTime: end,
-    limit: 500, queryString: 'fields @timestamp, @ptr, event, profile, kind, delivery.profile, delivery.kind, delivery.deliveryId, sqs.messageId, error.name, error.code, error.status, errorType, providerStatus, status, messageId | filter event in ' + JSON.stringify(FAILURE_EVENTS) + ' | sort @timestamp asc | limit 500' }), { abortSignal: signal });
+    limit: 500, queryString: 'fields @timestamp, @ptr, event, profile, kind, delivery.profile, delivery.kind, delivery.deliveryId, deliveryId, sqs.messageId, error.name, error.code, error.status, errorType, providerStatus, status, messageId | filter event in ' + JSON.stringify(FAILURE_EVENTS) + ' | sort @timestamp asc | limit 500' }), { abortSignal: signal });
   if (!query.queryId) throw new Error("Logs query did not return an ID");
   for (let attempt = 0; attempt < 6; attempt++) {
     const result = await logs.send(new GetQueryResultsCommand({ queryId: query.queryId }), { abortSignal: signal });
@@ -198,11 +204,13 @@ export async function inspectQueueHealth(signal: AbortSignal = AbortSignal.timeo
   console.log(JSON.stringify({ service: "todoist-calendar-sync-health", event: "queue_health_snapshot", observedAt, region,
     queues: reportedQueues, findings, logGap, failureLogWindowHours: 24, failureMessageCorrelation: "unavailable" }));
   const actionable = shouldAlert(queues, reportedQueues, depth, age);
-  const transition = queueHealthTransition(queues, previous, logGap, old.Item?.logGap, depth, age);
+  // Legacy fingerprints ended with the log-gap flag; avoid a repeat alert on migration.
+  const previousLogGap = old.Item?.logGap ?? (old.Item?.fingerprint === undefined ? undefined : String(old.Item.fingerprint).endsWith(":true"));
+  const transition = queueHealthTransition(queues, previous, logGap, previousLogGap, depth, age);
   if (transition) {
     await postSlack("Todoist Calendar Sync queue health " + transition + " (" + region + ", " + observedAt + ").\n"
       + queues.map(q => q.name + ": " + (q.visible ?? "unknown") + " visible, " + (q.inFlight ?? "unknown") + " in flight, " + (q.delayed ?? "unknown") + " delayed; oldest " + (q.oldestAgeSeconds ?? "unknown") + "s" + (q.metricGaps.length ? "; metric gaps: " + q.metricGaps.join(", ") : "")).join("\n")
-      + "\nHistorical failure classes (rolling 24h; not evidence of current queued failures): " + (findings.slice(0,10).map(f => f.profile + "/" + f.workflow + "/" + f.error + " (" + f.count + ")").join(", ") || "none observed")
+      + (transition !== "recovered" ? "\nHistorical failure classes (rolling 24h; not evidence of current queued failures): " + (findings.slice(0,10).map(f => f.profile + "/" + f.workflow + "/" + f.error + " (" + f.count + ")").join(", ") || "none observed") : "")
       + (logGap ? "\nFailure evidence incomplete; check CloudWatch." : "")
       + (transition === "recovered" ? "\nNo queue intervention required based on current metrics." : transition === "degraded" ? "\nInspect queue metrics and worker logs." : "\nInspect monitoring log-query coverage.") + "\nHistorical log records cannot be correlated to individual currently queued messages.", signal);
   }

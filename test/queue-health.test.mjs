@@ -120,6 +120,7 @@ test("Work recovery snapshot ignores stale empty DLQ age and normal in-flight pr
   assert.equal(queueHealthTransition(empty, current, false, false), null);
   assert.equal(queueHealthFingerprint(current, []), queueHealthFingerprint(empty, []));
   assert.equal(summarizeQueueTrend(current, previous)[1].trend.oldestAgeSeconds, -32862);
+  assert.equal(summarizeQueueTrend(current, previous)[1].oldestAgeSeconds, 0);
 });
 
 test("empty queue normalizes stale, missing and partial age regardless of metric status", () => {
@@ -180,4 +181,31 @@ test("failure rows for one delivery collapse across distinct log pointers and pr
   assert.equal(findings[0].firstSeen, first["@timestamp"]);
   assert.equal(findings[0].lastSeen, retry["@timestamp"]);
   assert.equal(findings[0].messageCorrelation, "unavailable");
+});
+
+test("incomplete queue snapshots cannot masquerade as empty when gap labels are absent", () => {
+  const healthy = [queue("sync-dlq", 0, 0)];
+  for (const field of ["visible", "inFlight", "delayed", "oldestAgeSeconds"]) {
+    const incomplete = [{...queue("sync-dlq", 0, 3), inFlight: 1, [field]: null}];
+    // Keep a known outstanding message when testing age or in-flight uncertainty.
+    if (field === "inFlight") incomplete[0].visible = 1;
+    assert.equal(shouldAlert(incomplete, []), true);
+    assert.equal(queueHealthTransition(incomplete, healthy, false, false), "degraded");
+    assert.equal(queueHealthTransition(incomplete, incomplete, false, false), null);
+    assert.equal(queueHealthTransition(healthy, incomplete, false, false), "recovered");
+  }
+  const unknown = [{...queue("sync-dlq", 0, 0), inFlight: null}];
+  assert.equal(shouldAlert(unknown, []), true);
+  assert.ok(summarizeQueueTrend(unknown)[0].metricGaps.includes("ApproximateNumberOfMessagesNotVisible"));
+  const empty = [{...queue("sync-dlq", 0, 33755), metricGaps:["ApproximateAgeOfOldestMessage"]}];
+  assert.equal(shouldAlert(empty, []), false);
+  assert.deepEqual(summarizeQueueTrend(empty)[0].metricGaps, []);
+  assert.equal(summarizeQueueTrend(empty)[0].oldestAgeSeconds, 0);
+});
+
+test("top-level delivery identities also deduplicate historical failure records", () => {
+  const first = {event:"delivery_failed_for_dlq", profile:"work", kind:"calendar", deliveryId:"calendar:work:one", errorType:"ReconciliationItemError", "@ptr":"one", "@timestamp":"2026-12-03T08:00:46Z"};
+  const findings = classifyFailureRows([first, {...first, "@ptr":"two", "@timestamp":"2026-12-03T08:01:46Z"}, {...first, "@ptr":"three", deliveryId:"calendar:work:two"}]);
+  assert.equal(findings[0].count, 2);
+  assert.equal(findings[0].lastSeen, "2026-12-03T08:01:46Z");
 });
