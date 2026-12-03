@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { classifyFailureRows, queueHealthFingerprint, shouldAlert, summarizeQueueTrend, metricAge } from "../dist/queue-health.js";
+import { classifyFailureRows, queueHealthFingerprint, shouldAlert, summarizeQueueTrend, metricAge, queueAlertDecision } from "../dist/queue-health.js";
 
 const queue = (name, visible, age, observedAt = "2026-12-01T10:00:00.000Z") => ({
   name, visible, inFlight: 0, delayed: 0, oldestAgeSeconds: age, metricGaps: [], observedAt,
@@ -106,4 +106,71 @@ test("monitor failure logs never serialize raw SDK or Slack exceptions", async (
     assert.ok(line);
     assert.doesNotMatch(line, /error\.message|String\(error\)|error:|\.stack/);
   }
+});
+
+test("Work recovery incident ignores stale DLQ age and healthy in-flight activity", () => {
+  const previous = [queue("sync-source",0,25),queue("sync-dlq",2,32862),
+    queue("erasure-source",0,0),queue("erasure-dlq",0,0)];
+  const current = [{...queue("sync-source",0,3),inFlight:1},queue("sync-dlq",0,33755),
+    queue("erasure-source",0,0),queue("erasure-dlq",0,0)];
+  const trends = summarizeQueueTrend(current,previous);
+  assert.equal(trends[1].oldestAgeSeconds,0);
+  assert.equal(trends[1].trend.oldestAgeSeconds,-32862);
+  assert.equal(shouldAlert(current,trends),false);
+  assert.equal(queueAlertDecision(current,previous,true,false,false),"recovered");
+  assert.equal(queueAlertDecision(current,current,false,false,false),null);
+});
+
+test("confirmed empty overrides stale, missing or partial age, but not unknown queue depth", () => {
+  const now = Date.parse("2026-12-03T17:24:50Z");
+  assert.equal(metricAge({StatusCode:"Complete",Values:[33755],Timestamps:[new Date(now-5000)]},now,true),0);
+  assert.equal(metricAge(undefined,now,true),0);
+  assert.equal(metricAge({StatusCode:"PartialData",Values:[33755]},now,true),0);
+  const unknown = [{...queue("sync-dlq",0,33755),inFlight:null}];
+  assert.equal(shouldAlert(unknown,[]),true);
+  assert.equal(queueAlertDecision(unknown,[queue("sync-dlq",0,0)],false,false,false),"attention");
+});
+
+test("historical classes changing do not alter queue fingerprints", () => {
+  const current = [queue("sync-dlq",0,0)];
+  const history = classifyFailureRows([{event:"delivery_failed_for_dlq",profile:"work",kind:"reconcile",errorType:"ReconciliationItemError",timestamp:"2026-12-03T08:00:46Z"}]);
+  assert.equal(queueHealthFingerprint(current,[]),queueHealthFingerprint(current,history));
+  assert.equal(queueAlertDecision(current,current,false,false,false),null);
+});
+
+test("duplicate failure records for one delivery count once, distinct deliveries remain distinct", () => {
+  const base = {event:"delivery_failed_for_dlq","delivery.profile":"work","delivery.kind":"reconcile","error.name":"ReconciliationItemError","delivery.deliveryId":"d1"};
+  const findings = classifyFailureRows([
+    {...base,"@ptr":"1","@timestamp":"2026-12-03T08:00:46Z"},
+    {...base,"@ptr":"2","@timestamp":"2026-12-03T08:01:00Z"},
+    {...base,"delivery.deliveryId":"d2","@ptr":"3","@timestamp":"2026-12-03T08:02:00Z"}
+  ]);
+  assert.equal(findings[0].count,2);
+  assert.equal(findings[0].lastSeen,"2026-12-03T08:02:00Z");
+  assert.equal(findings[0].messageCorrelation,"unavailable");
+});
+
+test("alert on deterioration and full recovery, not duplicate snapshots or partial improvements", () => {
+  const healthy = [queue("sync-dlq",0,0),queue("sync-source",0,0)];
+  const two = [queue("sync-dlq",2,100),healthy[1]];
+  const three = [queue("sync-dlq",3,100),healthy[1]];
+  const backlog = [two[0],queue("sync-source",10,100)];
+  assert.equal(queueAlertDecision(two,healthy,false,false,false),"attention");
+  assert.equal(queueAlertDecision(three,two,true,false,false),"attention");
+  assert.equal(queueAlertDecision(two,three,true,false,false),null);
+  assert.equal(queueAlertDecision(two,two,true,false,false),null);
+  assert.equal(queueAlertDecision(backlog,two,true,false,false),"attention");
+  assert.equal(queueAlertDecision(healthy,two,true,false,false),"recovered");
+  assert.equal(queueAlertDecision([{...healthy[0],inFlight:1}],healthy,false,false,false),"attention");
+});
+
+test("new telemetry gaps alert separately and prevent false recovery", () => {
+  const healthy = [queue("sync-source",0,0)];
+  assert.equal(queueAlertDecision(healthy,healthy,false,true,false),"attention");
+  assert.equal(queueAlertDecision(healthy,healthy,true,true,true),null);
+  assert.equal(queueAlertDecision(healthy,healthy,true,false,true),"recovered");
+  const incomplete = [{...queue("sync-source",0,0),visible:null,oldestAgeSeconds:null}];
+  assert.equal(queueAlertDecision(incomplete,healthy,false,false,false),"attention");
+  assert.equal(queueAlertDecision(incomplete,incomplete,true,false,false),null);
+  assert.equal(queueAlertDecision(healthy,incomplete,true,false,false),"recovered");
 });
