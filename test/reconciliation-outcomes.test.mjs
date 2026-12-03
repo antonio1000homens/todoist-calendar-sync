@@ -405,3 +405,13 @@ test('current pending notification bypasses the light tick and retains prompt de
   await checkReconciliationHealth(state,manual,['home'],{},async()=>{held=true;return async()=>{held=false;};},false);
   assert.equal(preserved,1);assert.equal(queried,1);assert.equal(held,false);
 });
+
+test("explicit exclusions are reported without unresolved issues", () => {
+  const message = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
+    result: { excluded: 5, completed_retired: 2, noop: 3, blocked: 0 } }));
+  assert.match(message, /Intentionally excluded tasks: 5/);
+  assert.match(message, /Completed mappings retired: 2/);
+  assert.match(message, /Items already in sync: 3/);
+  assert.match(message, /Unresolved issues: 0/);
+  assert.doesNotMatch(message, /Blocked items|Action required/);
+});
