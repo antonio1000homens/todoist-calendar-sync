@@ -1310,39 +1310,64 @@ export class SnapshotReconciler {
     const ids=[mapping.taskId,mapping.eventId];
     const clear=async()=>{if(await state.getOrphanRetirementCandidate(profile,mapping.taskId,mapping.eventId))
       await state.clearOrphanRetirementCandidate(profile,mapping.taskId,mapping.eventId);};
+    let failureReason="legacy_orphan_evidence_unverified";
+    const fail=(reason:string)=>{failureReason=reason;return undefined;};
+    const deferred=async(reason:string):Promise<ReconcileOutcome>=>{
+      const detail={profile,taskId:mapping.taskId,eventId:mapping.eventId,reason};
+      // The blocked cause must be visible even when routine audit retention
+      // filters diagnostics. No provider content is emitted.
+      logEvent("todoist_snapshot_reconcile_commentless_orphan_deferred",detail,"reconciliation");
+      await state.audit(profile,"todoist_snapshot_reconcile_commentless_orphan_deferred",detail);
+      return "blocked";
+    };
     const verify=async():Promise<string|undefined>=>{
-      if(!await this.exactTask404(clients.todoist,mapping.taskId)
-        ||await state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return undefined;
+      if(!await this.exactTask404(clients.todoist,mapping.taskId))return fail("legacy_orphan_task_not_exactly_absent");
+      if(await state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return fail("legacy_orphan_identity_control");
       const current=await this.currentEvent(clients.calendar,mapping.eventId);
-      if(!current||!standaloneCalendarCompletionIdentity(current,mapping)||current.extendedProperties?.shared?.taskId!==mapping.taskId
-        ||current.originalStartTime)return undefined;
+      if(!current||!standaloneCalendarCompletionIdentity(current,mapping,true)||current.originalStartTime)
+        return fail("legacy_orphan_calendar_identity_conflict");
       const raw=current.start?.dateTime||(current.start?.date?`${current.start.date}T23:59:59.999Z`:undefined);
-      if(!raw||!Number.isFinite(Date.parse(raw))||Date.now()-Date.parse(raw)<COMPLETED_TASK_GRACE_MS)return undefined;
+      if(!raw||!Number.isFinite(Date.parse(raw))||Date.now()-Date.parse(raw)<COMPLETED_TASK_GRACE_MS)
+        return fail("legacy_orphan_calendar_not_historical");
+      const eventVersion=current.etag||current.updated;
+      if(!eventVersion)return fail("legacy_orphan_calendar_version_missing");
+      const shared=current.extendedProperties?.shared||{};
+      let version=eventVersion;
+      if(!shared.taskId&&!shared.syncTaskId){
+        // A title/date resemblance alone is not ownership. Only accept an
+        // untagged all-day event if both exact persisted canonical identities
+        // corroborate the three matching minimal MAP indexes.
+        if(!current.start?.date||current.start.dateTime||typeof state.commentlessOrphanCanonicalFingerprint!=="function")
+          return fail("legacy_orphan_calendar_correlation_missing");
+        const fingerprint=await state.commentlessOrphanCanonicalFingerprint(mapping,
+          normalizedText(current.summary).toLowerCase(),current.start.date);
+        if(!fingerprint)return fail("legacy_orphan_canonical_evidence_unverified");
+        version+=`|canonical:${fingerprint}`;
+      }
       for(const p of Object.keys(profiles) as Profile[]){
         const client=(await this.clients(p)).todoist;
-        if(typeof client.listProjectComments!=="function")return undefined;
+        if(typeof client.listProjectComments!=="function")return fail("legacy_orphan_project_inventory_unavailable");
         const index=buildProjectMappingIndex(await client.listProjectComments(profiles[p].todoistProjectId,true));
         if(index.parsed.some(e=>ids.some(id=>[e.payload.taskId,e.payload.eventId,e.payload.seriesId,
           e.payload.masterEventId,e.payload.activeInstanceId].includes(id)))
-          ||index.malformed.some(e=>ids.some(id=>e.comment.content?.includes(id))))return undefined;
+          ||index.malformed.some(e=>ids.some(id=>e.comment.content?.includes(id))))
+          return fail("legacy_orphan_competing_project_claim");
       }
-      return current.etag||current.updated;
+      return version;
     };
     const version=await verify();
-    if(!version){await clear();return "blocked";}
+    if(!version){await clear();return deferred(failureReason);}
     await state.recordOrphanRetirementCandidate(mapping,version);
     const candidate=await state.getOrphanRetirementCandidate(profile,mapping.taskId,mapping.eventId);
     if(!candidate||candidate.calendarVersion!==version||Date.now()-Date.parse(candidate.firstAbsentAt)<COMPLETED_TASK_GRACE_MS){
-      await state.audit(profile,"todoist_snapshot_reconcile_commentless_orphan_deferred",{taskId:mapping.taskId,
-        eventId:mapping.eventId,reason:candidate?"seven_day_absence_grace":"legacy_mapping_identity_unverified"});
-      return "blocked";
+      return deferred(candidate?"seven_day_absence_grace":"legacy_mapping_identity_unverified");
     }
     const reservation=await this.reserveMappingRetirement(mapping,{kind:"orphan",firstAbsentAt:candidate.firstAbsentAt,calendarVersion:version});
-    if(!reservation?.token)return "blocked";
+    if(!reservation?.token)return deferred("legacy_orphan_retirement_reservation_conflict");
     try {
-      if(await verify()!==version){await clear();return "blocked";}
+      if(await verify()!==version){await clear();return deferred("legacy_orphan_evidence_changed");}
       const retired=await state.retireConfirmedOrphanStandaloneMapping(mapping,candidate.firstAbsentAt,version,undefined,reservation.token);
-      if(!retired)return "blocked";
+      if(!retired)return deferred("legacy_orphan_retirement_transaction_conflict");
       await state.audit(profile,"todoist_snapshot_reconcile_orphan_mapping_retired",{taskId:mapping.taskId,eventId:mapping.eventId,
         reason:"commentless_legacy_exact_absence_after_grace"});
       return "orphan_retired";
