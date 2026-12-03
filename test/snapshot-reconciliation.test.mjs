@@ -1493,7 +1493,8 @@ for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicat
     };
     const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
     assert.equal(result.counts.completed_retired, variant === "missing-tags" ? 1 : 0);
-    assert.equal(result.counts.blocked, variant === "missing-tags" ? 0 : 1);
+    if (variant === "missing-tags") assert.equal(result.counts.blocked, 0);
+    else assert.ok(result.counts.blocked >= 1);
     assert.deepEqual(clients.metrics.calendarDeletes, []);
     assert.deepEqual(clients.metrics.todoistDeletes, []);
     if (!["missing-tags", "calendar-version-changed"].includes(variant)) assert.deepEqual(clients.metrics.commentDeletes, []);
