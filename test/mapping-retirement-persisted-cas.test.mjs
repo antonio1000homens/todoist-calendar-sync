@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GetCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 import { documentClient } from "../dist/dynamodb-capacity.js";
 import { StateRepository } from "../dist/repository.js";
 
@@ -72,3 +72,137 @@ test("conditional-only transaction cancellation defers while unexpected transact
   await assert.rejects(state.beginMappingRetirement(mapping, { kind: "series", completedAt: mapping.updatedAt }),
     { name: "ProvisionedThroughputExceededException" });
 });
+
+
+// A mocked DynamoDB success alone would not detect the production ValidationException.
+// Check the actual emitted expressions, alias bindings and value bindings before
+// allowing the synthetic reservation/transaction to succeed.
+function validateExpression(command) {
+  for (const [field, expression] of Object.entries(command)) {
+    if (!field.endsWith("Expression") || typeof expression !== "string") continue;
+    for (const alias of expression.match(/#[A-Za-z0-9_]+/g) || []) {
+      assert.ok(Object.hasOwn(command.ExpressionAttributeNames || {}, alias), `Unbound name alias: ${alias}`);
+    }
+    for (const value of expression.match(/:[A-Za-z0-9_]+/g) || []) {
+      assert.ok(Object.hasOwn(command.ExpressionAttributeValues || {}, value), `Unbound value: ${value}`);
+    }
+    const bare = expression.replace(/[#:]\w+/g, "").replace(/\bsize\s*\(/gi, "(");
+    assert.doesNotMatch(bare, /\b(token|owner|status|state|name|type|value|data|comment|result|ttl|size|key|count|timestamp|identity|project|source|mode|lock|action|role|user|date)\b/i,
+      `Reserved attribute without alias: ${expression}`);
+    if (expression.includes("#token")) {
+      assert.equal(command.ExpressionAttributeNames["#token"], "token");
+      assert.equal(typeof command.ExpressionAttributeValues[":token"], "string");
+    }
+  }
+}
+
+for (const kind of ["completed", "orphan", "series"]) {
+  test(`${kind} retirement validates generated expressions and recovers from a stale reservation`, async t => {
+    const { seriesId, masterEventId, ...standalone } = mapping;
+    const m = kind === "series" ? mapping : standalone;
+    const completedAt = "2026-09-17T08:00:00.000Z";
+    const firstAbsentAt = "2026-09-18T08:00:00.000Z";
+    const calendarVersion = "synthetic-etag";
+    const proof = { profile: m.profile, taskId: m.taskId, eventId: m.eventId, completedAt };
+    const certificate = { profile: m.profile, seriesId, masterEventId,
+      terminalEventId: m.eventId, terminalCompletedAt: completedAt };
+    const intent = kind === "orphan" ? { kind, firstAbsentAt, calendarVersion } : { kind, completedAt };
+    let reservation, candidate;
+    const transactions = [];
+    const releases = [];
+    let denyFinal = false;
+    const race = () => {
+      const error = new Error("synthetic conditional race");
+      error.name = "TransactionCanceledException";
+      error.CancellationReasons = [{ Code: "ConditionalCheckFailed" }];
+      return error;
+    };
+    t.mock.method(documentClient, "send", async command => {
+      const input = command.input;
+      if (command instanceof GetCommand) {
+        const index = keys.findIndex(key => key.pk === input.Key.pk && key.sk === input.Key.sk);
+        if (index >= 0) return { Item: { ...m, updatedAt: rows[index].updatedAt } };
+        if (input.Key.pk.startsWith("MAPPING_RETIREMENT#")) return { Item: reservation };
+        if (input.Key.pk.startsWith("ORPHAN_RETIRE#")) return { Item: candidate };
+        if (kind === "completed" && input.Key.pk.startsWith("COMPLETED_")) return { Item: proof };
+        return {};
+      }
+      if (command instanceof PutCommand) {
+        validateExpression(input);
+        assert.ok(input.Item.pk.startsWith("ORPHAN_RETIRE#"));
+        candidate = input.Item;
+        return {};
+      }
+      if (command instanceof DeleteCommand) {
+        validateExpression(input);
+        assert.equal(input.ConditionExpression, "#token = :token");
+        releases.push(input);
+        if (reservation?.token !== input.ExpressionAttributeValues[":token"]) {
+          const error = new Error("not the reservation owner");
+          error.name = "ConditionalCheckFailedException";
+          throw error;
+        }
+        reservation = undefined;
+        return {};
+      }
+      if (command instanceof TransactWriteCommand) {
+        for (const operation of input.TransactItems) validateExpression(Object.values(operation)[0]);
+        transactions.push(input.TransactItems);
+        const put = input.TransactItems.find(item => item.Put?.Item.pk.startsWith("MAPPING_RETIREMENT#"))?.Put;
+        if (put) {
+          assert.equal(put.ConditionExpression, "attribute_not_exists(pk) OR leaseUntilMs < :now");
+          if (reservation && reservation.leaseUntilMs >= put.ExpressionAttributeValues[":now"]) throw race();
+          reservation = put.Item;
+          return {};
+        }
+        const release = input.TransactItems.find(item => item.Delete?.Key.pk.startsWith("MAPPING_RETIREMENT#"))?.Delete;
+        assert.ok(release);
+        assert.match(release.ConditionExpression, /^#token = :token AND profile = :profile AND eventId = :event/);
+        assert.equal(release.ExpressionAttributeNames["#token"], "token");
+        assert.equal(release.ExpressionAttributeValues[":token"], reservation.token);
+        if (denyFinal) throw race();
+        reservation = undefined;
+        return {};
+      }
+      throw new Error(`Unexpected command ${command.constructor.name}`);
+    });
+
+    if (kind === "orphan") await state.recordOrphanRetirementCandidate(m, calendarVersion, firstAbsentAt);
+    const finish = token => kind === "completed"
+      ? state.retireVerifiedCompletedStandaloneMapping(m, completedAt, undefined, token)
+      : kind === "orphan"
+        ? state.retireConfirmedOrphanStandaloneMapping(m, firstAbsentAt, calendarVersion, undefined, token)
+        : state.retireVerifiedCompletedSeriesMapping({ mapping: m, completedAt, projections: [], certificate, reservationToken: token });
+
+    const oldToken = await state.beginMappingRetirement(m, intent);
+    assert.equal(typeof oldToken, "string");
+    assert.equal(await state.beginMappingRetirement(m, intent), undefined, "live reservation cannot be stolen");
+    // Simulate an interrupted invocation whose reservation remains after the
+    // lease expires, including before DynamoDB's asynchronous TTL deletion.
+    reservation = { ...reservation, leaseUntilMs: Date.now() - 1 };
+    const retryToken = await state.beginMappingRetirement(m, intent);
+    assert.equal(typeof retryToken, "string");
+    assert.notEqual(retryToken, oldToken);
+    await state.endMappingRetirement(m.taskId, oldToken);
+    assert.equal(reservation.token, retryToken, "stale cleanup cannot delete the new fence");
+    const before = transactions.length;
+    assert.equal(await finish(oldToken), false, "stale owner cannot retire");
+    assert.equal(transactions.length, before);
+    denyFinal = true;
+    assert.equal(await finish(retryToken), false, "conditional final failure is a safe deferral");
+    await state.endMappingRetirement(m.taskId, retryToken);
+    assert.equal(reservation, undefined);
+    const finalToken = await state.beginMappingRetirement(m, intent);
+    assert.equal(typeof finalToken, "string");
+    denyFinal = false;
+    assert.equal(await finish(finalToken), true);
+    const final = transactions.at(-1);
+    const mappingDeletes = final.filter(item => keys.some(key => key.pk === item.Delete?.Key.pk && key.sk === item.Delete?.Key.sk));
+    assert.equal(mappingDeletes.length, 3);
+    assert.deepEqual(mappingDeletes.map(item => item.Delete.ExpressionAttributeValues[":updated"]), rows.map(row => row.updatedAt));
+    await state.endMappingRetirement(m.taskId, finalToken); // already removed atomically
+    assert.equal(reservation, undefined);
+    assert.equal(await finish(finalToken), false, "completed reservation cannot be replayed");
+    assert.equal(releases.length, 3);
+  });
+}

@@ -2648,7 +2648,8 @@ export class StateRepository {
 
   async endMappingRetirement(taskId: string, token: string): Promise<void> {
     try { await client.send(new DeleteCommand({ TableName: this.ensureTable(),
-      Key: key(`MAPPING_RETIREMENT#${taskId}`), ConditionExpression: "token = :token",
+      Key: key(`MAPPING_RETIREMENT#${taskId}`), ConditionExpression: "#token = :token",
+      ExpressionAttributeNames: { "#token": "token" },
       ExpressionAttributeValues: { ":token": token } })); }
     catch (error) { if (!conditionalFailure(error)) throw error; }
   }
@@ -2868,7 +2869,8 @@ export class StateRepository {
         ConditionExpression: "attribute_not_exists(pk)" } })),
       ...(reservationToken ? [
         { Delete: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
-          ConditionExpression: "token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+          ConditionExpression: "#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+          ExpressionAttributeNames: { "#token": "token" },
           ExpressionAttributeValues: { ":token": reservationToken, ":profile": mapping.profile,
             ":event": mapping.eventId, ":updated": mapping.updatedAt } } },
       ] : []),
@@ -3009,8 +3011,9 @@ export class StateRepository {
         ConditionExpression: "attribute_not_exists(pk)" } })),
       ...(reservationToken ? [
         { Delete: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
-          ConditionExpression: "token = :token AND profile = :profile AND eventId = :event AND mappingIdentity = :identity"
+          ConditionExpression: "#token = :token AND profile = :profile AND eventId = :event AND mappingIdentity = :identity"
             + " AND firstAbsentAt = :firstAbsent AND calendarVersion = :calendarVersion",
+          ExpressionAttributeNames: { "#token": "token" },
           ExpressionAttributeValues: { ":token": reservationToken, ":profile": mapping.profile,
             ":event": mapping.eventId, ":identity": mappingIdentity,
             ":firstAbsent": firstAbsentAt, ":calendarVersion": calendarVersion } } },
@@ -3185,7 +3188,8 @@ export class StateRepository {
       ...(persistedBaseline ? { ExpressionAttributeValues: { ":baseline": persistedBaseline.updatedAt } } : {}) } });
     if (input.reservationToken) tx.push({ Delete: { TableName: table,
       Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
-      ConditionExpression: "token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+      ConditionExpression: "#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+      ExpressionAttributeNames: { "#token": "token" },
       ExpressionAttributeValues: { ":token": input.reservationToken, ":profile": mapping.profile,
         ":event": mapping.eventId, ":updated": mapping.updatedAt } } });
     if (tx.length > 100) return false;
