@@ -121,7 +121,26 @@ jobs:
 
       - name: Build and test
         if: steps.verify.outputs.reusable != 'true' && steps.select.outputs.full == 'true'
-        run: npm test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test
+          npm run check:capacity
+          docker run --detach --name retirement-dynamodb-local --publish 127.0.0.1:8000:8000 amazon/dynamodb-local:2.6.1 -jar DynamoDBLocal.jar -inMemory -sharedDb
+          trap 'docker rm -f retirement-dynamodb-local >/dev/null 2>&1 || true' EXIT
+          ready=false
+          for attempt in {1..30}; do
+            if curl --silent --output /dev/null --connect-timeout 1 http://127.0.0.1:8000; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs retirement-dynamodb-local
+            exit 1
+          fi
+          DYNAMODB_LOCAL_TEST=1 node --import ./test/setup-env.mjs --test test/integration/mapping-retirement-dynamodb-local.mjs
 
       - name: Build and run changed tests
         if: steps.verify.outputs.reusable != 'true' && steps.select.outputs.unit == 'true' && steps.select.outputs.full != 'true'
