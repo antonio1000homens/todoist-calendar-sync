@@ -114,6 +114,21 @@ export interface SnapshotReconciliationResult {
   recurrence?: RecurrenceReconciliationSummary;
 }
 
+// Do not require obsolete Calendar tags when independently retained proof
+// and a unique current project mapping establish the same standalone pair.
+function standaloneCalendarCompletionIdentity(event: CalendarEvent | undefined, mapping: Mapping,
+  allowUntagged = false): boolean {
+  if (!event || event.id !== mapping.eventId || event.status !== "confirmed"
+    || event.recurringEventId || event.recurrence?.length) return false;
+  const shared = event.extendedProperties?.shared || {};
+  const ids = [shared.taskId, shared.syncTaskId].filter(Boolean);
+  return ids.every(id => id === mapping.taskId)
+    && (!shared.syncProfile || shared.syncProfile === mapping.profile)
+    && (!shared.syncCalendarId || shared.syncCalendarId === profiles[mapping.profile].calendarId)
+    && !shared.syncSeriesId && !shared.syncMasterEventId && !shared.syncActiveInstanceId
+    && !shared.syncHistoryTaskId && !shared.syncHistoryMasterId && !shared.syncHistorySuccessorId
+    && (ids.length > 0 || allowUntagged);
+}
 const DEFAULT_RECONCILIATION_CANDIDATE_LIMIT = 20;
 const tableName = process.env.STATE_TABLE_NAME || "";
 
@@ -1119,7 +1134,7 @@ export class SnapshotReconciler {
 
     // The mapping row retains the comment ID until the state transaction
     // commits, allowing a retry if Todoist accepted deletion first.
-    let comment;
+    let comment: Awaited<ReturnType<Todoist["getComment"]>> | undefined;
     try { comment = await clients.todoist.getComment(mapping.projectCommentId); }
     catch (error) {
       if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
@@ -1133,20 +1148,38 @@ export class SnapshotReconciler {
           || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
           || parsed.payload.updatedAt !== mapping.updatedAt) return false;
     }
-    const verifyLivePair = async () => {
+    let untaggedVersion: string | undefined;
+    const verifyLivePair = async (allowNewUntagged = false) => {
       const [freshTask, freshEvent] = await Promise.all([
         this.currentTask(clients.todoist, mapping.taskId),
         this.currentEvent(clients.calendar, mapping.eventId),
       ]);
+      if (!standaloneCalendarCompletionIdentity(freshEvent, mapping)) {
+        if (!standaloneCalendarCompletionIdentity(freshEvent, mapping, true)) return false;
+        const version = freshEvent?.etag || freshEvent?.updated;
+        if (!version) return false;
+        if (!untaggedVersion) {
+          if (!allowNewUntagged || !comment || comment.is_deleted === true
+            || typeof clients.todoist.listProjectComments !== "function") return false;
+          const index = buildProjectMappingIndex(await clients.todoist.listProjectComments(expectedProjectId, true));
+          const related = index.parsed.filter(entry => entry.payload.taskId === mapping.taskId
+            || entry.payload.eventId === mapping.eventId);
+          if (related.length !== 1 || related[0].comment.id !== mapping.projectCommentId
+            || related[0].payload.taskId !== mapping.taskId || related[0].payload.eventId !== mapping.eventId
+            || related[0].payload.profile !== profile || related[0].payload.projectId !== expectedProjectId
+            || index.malformed.some(entry => [mapping.taskId, mapping.eventId].some(id => entry.comment.content?.includes(id)))) return false;
+          untaggedVersion = version;
+        }
+        if (untaggedVersion !== version) return false;
+      } else if (untaggedVersion && untaggedVersion !== (freshEvent?.etag || freshEvent?.updated)) return false;
       return Boolean((!freshTask || freshTask.id === mapping.taskId && freshTask.is_completed === true
         && !freshTask.is_deleted && freshTask.due?.is_recurring !== true
         && typeof freshTask.completed_at === "string" && Number.isFinite(Date.parse(freshTask.completed_at))
         && Date.now() - Date.parse(freshTask.completed_at) >= COMPLETED_TASK_GRACE_MS
         && freshTask.project_id === expectedProjectId)
-        && freshEvent?.id === mapping.eventId && freshEvent.status === "confirmed"
-        && freshEvent.extendedProperties?.shared?.taskId === mapping.taskId);
+        && standaloneCalendarCompletionIdentity(freshEvent, mapping, Boolean(untaggedVersion)));
     };
-    if (!await verifyLivePair()) return false;
+    if (!await verifyLivePair(true)) return false;
     const reservation = await this.reserveMappingRetirement(mapping, { kind: "completed", completedAt });
     if (!reservation) return false;
     try {
@@ -1600,8 +1633,13 @@ export class SnapshotReconciler {
         && task.due?.is_recurring !== true && Number.isFinite(completedAtMs)
         && completedAtMs <= Date.now() && task.project_id === expectedProjectId
         && (!mapping.projectId || mapping.projectId === expectedProjectId)
-        && mapping.profile === profile && event?.id === mapping.eventId && event.status === "confirmed"
-        && event.extendedProperties?.shared?.taskId === mapping.taskId);
+        && mapping.profile === profile
+        && standaloneCalendarCompletionIdentity(event, mapping, Boolean(retained
+          && retained.profile === profile && retained.taskId === mapping.taskId && retained.eventId === mapping.eventId
+          && !retained.reopenedAt && !retained.seriesId && !retained.masterEventId && !retained.recurrenceOwner
+          && retained.originalStart === undefined && retained.terminalVerified === undefined
+          && Number.isFinite(Date.parse(retained.completedAt))
+          && Date.now() - Date.parse(retained.completedAt) >= COMPLETED_TASK_GRACE_MS)));
       if (!verifiedCompletion) {
         if (task?.is_completed === false && typeof task.completed_at === "string"
           && !mapping.seriesId && !mapping.masterEventId && !mapping.recurrenceId) {
@@ -1611,6 +1649,13 @@ export class SnapshotReconciler {
         await this.state.audit(profile, "todoist_snapshot_reconcile_completion_evidence_deferred", {
           taskId: mapping.taskId, eventId: mapping.eventId,
           reason: "completion_not_explicit_terminal_nonrecurring_or_exact_pair_mismatch",
+          checks: { completed: task?.is_completed === true, deleted: Boolean(task?.is_deleted),
+            recurring: task?.due?.is_recurring === true, validCompletionAge: Number.isFinite(completedAtMs) && completedAtMs <= Date.now(),
+            projectMatches: task?.project_id === expectedProjectId, mappingProfileMatches: mapping.profile === profile,
+            calendarConfirmed: event?.id === mapping.eventId && event.status === "confirmed",
+            calendarIdentityMatches: standaloneCalendarCompletionIdentity(event, mapping),
+            calendarIdentityCompatible: standaloneCalendarCompletionIdentity(event, mapping, true),
+            retainedEvidencePresent: Boolean(retained) },
         });
         return "blocked";
       }

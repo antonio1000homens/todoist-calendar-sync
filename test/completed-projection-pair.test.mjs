@@ -192,14 +192,15 @@ test("verified standalone retirement conditionally clears only its exact indexes
   const completedAt = "2026-09-02T00:00:00.000Z";
   const reservationToken = "synthetic-reservation";
   const persistedSnapshot = JSON.stringify({ eventUpdatedAt: "2026-09-01T00:01:00.000Z",
-    taskUpdatedAt: "2026-09-01T00:02:00.000Z", ownerUpdatedAt: "2026-09-01T00:03:00.000Z" });
+    taskUpdatedAt: "2026-09-01T00:02:00.000Z", ownerUpdatedAt: "2026-09-01T00:03:00.000Z",
+    completedRows: ["2026-09-01T00:01:00.000Z", "2026-09-01T00:02:00.000Z", "2026-09-01T00:03:00.000Z"].map(updatedAt => ({ ...mapping, updatedAt })) });
   let transaction;
   t.mock.method(documentClient, "send", async command => {
     if (command instanceof TransactWriteCommand) transaction = command.input.TransactItems;
     if (command instanceof GetCommand && command.input.Key.pk === "MAPPING_RETIREMENT#synthetic-task")
       return { Item: { token: reservationToken, profile: mapping.profile, taskId: mapping.taskId,
         eventId: mapping.eventId, projectId: mapping.projectId, projectCommentId: mapping.projectCommentId,
-        mappingRevision: mapping.mappingRevision, persistedSnapshot } };
+        mappingRevision: mapping.mappingRevision, kind: "completed", persistedSnapshot } };
     if (command instanceof GetCommand && command.input.Key.pk.startsWith("COMPLETED_EVENT#"))
       return { Item: { profile: mapping.profile, taskId: mapping.taskId, eventId: mapping.eventId, completedAt } };
     return {};
@@ -212,7 +213,8 @@ test("verified standalone retirement conditionally clears only its exact indexes
   const mapDeletes = deletes.filter(item => item.Delete.Key.sk === "MAP");
   for (const item of mapDeletes) {
     assert.match(item.Delete.ConditionExpression, /updatedAt = :updated/);
-    assert.match(item.Delete.ConditionExpression, /attribute_not_exists\(seriesId\)/);
+    const alias = Object.keys(item.Delete.ExpressionAttributeNames).find(key => item.Delete.ExpressionAttributeNames[key] === "seriesId");
+    assert.ok(item.Delete.ConditionExpression.includes(`attribute_not_exists(${alias})`));
   }
   assert.deepEqual(mapDeletes.map(item => item.Delete.ExpressionAttributeValues[":updated"]),
     ["2026-09-01T00:01:00.000Z", "2026-09-01T00:02:00.000Z", "2026-09-01T00:03:00.000Z"]);
