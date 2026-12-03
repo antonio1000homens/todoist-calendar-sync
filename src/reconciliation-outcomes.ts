@@ -11,6 +11,8 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
     ["noop", "Items already in sync"],
     ["excluded", "Intentionally excluded tasks"],
     ["completed_retired", "Completed mappings retired"],
+    ["orphan_grace_pending", "Awaiting automatic orphan retirement (grace period)"],
+    ["orphan_retired", "Orphan mappings retired"],
     ["calendar_imported", "Calendar items imported"],
     ["created", "Items created"],
     ["todoist_to_calendar", "Changes sent to Calendar"],
