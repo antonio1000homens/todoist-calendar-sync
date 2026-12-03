@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { classifyFailureRows, queueHealthFingerprint, shouldAlert, summarizeQueueTrend, metricAge } from "../dist/queue-health.js";
+import { classifyFailureRows, queueHealthFingerprint, shouldAlert, summarizeQueueTrend, metricAge, queueHealthTransition } from "../dist/queue-health.js";
 
 const queue = (name, visible, age, observedAt = "2026-12-01T10:00:00.000Z") => ({
   name, visible, inFlight: 0, delayed: 0, oldestAgeSeconds: age, metricGaps: [], observedAt,
@@ -106,4 +106,78 @@ test("monitor failure logs never serialize raw SDK or Slack exceptions", async (
     assert.ok(line);
     assert.doesNotMatch(line, /error\.message|String\(error\)|error:|\.stack/);
   }
+});
+
+
+test("Work recovery snapshot ignores stale empty DLQ age and normal in-flight processing", () => {
+  const previous = [queue("sync-source", 0, 25), queue("sync-dlq", 2, 32862),
+    queue("erasure-source", 0, 0), queue("erasure-dlq", 0, 0)];
+  const current = [{...queue("sync-source", 0, 3), inFlight: 1}, queue("sync-dlq", 0, 33755),
+    queue("erasure-source", 0, 0), queue("erasure-dlq", 0, 0)];
+  assert.equal(shouldAlert(current, summarizeQueueTrend(current, previous)), false);
+  assert.equal(queueHealthTransition(current, previous, false, false), "recovered");
+  const empty = current.map(q => ({...q, inFlight: 0, oldestAgeSeconds: 0}));
+  assert.equal(queueHealthTransition(empty, current, false, false), null);
+  assert.equal(queueHealthFingerprint(current, []), queueHealthFingerprint(empty, []));
+  assert.equal(summarizeQueueTrend(current, previous)[1].trend.oldestAgeSeconds, -32862);
+});
+
+test("empty queue normalizes stale, missing and partial age regardless of metric status", () => {
+  const now = Date.parse("2026-12-03T17:24:50Z");
+  assert.equal(metricAge({StatusCode:"Complete", Values:[33755], Timestamps:[new Date(now-300000)]}, now, true), 0);
+  assert.equal(metricAge(undefined, now, true), 0);
+  assert.equal(metricAge({StatusCode:"PartialData", Values:[33755]}, now, true), 0);
+  assert.equal(metricAge(undefined, now, false), null);
+  const unknown = {...queue("sync-dlq", null, 33755), metricGaps:["ApproximateNumberOfMessages"]};
+  assert.equal(shouldAlert([unknown], summarizeQueueTrend([unknown])), true);
+});
+
+test("historical error classes do not alter queue fingerprint or trigger alerts", () => {
+  const current = [queue("sync-dlq", 0, 0)];
+  const historical = classifyFailureRows([{event:"delivery_failed_for_dlq", profile:"work", kind:"reconcile", errorType:"ReconciliationItemError", timestamp:"2026-12-03T08:00:46Z"}]);
+  assert.equal(historical.length, 1);
+  assert.equal(queueHealthFingerprint(current, historical), queueHealthFingerprint(current, []));
+  assert.equal(queueHealthTransition(current, current, false, false), null);
+});
+
+test("degradation alerts on threshold breaches or worsening, not partial recovery or duplicates", () => {
+  const healthy = [queue("sync-dlq", 0, 0)];
+  const two = [queue("sync-dlq", 2, 20)];
+  const three = [queue("sync-dlq", 3, 20)];
+  assert.equal(queueHealthTransition(two, healthy, false, false), "degraded");
+  assert.equal(queueHealthTransition(three, two, false, false), "degraded");
+  assert.equal(queueHealthTransition(two, three, false, false), null);
+  assert.equal(queueHealthTransition(two, two, false, false), null);
+  assert.equal(queueHealthTransition(healthy, two, false, false), "recovered");
+  assert.equal(queueHealthTransition(healthy, healthy, false, false), null);
+  const source = [queue("sync-source", 10, 5)];
+  assert.equal(queueHealthTransition(source, [queue("sync-source", 9, 5)], false, false), "degraded");
+  const stuck = [{...queue("sync-source", 0, 3600), inFlight: 1}];
+  assert.equal(queueHealthTransition(stuck, [{...stuck[0], oldestAgeSeconds: 3}], false, false), "degraded");
+  const hiddenDlq = [{...queue("sync-dlq", 0, 10), inFlight: 1}];
+  assert.equal(queueHealthTransition(hiddenDlq, healthy, false, false), "degraded");
+  const delayedDlq = [{...queue("sync-dlq", 0, 10), delayed: 1}];
+  assert.equal(queueHealthTransition(delayedDlq, healthy, false, false), "degraded");
+});
+
+test("monitoring gaps remain actionable and log gaps are separately labelled", () => {
+  const healthy = [queue("sync-dlq", 0, 0)];
+  const unknown = [{...queue("sync-dlq", null, null), metricGaps:["ApproximateNumberOfMessages","ApproximateAgeOfOldestMessage"]}];
+  assert.equal(queueHealthTransition(unknown, healthy, false, false), "degraded");
+  assert.equal(queueHealthTransition(unknown, unknown, false, false), null);
+  assert.equal(queueHealthTransition(healthy, unknown, false, false), "recovered");
+  assert.equal(queueHealthTransition(healthy, healthy, true, false), "log evidence incomplete");
+  assert.equal(queueHealthTransition(healthy, healthy, true, true), null);
+  assert.equal(queueHealthTransition(healthy, healthy, false, true), null);
+  assert.equal(queueHealthTransition(healthy, undefined, false, undefined), null);
+});
+
+test("failure rows for one delivery collapse across distinct log pointers and preserve timestamps", () => {
+  const first = {event:"delivery_failed_for_dlq", "delivery.profile":"work", "delivery.kind":"reconcile", "delivery.deliveryId":"reconcile:work:one", "error.name":"ReconciliationItemError", "@ptr":"one", "@timestamp":"2026-12-03T08:00:46Z"};
+  const retry = {...first, "@ptr":"two", "@timestamp":"2026-12-03T08:01:46Z"};
+  const findings = classifyFailureRows([first, retry, {...first, "@ptr":"three", "delivery.deliveryId":"reconcile:work:two"}]);
+  assert.equal(findings[0].count, 2);
+  assert.equal(findings[0].firstSeen, first["@timestamp"]);
+  assert.equal(findings[0].lastSeen, retry["@timestamp"]);
+  assert.equal(findings[0].messageCorrelation, "unavailable");
 });
