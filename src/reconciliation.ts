@@ -1112,6 +1112,70 @@ export class SnapshotReconciler {
     await review.saveDeletionSweepCursor(profile, includeHistory, cursor);
   }
 
+  /** Only the exact project comment is obsolete. Require positive terminal
+   * task evidence on every read; a missing task is not completion proof. */
+  private async retireMissingCalendarCompletedComment(profile:Profile,mapping:Mapping,task:TodoistTask,clients:ClientPair):Promise<boolean>{
+    const projectId=profiles[profile].todoistProjectId, completedAt=task.completed_at;
+    const terminal=(value:TodoistTask|undefined)=>Boolean(value && value.id===mapping.taskId
+      && value.project_id===projectId && value.is_completed===true && !value.is_deleted
+      && value.due?.is_recurring!==true && typeof value.completed_at==="string"
+      && value.completed_at===completedAt && Date.now()-Date.parse(value.completed_at)>=COMPLETED_TASK_GRACE_MS);
+    if (!terminal(task)||!completedAt||mapping.profile!==profile||mapping.projectId!==projectId
+      || !mapping.projectCommentId||!mapping.mappingRevision||mapping.calendarId&&mapping.calendarId!==profiles[profile].calendarId
+      || mapping.seriesId||mapping.masterEventId||mapping.activeInstanceId||mapping.recurrenceId||mapping.recurrenceOwner
+      || mapping.originalStart||mapping.activeEffectiveStart||mapping.calendarProgressVersion||mapping.completedThroughOriginalStart
+      || mapping.todoistPhaseBVersion|| !this.state.fenceMissingCalendarCompletedComment) return false;
+    if (!Number.isFinite(Date.parse(mapping.updatedAt))||Date.parse(mapping.updatedAt)>Date.parse(completedAt)
+      || mapping.syncBaseline && Date.parse(mapping.syncBaseline.updatedAt)>Date.parse(completedAt)) return false;
+    const ids=[mapping.taskId,mapping.eventId];
+    const inventory=async()=>{
+      let exact:Awaited<ReturnType<Todoist["getComment"]>>|undefined;
+      for(const p of Object.keys(profiles) as Profile[]){
+        const todoist=(await this.clients(p)).todoist;
+        if(typeof todoist.listProjectComments!=="function")return undefined;
+        const index=buildProjectMappingIndex(await todoist.listProjectComments(profiles[p].todoistProjectId,true));
+        if(index.malformed.some(e=>ids.some(id=>e.comment.content?.includes(id))))return undefined;
+        const related=index.parsed.filter(e=>ids.some(id=>[e.payload.taskId,e.payload.eventId,e.payload.seriesId,
+          e.payload.masterEventId,e.payload.activeInstanceId].includes(id)));
+        if(p!==profile){if(related.length)return undefined;continue;}
+        if(related.length!==1)return undefined;
+        const {payload,comment}=related[0];
+        if(comment.id!==mapping.projectCommentId||comment.project_id!==projectId||comment.task_id||comment.is_deleted
+          ||payload.profile!==profile||payload.projectId!==projectId||payload.taskId!==mapping.taskId||payload.eventId!==mapping.eventId
+          ||payload.mappingRevision!==mapping.mappingRevision||payload.updatedAt!==mapping.updatedAt
+          ||payload.calendarId&&payload.calendarId!==profiles[profile].calendarId
+          ||payload.seriesId||payload.masterEventId||payload.activeInstanceId||payload.recurrenceOwner||payload.originalStart
+          ||payload.activeEffectiveStart||payload.calendarProgressVersion||payload.completedThroughOriginalStart
+          ||payload.calendarNativeRecurring||payload.todoistPhaseBVersion)return undefined;
+        exact=comment;
+      }
+      return exact;
+    };
+    const live=async()=>{
+      if(!terminal(await this.currentTask(clients.todoist,mapping.taskId)))return false;
+      try {await clients.calendar.getEvent(mapping.eventId);return false;}
+      catch(error){if(Number((error as {status?:number}).status)===404)return true;
+        if(Number((error as {status?:number}).status)===410)return false;throw error;}
+    };
+    const first=await inventory();
+    if(!first||!await live()||!await this.state.mutationAllowed(profile)
+      ||await this.state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return false;
+    const token=await this.state.fenceMissingCalendarCompletedComment(mapping,completedAt);
+    if(!token)return false;
+    try {
+      const fresh=await inventory();
+      if(!fresh||fresh.content!==first.content||!await live())return false;
+      const direct=await clients.todoist.getComment(mapping.projectCommentId);
+      if(direct.id!==fresh.id||direct.project_id!==projectId||direct.task_id||direct.is_deleted||direct.content!==fresh.content
+        ||!await this.state.mutationAllowed(profile)
+        ||!await this.state.fenceMissingCalendarCompletedComment(mapping,completedAt,token))return false;
+      await clients.todoist.deleteComment(fresh.id);
+      const remaining=await clients.todoist.listProjectComments(projectId,true);
+      if(remaining.some(c=>c.id===fresh.id&&!c.is_deleted))return false;
+      return true;
+    }finally{await this.state.endMappingRetirement(mapping.taskId,token);}
+  }
+
   private async retireCompletedStandaloneCandidate(
     profile: Profile, mapping: Mapping, completedAt: string, clients: ClientPair,
   ): Promise<boolean> {
@@ -1751,6 +1815,12 @@ export class SnapshotReconciler {
           && retained.originalStart === undefined && retained.terminalVerified === undefined
           && Number.isFinite(Date.parse(retained.completedAt))
           && Date.now() - Date.parse(retained.completedAt) >= COMPLETED_TASK_GRACE_MS)));
+      if (!verifiedCompletion && task && !event && !retained
+        && await this.retireMissingCalendarCompletedComment(profile,mapping,task,clients)) {
+        await this.state.audit(profile,"todoist_snapshot_reconcile_completed_mapping_retired",{
+          taskId:mapping.taskId,eventId:mapping.eventId,reason:"positive_terminal_task_exact_calendar_404_obsolete_comment"});
+        return "completed_retired";
+      }
       if (!verifiedCompletion) {
         if (task?.is_completed === false && typeof task.completed_at === "string"
           && !mapping.seriesId && !mapping.masterEventId && !mapping.recurrenceId) {
