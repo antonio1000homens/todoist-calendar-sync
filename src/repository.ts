@@ -238,13 +238,13 @@ function observedRetirementRow(row: Record<string, unknown>): Record<string, unk
 }
 function observedRetirementCondition(row: Record<string, unknown> | null) {
   if (!row) return { ConditionExpression: "attribute_not_exists(pk)" };
-  const fields = [...retirementIdentityFields, "updatedAt"];
+  const fields = retirementIdentityFields;
   return {
     ConditionExpression: fields.map((field, index) => Object.hasOwn(row, field)
-      ? `#observed${index} = :observed${index}` : `attribute_not_exists(#observed${index})`).join(" AND "),
+      ? `#observed${index} = :observed${index}` : `attribute_not_exists(#observed${index})`).concat("updatedAt = :updated").join(" AND "),
     ExpressionAttributeNames: Object.fromEntries(fields.map((field,index) => [`#observed${index}`,field])),
-    ExpressionAttributeValues: Object.fromEntries(fields.flatMap((field,index) =>
-      Object.hasOwn(row,field) ? [[`:observed${index}`,row[field]]] : [])),
+    ExpressionAttributeValues: { ...Object.fromEntries(fields.flatMap((field,index) =>
+      Object.hasOwn(row,field) ? [[`:observed${index}`,row[field]]] : [])), ":updated": row.updatedAt },
   };
 }
 const standaloneGraceMs = 7 * 24 * 60 * 60_000;
