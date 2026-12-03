@@ -1134,7 +1134,7 @@ export class SnapshotReconciler {
 
     // The mapping row retains the comment ID until the state transaction
     // commits, allowing a retry if Todoist accepted deletion first.
-    let comment;
+    let comment: Awaited<ReturnType<Todoist["getComment"]>> | undefined;
     try { comment = await clients.todoist.getComment(mapping.projectCommentId); }
     catch (error) {
       if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
