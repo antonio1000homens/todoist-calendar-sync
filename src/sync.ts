@@ -5422,7 +5422,12 @@ export class Synchronizer {
           retainedEventIds: retained.map((projection) => projection.eventId),
         });
       }
-      const retained = completedCalendarProjection(mapping, delivery.receivedAt);
+      // Standalone completion age comes from Todoist when available, not
+      // the webhook's delivery latency. Receipt time is a conservative fallback.
+      const completedAt = !mapping.seriesId && !mapping.masterEventId && !mapping.recurrenceOwner
+        && typeof task.completed_at === "string" && Number.isFinite(Date.parse(task.completed_at))
+        && Date.parse(task.completed_at) <= Date.now() ? task.completed_at : delivery.receivedAt;
+      const retained = completedCalendarProjection(mapping, completedAt);
       await this.putCompletedProjection(retained);
       // The active mapping remains addressable during the seven-day grace.
       // The scheduled worker, not the completion webhook, retires it once
