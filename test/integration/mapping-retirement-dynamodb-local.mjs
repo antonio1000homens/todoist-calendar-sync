@@ -329,6 +329,28 @@ test("real DynamoDB Local retirement transactions", async t => {
       assert.equal(await get(masterKey),undefined);assert.ok(await get(versionKey));
       assert.deepEqual(await cleanup(),{ok:true,deletedCount:0,outcome:"already_absent"});
     });
+
+    await t.test("minimal commentless orphan has a real seven-day grace and conditional retirement",async()=>{
+      const m={profile:"home",taskId:"commentless-orphan-task",eventId:"commentless-orphan-event",updatedAt:old};
+      const keys=[key("TASK#home#"+m.taskId,"MAP"),key("TASKOWNER#"+m.taskId,"MAP"),key("EVENT#home#"+m.eventId,"MAP")];
+      for(const k of keys)await put(k,m);
+      const calendarVersion="stable-v1";
+      await state.recordOrphanRetirementCandidate(m,calendarVersion,old);
+      const candidate=await state.getOrphanRetirementCandidate("home",m.taskId,m.eventId);
+      assert.equal(candidate.firstAbsentAt,old);
+      const reserve=()=>state.beginMappingRetirement(m,{kind:"orphan",firstAbsentAt:old,calendarVersion});
+      const token=await reserve();assert.ok(token);
+      // Newly attached comment/recurrence/owner must win, not be deleted.
+      await put(keys[0],{...m,projectCommentId:"new-comment"});
+      assert.equal(await state.retireConfirmedOrphanStandaloneMapping(m,old,calendarVersion,undefined,token),false);
+      assert.ok(await get(keys[1]));await state.endMappingRetirement(m.taskId,token);
+      await put(keys[0],m);
+      const next=await reserve();assert.ok(next);
+      assert.equal(await state.retireConfirmedOrphanStandaloneMapping(m,new Date().toISOString(),calendarVersion,undefined,next),false);
+      assert.equal(await state.retireConfirmedOrphanStandaloneMapping(m,old,calendarVersion,undefined,next),true);
+      for(const k of keys)assert.equal(await get(k),undefined);
+      assert.equal(await state.getOrphanRetirementCandidate("home",m.taskId,m.eventId),undefined);
+    });
   } finally {
     await raw.send(new DeleteTableCommand({ TableName: table }));
     raw.destroy();
