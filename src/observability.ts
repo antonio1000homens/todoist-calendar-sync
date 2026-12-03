@@ -95,6 +95,35 @@ function sanitizeRecurrenceDiagnostic(value: unknown, observed: boolean): Record
   return Object.keys(safe).length ? safe : undefined;
 }
 
+// Narrow schema for stale recurring-link diagnostics. Never admit arbitrary
+// extended-property names, nested objects, URLs, or free-form values.
+const SHARED_IDENTITY_MISMATCH_KEYS = new Set([
+  "sharedPropertyMismatches", "masterSharedPropertyMismatches", "activeSharedPropertyMismatches",
+]);
+const SHARED_IDENTITY_PROPERTIES = new Set([
+  "taskId", "syncTaskId", "syncProfile", "syncCalendarId", "syncMasterEventId", "syncSeriesId",
+  "syncRecurrenceOwner", "syncHistoryOnly", "syncHistoryTaskId", "syncHistoryMasterId", "syncHistorySuccessorId",
+]);
+
+function sanitizeSharedIdentityMismatches(value: unknown): Array<Record<string, string>> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const result: Array<Record<string, string>> = [];
+  const seen = new Set<string>();
+  for (const entry of value.slice(0, 11)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { property, observed, expected } = entry as Record<string, unknown>;
+    if (typeof property !== "string" || !SHARED_IDENTITY_PROPERTIES.has(property) || seen.has(property)) continue;
+    const valid = (field: unknown): field is string => typeof field === "string"
+      && (/^[A-Za-z0-9_.@%+\\-]{1,200}$/.test(field)
+        || field === "not todoist" || field === "absent or empty" || field === "[redacted]");
+    if (typeof observed !== "string" || typeof expected !== "string") continue;
+    seen.add(property);
+    result.push({ property, observed: valid(observed) ? observed : "[redacted]",
+      expected: valid(expected) ? expected : "[redacted]" });
+  }
+  return result.length ? result : undefined;
+}
+
 /**
  * Keep telemetry useful for correlation while dropping provider payloads,
  * user content, errors and arbitrary nested objects before they reach either
@@ -113,6 +142,14 @@ export function sanitizeTelemetryDetail(detail: Record<string, unknown>): Record
     } else if (SAFE_ARRAY_KEY_RE.test(key) && Array.isArray(value)) {
       const fields = value.filter((item): item is string => typeof item === "string" && /^[A-Za-z0-9_.-]{1,80}$/.test(item));
       if (fields.length) safe[key] = fields;
+    } else if (SHARED_IDENTITY_MISMATCH_KEYS.has(key)) {
+      const mismatches = sanitizeSharedIdentityMismatches(value);
+      if (mismatches) safe[key] = mismatches;
+    } else if (key === "checks" && value && typeof value === "object" && !Array.isArray(value)) {
+      const allowed = ["completed","deleted","recurring","validCompletionAge","projectMatches","mappingProfileMatches",
+        "calendarConfirmed","calendarIdentityMatches","calendarIdentityCompatible","retainedEvidencePresent"];
+      const flags=Object.fromEntries(Object.entries(value).filter(([name,v])=>allowed.includes(name)&&typeof v==="boolean"));
+      if(Object.keys(flags).length)safe[key]=flags;
     } else if (key === "expected" || key === "observed") {
       const recurrence = sanitizeRecurrenceDiagnostic(value, key === "observed");
       if (recurrence) safe[key] = recurrence;

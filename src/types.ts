@@ -87,6 +87,12 @@ export interface ReconciliationContinuation {
   /** Last Calendar event id processed in Calendar snapshot recovery. Events are sorted before applying this cursor. */
   afterEventId?: string;
   recurrence?: RecurrenceReconciliationSummary;
+  /** Budget renewals are bounded across the generation, not reset by normal chunks. */
+  budgetResumes?: number;
+  /** Consecutive budget stops without advancing a candidate cursor. */
+  budgetStalls?: number;
+  /** Incomplete unmapped task may have acquired a mapping during a partial write. */
+  retryTaskId?: string;
 }
 
 export type RecurrenceReconciliationOutcome = "converged" | "repaired" | "unsupported" | "excluded" | "blocked" | "stale" | "unverified";
@@ -278,6 +284,10 @@ export interface CompletedCalendarProjection {
   seriesId?: string;
   masterEventId?: string;
   originalStart?: string;
+  /** Set when an exact active-task read proves this completion was reopened. */
+  reopenedAt?: string;
+  /** Legacy DynamoDB TTL timestamp; newly captured completion proof is non-expiring. */
+  expiresAt?: number;
 }
 
 export interface RecurrenceLink {

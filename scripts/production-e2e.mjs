@@ -488,7 +488,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         new Date(recurringStart.getTime() - 24 * 60 * 60 * 1000).toISOString(),
         new Date(recurringStart.getTime() + 10 * 24 * 60 * 60 * 1000).toISOString()),
       (items) => items.filter((item) => item.recurringEventId === recurringEventId
-        && item.originalStartTime && item.status !== "cancelled").length >= 4,
+        && item.originalStartTime && item.status !== "cancelled").length >= 5,
     );
     const orderedInstances = instanceInventory
       .filter((item) => item.recurringEventId === recurringEventId && item.originalStartTime)
@@ -628,6 +628,108 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         && currentTask.due?.is_recurring,
     );
     log("future_calendar_exceptions_verified", { profile, moved: true, cancelled: true, currentTaskUnchanged: true });
+
+    // Description-only acceptance. Use the same disposable series and two
+    // different exceptions: one with an explicit description override, and
+    // one moved in time only (omit description from the PATCH entirely).
+    const inheritedCandidate = orderedInstances.find(item => item.status !== "cancelled"
+      && ![currentInstance.id, movedInstance.id, cancelledInstance.id, followingInstance.id].includes(item.id)
+      && item.originalStartTime?.dateTime
+      && Date.parse(item.originalStartTime.dateTime) > Date.parse(followingInstance.originalStartTime?.dateTime || ""));
+    if (!inheritedCandidate) throw new Error("series_edit_description_inherited_fixture_missing");
+    const inheritedBefore = await calendar.getEvent(inheritedCandidate.id);
+    const inheritedOriginal = inheritedBefore.originalStartTime?.dateTime;
+    const inheritedStart = inheritedBefore.start?.dateTime;
+    const inheritedEnd = inheritedBefore.end?.dateTime;
+    if (!inheritedBefore.etag || !inheritedOriginal || !inheritedStart || !inheritedEnd
+      || Date.parse(inheritedEnd) <= Date.parse(inheritedStart)) {
+      throw new Error("series_edit_description_inherited_fixture_invalid");
+    }
+    const inheritedMovedStart = new Date(Date.parse(inheritedStart) + 2 * 60 * 60 * 1000).toISOString();
+    const inheritedMovedEnd = new Date(Date.parse(inheritedEnd) + 2 * 60 * 60 * 1000).toISOString();
+    await calendar.upsertEventIfUnchanged({
+      id: inheritedBefore.id,
+      start: { dateTime: inheritedMovedStart, timeZone: calendarTimeZone },
+      end: { dateTime: inheritedMovedEnd, timeZone: calendarTimeZone },
+    }, inheritedBefore.id, inheritedBefore.etag);
+    const [descriptionMaster, descriptionTask, customBefore, dateOnlyBefore, normalBefore] = await Promise.all([
+      calendar.getEvent(recurringEventId), todoist.getTask(recurringTaskId),
+      calendar.getEvent(movedInstance.id), calendar.getEvent(inheritedBefore.id),
+      calendar.getEvent(followingInstance.id),
+    ]);
+    if (customBefore.description !== "Disposable moved Calendar occurrence for production acceptance."
+      || dateOnlyBefore.description !== descriptionMaster.description
+      || normalBefore.description !== descriptionMaster.description
+      || !timestampsMatch(dateOnlyBefore.start?.dateTime, inheritedMovedStart)
+      || !timestampsMatch(dateOnlyBefore.end?.dateTime, inheritedMovedEnd)
+      || dateOnlyBefore.originalStartTime?.dateTime !== inheritedOriginal
+      || descriptionTask.description !== descriptionMaster.description
+      || !descriptionTask.due?.is_recurring) {
+      throw new Error("series_edit_description_fixture_readback_failed");
+    }
+    const newSeriesDescription = "Disposable series description updated in Todoist.\n\nSecond paragraph.";
+    const descriptionWrite = await todoist.updateTaskMetadata(recurringTaskId, {
+      content: descriptionTask.content, description: newSeriesDescription,
+    });
+    const descriptionDue = descriptionTask.due.datetime || descriptionTask.due.date;
+    if (descriptionWrite.id !== recurringTaskId || descriptionWrite.description !== newSeriesDescription
+      || descriptionWrite.content !== descriptionTask.content || !descriptionWrite.due?.is_recurring
+      || descriptionWrite.due.string !== descriptionTask.due.string
+      || !sameProviderInstant(descriptionWrite.due.datetime || descriptionWrite.due.date, descriptionDue)) {
+      throw new Error("series_edit_description_todoist_write_readback_failed");
+    }
+    let descriptionChecks;
+    try {
+      await poll(`${profile} Todoist description propagation and Calendar exception preservation`, timeoutMs,
+        async () => {
+          const [master, task, mapping, custom, inherited, normal] = await Promise.all([
+            calendar.getEvent(recurringEventId), todoist.getTask(recurringTaskId),
+            providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+            calendar.getEvent(movedInstance.id), calendar.getEvent(inheritedBefore.id),
+            calendar.getEvent(followingInstance.id),
+          ]);
+          return { master, task, mapping, custom, inherited, normal };
+        },
+        ({ master, task, mapping, custom, inherited, normal }) => {
+          const instanceUnchanged = (before, after) => after.id === before.id
+            && after.recurringEventId === recurringEventId && after.status === before.status
+            && after.originalStartTime?.dateTime === before.originalStartTime?.dateTime
+            && timestampsMatch(after.start?.dateTime, before.start?.dateTime)
+            && timestampsMatch(after.end?.dateTime, before.end?.dateTime);
+          descriptionChecks = {
+            master_description: master.description === newSeriesDescription,
+            master_title: master.summary === descriptionMaster.summary,
+            master_schedule: JSON.stringify(master.recurrence) === JSON.stringify(descriptionMaster.recurrence)
+              && timestampsMatch(master.start?.dateTime, descriptionMaster.start?.dateTime)
+              && timestampsMatch(master.end?.dateTime, descriptionMaster.end?.dateTime),
+            normal_description: normal.description === newSeriesDescription,
+            inherited_exception_description: inherited.description === newSeriesDescription,
+            custom_exception_description: custom.description === customBefore.description,
+            normal_schedule: instanceUnchanged(normalBefore, normal),
+            inherited_exception_schedule: instanceUnchanged(dateOnlyBefore, inherited),
+            custom_exception_schedule: instanceUnchanged(customBefore, custom),
+            task_identity: task.id === recurringTaskId && task.content === descriptionTask.content,
+            task_description: task.description === newSeriesDescription,
+            task_due_and_rule: Boolean(task.due?.is_recurring)
+              && task.due?.string === descriptionTask.due.string
+              && sameProviderInstant(task.due?.datetime || task.due?.date, descriptionDue),
+            mapping_description: mapping?.taskId === recurringTaskId
+              && mapping?.masterEventId === recurringEventId && mapping?.syncedDescription === newSeriesDescription,
+          };
+          return Object.values(descriptionChecks).every(Boolean);
+        },
+      );
+    } catch (error) {
+      if (error instanceof AcceptanceTimeoutError && descriptionChecks) {
+        throw new Error(`series_edit_description_propagation_failed:${Object.entries(descriptionChecks)
+          .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+      }
+      throw error;
+    }
+    log("todoist_series_description_verified", {
+      profile, inheritedExceptionUpdated: true, customExceptionPreserved: true,
+      movedDatesPreserved: true, recurrencePreserved: true,
+    });
 
     const recurringMaster = await calendar.getEvent(recurringEventId);
     await calendar.upsertEvent({ ...recurringMaster, summary: calendarSeriesTitle }, recurringEventId);

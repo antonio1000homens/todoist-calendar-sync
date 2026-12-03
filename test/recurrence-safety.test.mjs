@@ -632,8 +632,8 @@ test("incremental sync repairs the Honda annual mismatch from an unchanged Calen
 });
 
 test("scheduled reconciliation repairs a missing project mapping from the exact Calendar task ID", async () => {
-  const current = instance("yearly-current", "2099-01-01", "2099-01-02");
-  const next = instance("yearly-next", "2100-01-01", "2100-01-02");
+  const current = { ...instance("yearly-current", "2099-01-01", "2099-01-02"), etag: "current-etag" };
+  const next = { ...instance("yearly-next", "2100-01-01", "2100-01-02"), etag: "next-etag" };
   const link = { ...linkFor(current), calendarNativeRecurring: true };
   const state = new FakeState(link);
   const task = {
@@ -650,7 +650,7 @@ test("scheduled reconciliation repairs a missing project mapping from the exact 
   };
   const clients = fakeClients(state, [current, next], tasks, undefined, [master]);
   clients.projectComments.splice(0);
-  const sync = new Synchronizer(state, undefined, async () => clients);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : { todoist: clients.todoist, calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } });
 
   assert.equal((await sync.providerMappingByTask(PROFILE, task.id, clients.todoist))?.eventId, current.id,
     "the exact legacy mapping remains available as a fallback when the provider comment is absent");
@@ -666,8 +666,8 @@ test("scheduled reconciliation repairs a missing project mapping from the exact 
 });
 
 test("scheduled reconciliation repairs a missing Todoist-native series comment from the Calendar master", async () => {
-  const current = instance("daily-current", "2099-09-17", "2099-09-18");
-  const next = instance("daily-next", "2099-09-18", "2099-09-19");
+  const current = { ...instance("daily-current", "2099-09-17", "2099-09-18"), recurringEventId: "todoist-native-master", summary: "Daily reminder", etag: "current-etag" };
+  const next = { ...instance("daily-next", "2099-09-18", "2099-09-19"), recurringEventId: "todoist-native-master", summary: "Daily reminder", etag: "next-etag" };
   const task = {
     id: "todoist-native-task", content: "Daily reminder", description: "",
     project_id: profiles[PROFILE].todoistProjectId,
@@ -677,13 +677,13 @@ test("scheduled reconciliation repairs a missing Todoist-native series comment f
   const master = {
     id: "todoist-native-master", status: "confirmed", summary: task.content, description: "",
     start: structuredClone(current.start), end: structuredClone(current.end),
-    recurrence: ["RRULE:FREQ=DAILY"],
+    recurrence: ["RRULE:FREQ=DAILY"], etag: "master-etag",
     extendedProperties: { shared: { taskId: task.id, todoistRecurrence: "every day" } },
   };
   const state = new FakeState();
   const clients = fakeClients(state, [current, next], tasks, undefined, [master]);
 
-  await new Synchronizer(state, undefined, async () => clients).reconcile(PROFILE);
+  await new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : { todoist: clients.todoist, calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } }).reconcile(PROFILE);
 
   assert.equal(clients.todoistUpserts.length, 0, "repair should not create a replacement Todoist task");
   assert.equal(clients.tasks.size, 1);

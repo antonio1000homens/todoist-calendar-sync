@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SQSClient } from '@aws-sdk/client-sqs';
-import { ensureReconciliationGeneration, processReconciliation } from '../dist/worker.js';
+import { boundedBudgetContinuation, ensureReconciliationGeneration, processReconciliation } from '../dist/worker.js';
 import { SnapshotReconciler } from '../dist/reconciliation.js';
 
 test('legacy reconciliation deliveries enter the automatic pipeline with a retry-stable generation', () => {
@@ -70,4 +70,49 @@ test('Calendar continuations keep increasing after mapped/unmapped chunk IDs', a
   assert.equal(aggregate.calendar_skipped, 5);
   assert.equal(completed.length, 1);
   assert.deepEqual(completed[0], ['home', 'gen', 0, aggregate]);
+});
+
+test("budget renewal stops after two unchanged cursor retries and 25 generation renewals",()=>{
+  const start={phase:"mapped",sequence:1,afterTaskId:"a"};
+  const one=boundedBudgetContinuation(start,{...start,sequence:2},true);
+  assert.equal(one.budgetResumes,1);assert.equal(one.budgetStalls,1);
+  const two=boundedBudgetContinuation(one,{...start,sequence:3},true);
+  assert.equal(two.budgetStalls,2);
+  assert.equal(boundedBudgetContinuation(two,{...start,sequence:4},true),undefined);
+  const progress=boundedBudgetContinuation(two,{...start,sequence:4,afterTaskId:"b"},true);
+  assert.equal(progress.budgetStalls,0);assert.equal(progress.budgetResumes,3);
+  const ordinary=boundedBudgetContinuation(progress,{phase:"calendar",sequence:5},false);
+  assert.equal(ordinary.budgetResumes,3);
+  assert.equal(boundedBudgetContinuation({...ordinary,budgetResumes:25},{phase:"calendar",sequence:6,afterEventId:"z"},true),undefined);
+});
+
+test("worker queues fresh same-generation budget continuation with only completed counts; duplicate delivery ignored",async t=>{
+  const oldQueue=process.env.QUEUE_URL;process.env.QUEUE_URL="https://sqs.example.test/sync.fifo";
+  t.after(()=>{if(oldQueue===undefined)delete process.env.QUEUE_URL;else process.env.QUEUE_URL=oldQueue;});
+  const queued=[],aggregate={},failures=[],completed=[],seen=new Set(),checkpoints=[];
+  const generation="budget-gen";
+  let expected="reconcile:home:budget-gen";
+  t.mock.method(SQSClient.prototype,"send",async command=>{queued.push(JSON.parse(command.input.MessageBody));return {};});
+  t.mock.method(SnapshotReconciler.prototype,"reconcile",async(_profile,continuation)=>{
+    if(!continuation)return {counts:{noop:2},processedCandidates:2,budgetDeferred:true,
+      continuation:{phase:"mapped",sequence:1,afterTaskId:"b"}};
+    assert.equal(continuation.afterTaskId,"b");assert.equal(continuation.budgetResumes,1);
+    return {counts:{noop:3},processedCandidates:3};
+  });
+  const state={
+    async beginReconciliation(_p,g,id){if(g!==generation||id!==expected||seen.has(id))return false;seen.add(id);return true;},
+    async mutationAllowed(){return true;},async markReconciliationEnqueued(_p,_g,id,next){expected=id;checkpoints.push(next);},
+    async audit(){},async recordReconciliationFailure(...args){failures.push(args);},
+    async addReconciliationProgress(_p,_g,counts){for(const [k,v] of Object.entries(counts))aggregate[k]=(aggregate[k]||0)+v;},
+    async getReconciliationState(){return {result:aggregate};},async completeReconciliation(...args){completed.push(args);},
+  };
+  const clients=async()=>({calendar:{async listDelta(){return {items:[]};}},todoist:{async listTasks(){return [];},async listProjectComments(){return [];}}});
+  const delivery={id:expected,kind:"reconcile",profile:"home",mode:"aws",headers:{},body:"",receivedAt:new Date().toISOString(),reconcile:{generation,reason:"manual"}};
+  assert.equal((await processReconciliation(delivery,state,clients)).continuationQueued,true);
+  assert.equal(aggregate.noop,2);assert.equal(queued[0].id,"reconcile:home:budget-gen:chunk:1");
+  assert.equal(queued[0].reconcile.generation,generation);assert.equal(checkpoints[0].budgetResumes,1);
+  assert.deepEqual(await processReconciliation(delivery,state,clients),{continuationRequired:false});
+  assert.equal(aggregate.noop,2);assert.equal(queued.length,1);
+  assert.deepEqual(await processReconciliation(queued[0],state,clients),{continuationRequired:false});
+  assert.equal(aggregate.noop,5);assert.equal(completed.length,1);assert.deepEqual(failures,[]);
 });

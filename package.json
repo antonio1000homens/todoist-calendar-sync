@@ -8,7 +8,9 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --import ./test/setup-env.mjs --test test/*.test.mjs",
+    "test": "npm run build && node scripts/run-tests.mjs core",
+    "test:operator": "npm run build && node scripts/run-tests.mjs operator",
+    "test:all": "npm run build && node scripts/run-tests.mjs all",
     "e2e:production": "npm run build --silent && node scripts/production-e2e.mjs",
     "e2e:production-erasure": "npm run build --silent && node scripts/production-erasure-e2e.mjs",
     "recur:phase-b:sandbox": "npm run build --silent && node scripts/phase-b-sandbox-capture.mjs",

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { profiles } from "../dist/config.js";
+import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { mappingFromProjectMappingComment, parseMappingComment, serializeDeletionTombstoneComment, serializeMappingComment } from "../dist/mapping-comments.js";
 import { isSafeCalendarDeletionReplay } from "../dist/safe-provider-replay.js";
 import {
   Synchronizer,
   selectCalendarRecurrenceInstance,
+  selectNativeOutstandingSuccessor,
+  selectMappedOutstandingOccurrence,
   suppressedLegacyCalendarRecurrenceCandidate,
 } from "../dist/sync.js";
 
@@ -1102,4 +1105,382 @@ test("cancelled recurring master retains provider identity until state purge suc
   assert.equal(providerRequests.filter(name=>name==="todoist.deleteTask").length,2);
   assert.equal(providerRequests.filter(name=>name==="todoist.deleteComment").length,1,
     "the provider mapping remains available after the failed purge and is retired once after retry succeeds");
+});
+
+test("native outstanding successor is chosen by exact Todoist due even when overdue", () => {
+  const previous = instance("old", "2020-01-01T10:00:00Z", "2020-01-01T11:00:00Z");
+  const outstanding = instance("current", "2020-01-08T10:00:00Z", "2020-01-08T11:00:00Z");
+  const future = instance("future", "2030-01-09T10:00:00Z", "2030-01-09T11:00:00Z");
+  const mapping = mappingFromLink(linkFor(previous));
+  const task = { id: mapping.taskId, due: { is_recurring: true, datetime: "2020-01-08T10:00:00.000Z" } };
+  assert.equal(selectNativeOutstandingSuccessor([future, previous, outstanding], task, mapping)?.id, outstanding.id);
+  assert.equal(selectNativeOutstandingSuccessor([previous, future], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([previous, outstanding], { ...task,
+    due: { ...task.due, datetime: "2020-01-01T10:00:00Z" } }, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([previous, outstanding], { ...task, is_completed: true }, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([previous, outstanding], { ...task, id: "other-task" }, mapping), undefined);
+});
+
+test("native outstanding correlation fails closed for ambiguous, cancelled and foreign instances", () => {
+  const previous = instance("old", "2020-01-01", "2020-01-02");
+  const current = instance("current", "2020-01-08", "2020-01-09");
+  const mapping = mappingFromLink(linkFor(previous));
+  const task = { id: mapping.taskId, due: { is_recurring: true, date: "2020-01-08" } };
+  assert.equal(selectNativeOutstandingSuccessor([current], task, mapping)?.id, current.id);
+  assert.equal(selectNativeOutstandingSuccessor([current, { ...current, id: "duplicate" }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([{ ...current, status: "cancelled" }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([{ ...current, recurringEventId: "different-master" }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([{ ...current, originalStartTime: undefined }], task, mapping), undefined);
+  assert.equal(selectNativeOutstandingSuccessor([current], { ...task, due: { ...task.due, is_recurring: false } }, mapping), undefined);
+});
+
+function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, sharedOverride = {}, scenario } = {}) {
+  const previous = scenario?.previous || { ...instance("previous", "2026-01-01", "2026-01-02"), etag: "previous-1" };
+  const next = scenario?.next || { ...instance("outstanding", "2026-01-02", "2026-01-03"), etag: "outstanding-1" };
+  const link = linkFor(previous, todoistOrigin ? {
+    seriesId: "task-current", eventId: MASTER, owner: "todoist",
+  } : { calendarProgressVersion: legacy ? undefined : 1 });
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const calendarId = profiles[PROFILE].calendarId;
+  const master = {
+    ...masterEvent(), etag: "master-1", updated: "2026-01-01T00:00:00Z",
+    start: scenario?.masterStart || previous.start, end: scenario?.masterEnd || previous.end,
+    recurrence: scenario?.recurrence || ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: {
+      syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: calendarId,
+      syncEventId: MASTER, syncMasterEventId: MASTER, syncSeriesId: link.seriesId,
+      taskId: link.taskId, syncTaskId: link.taskId, syncActiveInstanceId: previous.id,
+      syncOriginalStart: link.originalStart, syncActiveEffectiveStart: link.activeEffectiveStart,
+      ...(link.calendarProgressVersion === 1 ? { syncProgressVersion: "1" } : {}),
+      ...sharedOverride,
+    } },
+  };
+  const oldTask = { id: link.taskId, project_id: projectId, content: previous.summary, description: "",
+    due: { ...(previous.start.dateTime ? { datetime: previous.start.dateTime, timezone: "Europe/London" } : { date: previous.start.date }),
+      string: scenario?.dueString || "every day", is_recurring: true } };
+  const originalMapping = { ...mappingFromLink(link), projectId, calendarId, mappingRevision: 1,
+    syncBaseline: providerSyncBaseline(oldTask, previous, master) };
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [previous, next], link, master, oldTask.due.string, [{
+    id: "provider-mapping", project_id: projectId,
+    content: serializeMappingComment(originalMapping, projectId),
+  }]);
+  clients.tasks.set(link.taskId, { ...oldTask, due: { ...oldTask.due,
+    ...(scenario?.liveDue ? { datetime: scenario.liveDue } : next.start.dateTime
+      ? { datetime: next.start.dateTime } : { date: next.start.date }) } });
+  if (scenario) {
+    // The effective-date inventory must not pretend the moved December event
+    // still occupies 25 Dec, or return January from a two-day December query.
+    const inventory = [previous, next];
+    clients.calendar.listInstancesInWindow = async (id, start, end) => {
+      assert.equal(id, MASTER);
+      return inventory.filter(event => Date.parse(event.start.dateTime) < Date.parse(end)
+        && Date.parse(event.end.dateTime) > Date.parse(start)).map(event => structuredClone(event));
+    };
+  }
+  let calendarWrites = 0;
+  clients.calendar.ensureTaskCorrelation = async (id, taskId, expectedTaskId, mapping, expectedEtag) => {
+    assert.equal(id, MASTER);
+    assert.equal(taskId, link.taskId);
+    assert.equal(expectedTaskId, link.taskId);
+    if (clients.failures.masterRace) master.etag = "raced-etag";
+    if (master.etag !== expectedEtag) throw Object.assign(new Error("master version changed"), { status: 412 });
+    const shared = master.extendedProperties.shared;
+    if (shared.syncActiveInstanceId !== mapping.activeInstanceId) {
+      calendarWrites += 1;
+      Object.assign(shared, { syncActiveInstanceId: mapping.activeInstanceId,
+        syncOriginalStart: mapping.originalStart, syncActiveEffectiveStart: mapping.activeEffectiveStart });
+      master.etag = "master-" + (calendarWrites + 1);
+      master.updated = "2026-01-02T00:00:00Z";
+    }
+    return structuredClone(master);
+  };
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const readMapping = () => mappingFromProjectMappingComment(parseMappingComment(clients.projectComments[0]));
+  return { sync, state, clients, master, previous, next, readMapping, calendarWrites: () => calendarWrites };
+}
+
+for (const todoistOrigin of [false, true]) {
+  test(`native outstanding reconciliation repairs both provider links and converges again (Todoist origin: ${todoistOrigin})`, async () => {
+    const f = nativeOutstandingFixture({ todoistOrigin });
+    const before = structuredClone(f.master.recurrence);
+    const first = await f.sync.reconcile(PROFILE);
+    assert.equal(first.repaired, 1);
+    assert.equal(f.readMapping().activeInstanceId, f.next.id);
+    assert.equal(f.readMapping().eventId, todoistOrigin ? MASTER : f.next.id);
+    assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, f.next.id);
+    assert.equal(f.readMapping().completedThroughOriginalStart, undefined);
+    assert.deepEqual(f.master.recurrence, before);
+    assert.equal(f.calendarWrites(), 1);
+    assert.equal(f.clients.todoistUpserts.length, 0);
+    assert.equal(f.clients.recurringUpdates.length, 0);
+    assert.equal(f.clients.calendarUpserts.length, 0);
+    assert.equal(f.state.completedProjections.length, 0);
+    const second = await f.sync.reconcile(PROFILE);
+    assert.equal(second.converged, 1);
+    assert.equal(f.calendarWrites(), 1);
+  });
+}
+
+test("native outstanding reconciliation recovers the exact Calendar-first partial write", async () => {
+  const f = nativeOutstandingFixture();
+  f.clients.failures.mappingUpdate = true;
+  await assert.rejects(f.sync.reconcile(PROFILE), /injected provider mapping update failure/);
+  assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, f.next.id);
+  assert.equal(f.readMapping().activeInstanceId, f.previous.id);
+  f.clients.failures.mappingUpdate = false;
+  const result = await f.sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 1);
+  assert.equal(f.readMapping().activeInstanceId, f.next.id);
+  assert.equal(f.calendarWrites(), 1);
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+});
+
+test("native outstanding reconciliation rejects contradictory identity, legacy mirrors and master races before writing", async () => {
+  for (const options of [
+    { sharedOverride: { syncSchemaVersion: "1" } },
+    { sharedOverride: { syncEventId: "wrong" } },
+    { sharedOverride: { syncSeriesId: "wrong" } },
+    { legacy: true },
+  ]) {
+    const f = nativeOutstandingFixture(options);
+    const result = await f.sync.reconcile(PROFILE);
+    assert.equal(result.repaired, 0);
+    assert.equal(f.calendarWrites(), 0);
+    assert.equal(f.readMapping().activeInstanceId, f.previous.id);
+  }
+  const f = nativeOutstandingFixture();
+  f.clients.failures.masterRace = true;
+  await assert.rejects(f.sync.reconcile(PROFILE), /master version changed/);
+  assert.equal(f.calendarWrites(), 0);
+  assert.equal(f.readMapping().activeInstanceId, f.previous.id);
+});
+
+
+// Regression from P&S Monthly Team Brief (work profile, anonymised fixture):
+// fourth Friday at noon; Christmas occurrence moved a week earlier.
+// No item:completed or item:uncompleted delivery is sent to Synchronizer.
+// The observed native due is simulated, not a claim about live Todoist's parser
+// or completion behaviour for this exact recurrence.
+const christmasOriginal = "2026-12-25T12:00:00Z";
+const christmasMoved = "2026-12-18T12:00:00Z";
+const januaryNext = "2027-01-22T12:00:00Z";
+
+function christmasExceptionFixture(liveDue) {
+  const previous = {
+    ...instance("december-exception", christmasMoved, "2026-12-18T13:00:00Z"),
+    originalStartTime: { dateTime: christmasOriginal, timeZone: "Europe/London" },
+    etag: "december-1",
+  };
+  const next = {
+    ...instance("january-regular", januaryNext, "2027-01-22T13:00:00Z"),
+    etag: "january-1",
+  };
+  return nativeOutstandingFixture({ scenario: {
+    previous, next, liveDue,
+    masterStart: { dateTime: "2026-11-27T12:00:00Z", timeZone: "Europe/London" },
+    masterEnd: { dateTime: "2026-11-27T13:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=MONTHLY;BYDAY=4FR"],
+    dueString: "every 4th Friday at 12:00",
+  } });
+}
+
+function assertChristmasSchedulePreserved(f, before, expectedDue, expectedActive) {
+  const task = f.clients.tasks.get("task-current");
+  assert.equal(f.clients.tasks.size, 1, "exactly one outstanding Todoist task");
+  assert.equal(task.id, "task-current");
+  assert.equal(task.due.is_recurring, true);
+  assert.equal(task.due.string, before.dueString);
+  assert.equal(Date.parse(task.due.datetime), Date.parse(expectedDue));
+  assert.equal(f.readMapping().activeInstanceId, expectedActive);
+  assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, expectedActive);
+  const expectedOriginal = expectedActive === f.previous.id ? christmasOriginal : januaryNext;
+  assert.equal(Date.parse(f.readMapping().originalStart), Date.parse(expectedOriginal));
+  assert.equal(Date.parse(f.readMapping().activeEffectiveStart), Date.parse(expectedDue));
+  assert.equal(f.readMapping().completedThroughOriginalStart, undefined);
+  assert.equal(f.state.completedProjections.length, 0, "no synthetic completion history");
+  assert.deepEqual({start:f.master.start, end:f.master.end, recurrence:f.master.recurrence}, before.master);
+  assert.deepEqual(f.previous, before.previous);
+  assert.deepEqual(f.next, before.next);
+  assert.equal(f.clients.calendarUpserts.length, 0, "never rewrite Calendar scheduling");
+  assert.equal(f.clients.calendarDeletes.length, 0);
+  assert.equal(f.clients.todoistUpserts.length, 0, "do not recreate or flatten recurring task");
+  assert.equal(f.clients.todoistDeletes.length, 0);
+}
+
+function christmasScheduleBefore(f) {
+  return structuredClone({
+    master: { start: f.master.start, end: f.master.end, recurrence: f.master.recurrence },
+    previous: f.previous, next: f.next,
+    dueString: f.clients.tasks.get("task-current").due.string,
+  });
+}
+
+test("Christmas exception: on 19 Dec keep the outstanding 18 Dec task if not completed", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-19T10:00:00Z") });
+  const f = christmasExceptionFixture(christmasMoved);
+  const before = christmasScheduleBefore(f);
+  const result = await f.sync.reconcile(PROFILE);
+  assertChristmasSchedulePreserved(f, before, christmasMoved, f.previous.id);
+  assert.equal(f.clients.recurringUpdates.length, 0, "no premature advance based on wall-clock time");
+  assert.equal(f.calendarWrites(), 0);
+  assert.equal(result.converged, 1);
+});
+
+test("Christmas exception: after native advancement to phantom 25 Dec, reconcile to 22 Jan without a completion webhook", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-19T10:00:00Z") });
+  const f = christmasExceptionFixture(christmasOriginal);
+  const before = christmasScheduleBefore(f);
+  const result = await f.sync.reconcile(PROFILE);
+  assertChristmasSchedulePreserved(f, before, januaryNext, f.next.id);
+  assert.equal(result.repaired, 1);
+  assert.equal(f.clients.recurringUpdates.length, 1, "repair only the same task's outstanding due");
+  const writes = f.calendarWrites();
+  const second = await f.sync.reconcile(PROFILE);
+  assert.equal(second.converged, 1);
+  assertChristmasSchedulePreserved(f, before, januaryNext, f.next.id);
+  assert.equal(f.clients.recurringUpdates.length, 1, "idempotent: no duplicate advancement");
+  assert.equal(f.calendarWrites(), writes);
+});
+
+test("Christmas exception: if Todoist already advances to 22 Jan, only repair correlation", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-19T10:00:00Z") });
+  const f = christmasExceptionFixture(januaryNext);
+  const before = christmasScheduleBefore(f);
+  const result = await f.sync.reconcile(PROFILE);
+  assertChristmasSchedulePreserved(f, before, januaryNext, f.next.id);
+  assert.equal(result.repaired, 1);
+  assert.equal(f.clients.recurringUpdates.length, 0, "native due already correct");
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+  assertChristmasSchedulePreserved(f, before, januaryNext, f.next.id);
+});
+
+
+test("mapped outstanding selector preserves overdue native due but rejects unproven historical occurrences", () => {
+  const old = instance("overdue", "2026-12-01", "2026-12-02");
+  const next = instance("future", "2026-12-08", "2026-12-09");
+  const master = { ...masterEvent(), iCalUID: SERIES, recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"],
+    extendedProperties: { shared: { taskId: "task-current" } } };
+  const mapping = { ...mappingFromLink(linkFor(old, { calendarProgressVersion: 1 })),
+    projectId: profiles[PROFILE].todoistProjectId, calendarId: profiles[PROFILE].calendarId };
+  const task = { id: mapping.taskId, project_id: mapping.projectId,
+    due: { date: "2026-12-01", string: "every Tuesday", is_recurring: true } };
+  const choose = (events = [old, next], candidate = task, link = mapping, series = master) =>
+    selectMappedOutstandingOccurrence(events, candidate, link, series, PROFILE);
+  assert.equal(choose()?.id, old.id);
+  assert.equal(choose([next]), undefined);
+  assert.equal(choose([old, { ...old, id: "duplicate" }]), undefined);
+  assert.equal(choose([{ ...old, status: "cancelled" }, next]), undefined);
+  assert.equal(choose([old, next], { ...task, is_completed: true }), undefined);
+  assert.equal(choose([old, next], { ...task, due: { ...task.due, date: "2026-12-08" } }), undefined);
+  assert.equal(choose([old, next], { ...task, due: { ...task.due, is_recurring: false } }), undefined);
+  assert.equal(choose([old, next], task, { ...mapping, completedThroughOriginalStart: "2026-12-01" }), undefined);
+  assert.equal(choose([old, next], task, { ...mapping, activeInstanceId: next.id }), undefined);
+  assert.equal(choose([old, next], task, { ...mapping, calendarId: "wrong-calendar" }), undefined);
+  assert.equal(choose([old, next], task, mapping, { ...master,
+    extendedProperties: { shared: { taskId: "other-task" } } }), undefined);
+});
+
+
+test("historical completed one-off cannot reclaim a moved occurrence linked to a live native recurring task", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T10:20:29Z") });
+  const state = new FakeState();
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const currentTaskId = "current-recurring-task", historicalTaskId = "completed-one-off";
+  const shared = { taskId: currentTaskId, syncTaskId: currentTaskId, syncProfile: PROFILE,
+    syncCalendarId: profiles[PROFILE].calendarId, syncMasterEventId: MASTER, syncSeriesId: SERIES };
+  const moved = { ...instance("historical-moved", "2026-04-29T09:30:00Z", "2026-04-29T10:30:00Z"),
+    originalStartTime: { dateTime: "2026-04-23T09:00:00Z", timeZone: "Europe/London" },
+    extendedProperties: { shared: { ...shared } } };
+  const master = { ...masterEvent(), start: { dateTime: "2026-04-23T09:00:00Z" },
+    end: { dateTime: "2026-04-23T10:00:00Z" }, recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4"],
+    extendedProperties: { shared: { ...shared } } };
+  const legacyMapping = { profile: PROFILE, projectId, eventId: moved.id, taskId: historicalTaskId,
+    updatedAt: "2026-04-29T12:00:00Z" };
+  const comment = { id: "old-completed-mapping", project_id: projectId, content: serializeMappingComment(legacyMapping, projectId) };
+  const clients = fakeClients(state, [moved], undefined, undefined, undefined, [comment]);
+  const historical = { id: historicalTaskId, project_id: projectId, content: moved.summary, description: "",
+    due: { datetime: moved.start.dateTime, timezone: "Europe/London", is_recurring: false },
+    is_completed: true, completed_at: "2026-04-29T12:00:00Z" };
+  const current = { id: currentTaskId, project_id: projectId, content: moved.summary, description: "",
+    due: { datetime: "2026-12-03T10:00:00Z", timezone: "Europe/London", is_recurring: true, string: "every 4 weeks at 10am" } };
+  clients.tasks.set(historical.id, historical);
+  clients.tasks.set(current.id, current);
+  const delta = { ...moved, extendedProperties: { shared: { taskId: historicalTaskId } } };
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(delta)], nextSyncToken: "next" });
+  const ordinaryGet = clients.todoist.getTask.bind(clients.todoist);
+  clients.todoist.getTask = async id => {
+    if (id === historicalTaskId) throw Object.assign(new Error("completed tasks are not active"), { status: 404 });
+    return ordinaryGet(id);
+  };
+  clients.todoist.findCompletedTaskById = async (id, date) => {
+    assert.equal(id, historicalTaskId); assert.equal(date, legacyMapping.updatedAt);
+    return structuredClone(historical);
+  };
+  clients.calendar.getEvent = async id => structuredClone(id === MASTER ? master : moved);
+  for (const [provider, names] of [[clients.calendar, ["ensureTaskCorrelation", "upsertEvent", "deleteEvent"]],
+    [clients.todoist, ["upsertTask", "updateRecurringOccurrence", "upsertProjectComment", "deleteComment", "deleteTask"]]]) {
+    for (const name of names) provider[name] = async () => { throw new Error("unexpected provider write: " + name); };
+  }
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const before = structuredClone({ master, moved, historical, current, comments: clients.projectComments });
+  for (const suffix of ["first", "retry"]) {
+    await sync.process({ id: "historical-delta-" + suffix, kind: "calendar", profile: PROFILE, mode: "aws",
+      receivedAt: "2026-12-02T10:20:29Z", headers: {}, body: "" });
+  }
+  assert.equal(state.audits.filter(x => x.action === "calendar_legacy_completed_occurrence_retained").length, 2);
+  assert.equal(state.operations.length, 0);
+  assert.deepEqual({ master, moved, historical: clients.tasks.get(historical.id), current: clients.tasks.get(current.id),
+    comments: clients.projectComments }, before);
+});
+
+
+test("missing-comment recovery never advances an overdue outstanding occurrence or chooses metadata authority", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T10:00:00Z") });
+  const profile = PROFILE, projectId = profiles[profile].todoistProjectId;
+  const task = { id: "outstanding-task", project_id: projectId, content: "Recurring reminder", description: "",
+    due: { date: "2026-12-01", is_recurring: true, string: "every Tuesday" } };
+  const shared = { taskId: task.id, syncTaskId: task.id, syncProfile: profile,
+    syncCalendarId: profiles[profile].calendarId, syncMasterEventId: MASTER, syncSeriesId: task.id,
+    syncProgressVersion: "1" };
+  const master = { ...masterEvent(), etag: "master-1", start: { date: "2026-09-01" }, end: { date: "2026-09-02" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"], extendedProperties: { shared } };
+  const overdue = { ...instance("overdue", "2026-12-01", "2026-12-02"), etag: "overdue-1" };
+  const future = { ...instance("future", "2026-12-08", "2026-12-09"), etag: "future-1" };
+  const delivery = { id: "recovery", kind: "todoist", mode: "aws", profile, receivedAt: new Date().toISOString(), headers: {}, body: "" };
+  for (const variant of ["matching", "metadata", "missing-due", "duplicate-due", "master-race", "active-race", "foreign-alias"]) {
+    const state = new FakeState();
+    const clients = fakeClients(state, [overdue, future], undefined, undefined, undefined);
+    const liveTask = { ...structuredClone(task), ...(variant === "metadata" ? { content: "User edited title" } : {}) };
+    clients.tasks.set(task.id, liveTask);
+    const liveMaster = { ...master, etag: variant === "master-race" ? "master-2" : master.etag };
+    clients.calendar.listLinkedEventsByTodoistTaskId = async () => [structuredClone(liveMaster)];
+    clients.calendar.getEvent = async id => structuredClone(id === MASTER ? liveMaster : id === overdue.id
+      ? { ...overdue, etag: variant === "active-race" ? "overdue-2" : overdue.etag } : future);
+    clients.calendar.listInstancesInWindow = async () => variant === "missing-due" ? [future] : variant === "duplicate-due"
+      ? [overdue, { ...overdue, id: "duplicate" }, future] : [overdue, future];
+    const sync = new Synchronizer(state, undefined, async p => p === profile ? clients : {
+      todoist: clients.todoist, calendar: { async listLinkedEventsByTodoistTaskId() { return variant === "foreign-alias" ? [master, future] : []; } },
+    });
+    const mappings = [];
+    sync.persistProviderMapping = async (mapping, _client, guard) => { mappings.push({ mapping, guard }); return mapping; };
+    for (const [provider, names] of [[clients.calendar, ["upsertEvent", "deleteEvent"]],
+      [clients.todoist, ["upsertTask", "updateRecurringOccurrence", "deleteTask"]]]) {
+      for (const name of names) provider[name] = async () => { throw new Error("unexpected provider write: " + name); };
+    }
+    const outcome = await sync.recoverUnmappedLinkedCalendarSeries(profile, master, liveTask, clients.calendar, clients.todoist, delivery);
+    if (variant === "matching") {
+      assert.equal(outcome, "repaired", JSON.stringify(state.audits));
+      assert.equal(mappings.length, 1);
+      assert.equal(mappings[0].mapping.activeInstanceId, overdue.id);
+      assert.equal(mappings[0].mapping.calendarProgressVersion, 1);
+      assert.equal(mappings[0].guard.masterEtag, master.etag);
+      assert.equal(mappings[0].guard.occurrence.id, overdue.id);
+      assert.equal(mappings[0].guard.previous, undefined);
+    } else {
+      assert.equal(outcome, "blocked", variant);
+      assert.equal(mappings.length, 0, variant);
+    }
+    assert.deepEqual(clients.tasks.get(task.id), liveTask);
+  }
 });

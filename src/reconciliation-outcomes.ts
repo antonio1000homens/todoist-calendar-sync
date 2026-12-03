@@ -9,6 +9,8 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
   const lines = [`*${run.profile.charAt(0).toUpperCase() + run.profile.slice(1)} — Reconciliation ${status}*`];
   const highlights: ReadonlyArray<readonly [string, string]> = [
     ["noop", "Items already in sync"],
+    ["excluded", "Intentionally excluded tasks"],
+    ["completed_retired", "Completed mappings retired"],
     ["calendar_imported", "Calendar items imported"],
     ["created", "Items created"],
     ["todoist_to_calendar", "Changes sent to Calendar"],

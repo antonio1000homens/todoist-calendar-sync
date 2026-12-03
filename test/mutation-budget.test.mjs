@@ -113,7 +113,13 @@ test("worker uses the same budgeted client factory for every reconciliation muta
   assert.match(workerSource, /new ProjectAwareSynchronizer\(state, undefined, budgetedClientFactory\)/);
   assert.match(workerSource, /new Synchronizer\(state, undefined, budgetedClientFactory\)/);
   assert.match(workerSource, /reconcileUnmappedCalendar\([\s\S]*?clientFactory,[\s\S]*?mutationBudget/);
-  assert.match(workerSource, /if \(mutationBudget\.exhausted\) return deferForMutationBudget\("mapped_state"\)/);
+  // At the exact mapped-to-Calendar boundary, the next phase must use a
+  // fresh delivery's budget, not carry on making writes in this invocation.
+  const boundary = workerSource.match(/if \(mutationBudget\.exhausted\) \{([\s\S]*?)\n  \}\n\n  const calendarRecovery/)?.[1] || "";
+  assert.match(boundary, /boundedBudgetContinuation\(continuation,\{phase:"calendar"/);
+  assert.match(boundary, /if \(!planned\) return deferForMutationBudget\("mapped_state"\)/);
+  assert.match(boundary, /await enqueueReconciliationContinuation\(delivery,state,planned\)/);
+  assert.match(boundary, /return\s*\{\s*continuationRequired\s*:\s*false\s*,\s*continuationQueued\s*:\s*true\s*\}/);
 });
 
 test("repair creation and project moves cannot bypass the shared mutation ceiling", async () => {

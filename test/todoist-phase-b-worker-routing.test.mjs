@@ -40,7 +40,7 @@ class State {
   async audit(profile,action,detail){this.audits.push({profile,action,detail});}
 }
 function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:added", incompleteInventory=false,
-  conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false}={}) {
+  conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false, foreignAliases=[]}={}) {
   const task={id:`worker-route-${family.name.replaceAll(" ","-")}`,
     content:`Verify ${family.name}`,description:"",project_id:projectId,
     updated_at:updatedAt,due:{date:family.due,string:family.phrase,is_recurring:true}};
@@ -74,7 +74,7 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
         syncProfile:"home",syncCalendarId:profiles.home.calendarId,syncTaskId:taskId,syncEventId:eventId,
         syncSeriesId:mapping.seriesId,syncMasterEventId:mapping.masterEventId,
         syncActiveInstanceId:mapping.activeInstanceId,syncOriginalStart:mapping.originalStart,
-        syncActiveEffectiveStart:mapping.activeEffectiveStart,syncProgressVersion:"1"};
+        syncActiveEffectiveStart:mapping.activeEffectiveStart,...(mapping.calendarProgressVersion === 1 ? {syncProgressVersion:"1"} : {})};
       const stored={...found,extendedProperties:{...found.extendedProperties,shared}};
       events.set(eventId,stored);return structuredClone(stored);
     },
@@ -125,7 +125,12 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
     async upsertComment(){return {id:"project-comment"};},
   };
   const identities={async put(){},async get(){return undefined;}};
-  const clients=async()=>({calendar,todoist});
+  // Calendar aliases are scoped by the actual requested calendar; sharing
+  // the same fake inventory across profiles manufactures a false conflict.
+  const clients=async profile=>({calendar: profile === "home" ? calendar : {
+    ...calendar, async findByTodoistTaskId(){return undefined;},
+    async listLinkedEventsByTodoistTaskId(){return profile === "work" ? structuredClone(foreignAliases) : [];},
+  },todoist});
   const sync=new OrphanRecoveringSynchronizer(state,undefined,clients,identities);
   const delivery={kind:"todoist",profile:"home",mode:"aws",id:"worker-item-added",
     receivedAt,headers:{},body:JSON.stringify({
@@ -302,3 +307,23 @@ test("month-end provider divergence remains unmirrored instead of flattening rec
   assert.ok(f.state.audits.length>0,"unsupported recurrence is diagnosed");
   assert.equal(f.state.audits.at(-1).detail.outcome,"source_left_unchanged");
 }));
+
+
+test("unmapped same-project recurring update audits competing foreign aliases without selecting either", async () => {
+  const f = setup(fixtures[2], {eventName:"item:updated", foreignAliases:[
+    {id:"foreign-master",status:"confirmed",recurrence:["RRULE:FREQ=WEEKLY"]},
+    {id:"foreign-instance",status:"cancelled",recurringEventId:"foreign-master"},
+  ]});
+  f.events.set("local-master", {id:"local-master",status:"confirmed",etag:"local-etag",
+    summary:f.task.content,start:{date:f.task.due.date},end:{date:"2027-01-09"},
+    recurrence:[fixtures[2].rrule],extendedProperties:{shared:{taskId:f.task.id}}});
+  f.delivery.body=JSON.stringify({event_name:"item:updated",event_data:f.task,
+    event_data_extra:{old_item:structuredClone(f.task)}});
+  await f.sync.process(f.delivery);
+  assert.equal(f.state.audits.at(-1).action,"todoist_recurring_cross_profile_link_conflict");
+  assert.equal(f.state.audits.at(-1).detail.toProfile,"work");
+  assert.equal(f.projectComments.length,0);
+  assert.equal(f.normal.length,0);
+  assert.equal(f.writes.length,0);
+  assert.equal(f.state.mapping,undefined);
+});

@@ -261,6 +261,54 @@ export function selectLinkedCalendarEvent(taskId: string, candidates: CalendarEv
   return distinct[0];
 }
 
+/** Read-only lineage resolution for live recurring task upserts. Ordinary
+ * standalone and deletion lookups retain the strict unique-ID selector. */
+export async function resolveLiveRecurringCalendarAlias(
+  taskId: string, candidates: CalendarEvent[], profile: Profile,
+  getEvent: (id: string) => Promise<CalendarEvent>,
+): Promise<CalendarEvent | undefined> {
+  const distinct = [...new Map(candidates.map(event => [event.id, event])).values()];
+  if (!distinct.length || distinct.length === 1 && !distinct[0].recurringEventId
+    && (!distinct[0].recurrence?.length || distinct[0].status === "cancelled"))
+    return selectLinkedCalendarEvent(taskId, distinct);
+  const reject = (): never => { throw new AmbiguousCalendarLinkError(taskId, distinct); };
+  const parents = new Set(distinct.map(event => event.recurringEventId
+    || (event.recurrence?.length ? event.id : undefined)).filter(Boolean));
+  if (parents.size !== 1) return reject();
+  const masterId = [...parents][0]!;
+  if (distinct.some(event => event.id === masterId
+    ? Boolean(event.recurringEventId) || event.status !== "confirmed" || !event.recurrence?.length
+    : event.recurringEventId !== masterId || !["confirmed", "cancelled"].includes(event.status || "")
+      || !event.originalStartTime?.date && !event.originalStartTime?.dateTime)) return reject();
+  let master: CalendarEvent;
+  try { master = await getEvent(masterId); }
+  catch (error) {
+    if ([404, 410].includes(Number((error as {status?: number}).status))) return reject();
+    throw error;
+  }
+  if (master.id !== masterId || master.recurringEventId || master.status !== "confirmed"
+    || !master.recurrence?.length || !master.etag) return reject();
+  const listedMaster = distinct.find(event => event.id === masterId);
+  if (listedMaster && (!listedMaster.etag || listedMaster.etag !== master.etag)) return reject();
+  const compatible = (event: CalendarEvent): boolean => {
+    const shared = event.extendedProperties?.shared || {};
+    return shared.taskId === taskId
+      && (!shared.syncTaskId || shared.syncTaskId === taskId)
+      && (!shared.syncProfile || shared.syncProfile === profile)
+      && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+      && (!shared.syncSchemaVersion || shared.syncSchemaVersion === "2")
+      && (!shared.syncMasterEventId || shared.syncMasterEventId === masterId)
+      && (!shared.syncEventId || shared.syncEventId === masterId || shared.syncEventId === event.id)
+      && (!shared.syncSeriesId || [masterId, taskId, master.iCalUID].includes(shared.syncSeriesId))
+      && (!event.iCalUID || !master.iCalUID || event.iCalUID === master.iCalUID)
+      && shared.syncHistoryOnly !== "true" && !shared.syncHistorySuccessorId;
+  };
+  if (!compatible(master) || distinct.some(event => !compatible(event))) return reject();
+  const seriesIds = new Set([master, ...distinct].map(event => event.extendedProperties?.shared?.syncSeriesId).filter(Boolean));
+  if (seriesIds.size > 1) return reject();
+  return master;
+}
+
 /** Deletion-only exception to strict alias selection. A cancelled occurrence
  * is not an independent projection if its provider-native parent is proven
  * cancelled too. Never use this exception for ordinary upserts. */
@@ -397,13 +445,16 @@ export class GoogleCalendar {
 
   /** Ensure both provider directions can rediscover the exact task/master pair. */
   async ensureTaskCorrelation(eventId: string, taskId: string, expectedTaskId?: string,
-    mapping?: Partial<Mapping>): Promise<CalendarEvent> {
+    mapping?: Partial<Mapping>, expectedEtag?: string): Promise<CalendarEvent> {
     if (!exactProviderIdentifier(eventId) || !exactProviderIdentifier(taskId)
       || (expectedTaskId !== undefined && !exactProviderIdentifier(expectedTaskId))) {
       throw new Error("Calendar correlation requires exact event and task IDs");
     }
     const current = await this.getEvent(eventId);
     if (current?.id !== eventId) throw new Error("Calendar correlation readback did not match the exact event ID");
+    if (expectedEtag !== undefined && (!expectedEtag || current.etag !== expectedEtag)) {
+      throw Object.assign(new Error("Calendar master changed before guarded correlation"), { status: 412 });
+    }
     const shared = current.extendedProperties?.shared || {};
     const existingTaskId = exactProviderIdentifier(shared.taskId);
     if (shared.taskId !== undefined && !existingTaskId) {
@@ -622,9 +673,13 @@ export class GoogleCalendar {
     throw new Error("Calendar full inventory exceeded the page limit");
   }
 
-  async findByTodoistTaskId(taskId: string): Promise<CalendarEvent | undefined> {
-    // Existing sync uses an exact UNIQUE candidate, never the first result.
-    return selectLinkedCalendarEvent(taskId, await this.listLinkedEventsByTodoistTaskId(taskId));
+  async findByTodoistTaskId(taskId: string, liveRecurringProfile?: Profile): Promise<CalendarEvent | undefined> {
+    const candidates = await this.listLinkedEventsByTodoistTaskId(taskId);
+    // Opt in only for ordinary upserts of an independently verified live
+    // recurring task. Destructive paths must keep strict alias selection.
+    return liveRecurringProfile && profiles[liveRecurringProfile].calendarId === this.calendarId
+      ? resolveLiveRecurringCalendarAlias(taskId, candidates, liveRecurringProfile, id => this.getEvent(id))
+      : selectLinkedCalendarEvent(taskId, candidates);
   }
 
   /**
@@ -1323,6 +1378,35 @@ export class Todoist {
       projectIds:[...projectIds],fullSyncDateUtc:snapshot.full_sync_date_utc,...(timeZone?{timeZone}:{})};
   }
 
+  /** Read active-item changes from the Sync API without requesting task notes.
+   * This is a candidate source for capturing future completion transitions;
+   * callers must still validate `checked`, completion time and exact mapping. */
+  async readTodoistItemChanges(syncToken: string): Promise<{
+    fullSync: boolean; syncToken: string; tasks: TodoistTask[];
+  }> {
+    if (typeof syncToken !== "string" || !syncToken.trim())
+      throw new Error("Todoist incremental Sync API requires a sync token");
+    const body = new URLSearchParams({ sync_token: syncToken,
+      resource_types: JSON.stringify(["items"]) });
+    const response = await this.syncRequest<{ full_sync?: unknown; sync_token?: unknown; items?: unknown }>(
+      body, MAX_TODOIST_INVENTORY_RESPONSE_BYTES);
+    if (typeof response.full_sync !== "boolean" || typeof response.sync_token !== "string"
+      || !response.sync_token || !Array.isArray(response.items))
+      throw new Error("Todoist item Sync API response was incomplete");
+    const tasks: TodoistTask[] = [];
+    for (const item of response.items) {
+      if (!item || typeof item !== "object") throw new Error("Todoist item Sync API returned an invalid item");
+      const task = item as TodoistTask & { checked?: unknown };
+      if (typeof task.id !== "string" || !task.id || typeof task.checked !== "boolean")
+        throw new Error("Todoist item Sync API returned an item without exact identity or checked state");
+      if (task.is_completed !== undefined && task.is_completed !== task.checked)
+        throw new Error("Todoist item Sync API returned conflicting completion fields");
+      tasks.push({ ...task, is_completed: task.checked });
+      if (tasks.length > 100000) throw new Error("Todoist item Sync API exceeded the bounded item limit");
+    }
+    return { fullSync: response.full_sync, syncToken: response.sync_token, tasks };
+  }
+
   private async readTasks(projectId?:string): Promise<TodoistTask[]> {
     const tasks=new Map<string,TodoistTask>();
     const seenCursors=new Set<string>();
@@ -1382,9 +1466,17 @@ export class Todoist {
       const pending = scope?.exactTasks.get(key);
       if (pending) return structuredClone(await pending);
     }
-    const loading = this.request<TodoistTask>(`/tasks/${encodeURIComponent(taskId)}`).then(task => {
+    const loading = this.request<TodoistTask & { checked?: unknown }>(`/tasks/${encodeURIComponent(taskId)}`).then(task => {
       if (!task || task.id !== taskId) throw new Error("Todoist task readback did not match the exact task ID");
-      return task;
+      // REST v1 calls this field `checked`; the synchronizer's internal model
+      // uses `is_completed`. A disagreement is unsafe to interpret as either
+      // an active task or a terminal completion.
+      if (task.checked !== undefined && typeof task.checked !== "boolean")
+        throw new Error("Todoist task readback has an invalid checked field");
+      if (typeof task.checked === "boolean" && task.is_completed !== undefined
+        && task.is_completed !== task.checked)
+        throw new Error("Todoist task readback has conflicting completion fields");
+      return typeof task.checked === "boolean" ? { ...task, is_completed: task.checked } : task;
     });
     if (scope) {
       scope.exactTasks.set(key, loading);

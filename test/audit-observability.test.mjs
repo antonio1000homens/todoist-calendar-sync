@@ -250,3 +250,43 @@ test("a resolved conflict reappearing unchanged receives a new retained incident
   assert.equal(afterResolution, "incident-2");
   assert.notEqual(afterResolution, first);
 });
+
+
+test("stale shared identity mismatches survive both audit and CloudWatch sanitization", () => {
+  const raw = {
+    sharedPropertyMismatches: [
+      { property: "syncSeriesId", observed: "missing-task", expected: "series@example.test", title: "private title" },
+      { property: "syncRecurrenceOwner", observed: "todoist", expected: "not todoist" },
+      { property: "syncHistoryOnly", observed: "false", expected: "absent or empty" },
+      { property: "syncHistoryMasterId", observed: "private notes with spaces", expected: "absent or empty" },
+      { property: "access_token", observed: "secret", expected: "secret" },
+    ],
+    masterSharedPropertyMismatches: [{ property: "syncProfile", observed: "work", expected: "home" }],
+    activeSharedPropertyMismatches: [{ property: "syncMasterEventId", observed: "https://example.test/private", expected: "master-1" }],
+    description: "private notes",
+  };
+  const expected = {
+    sharedPropertyMismatches: [
+      { property: "syncSeriesId", observed: "missing-task", expected: "series@example.test" },
+      { property: "syncRecurrenceOwner", observed: "todoist", expected: "not todoist" },
+      { property: "syncHistoryOnly", observed: "false", expected: "absent or empty" },
+      { property: "syncHistoryMasterId", observed: "[redacted]", expected: "absent or empty" },
+    ],
+    masterSharedPropertyMismatches: [{ property: "syncProfile", observed: "work", expected: "home" }],
+    activeSharedPropertyMismatches: [{ property: "syncMasterEventId", observed: "[redacted]", expected: "master-1" }],
+  };
+  const stored = sanitizeTelemetryDetail(raw);
+  assert.deepEqual(stored, expected);
+  assert.deepEqual(sanitizeTelemetryDetail(stored), expected);
+  const original = console.log, lines = [];
+  console.log = line => lines.push(line);
+  try {
+    logEvent("calendar_snapshot_stale_recurring_link_cleanup_declined", stored, "state-repository");
+  } finally {
+    console.log = original;
+  }
+  assert.deepEqual(JSON.parse(lines[0]), {
+    level: "info", event: "calendar_snapshot_stale_recurring_link_cleanup_declined",
+    component: "state-repository", ...expected,
+  });
+});
