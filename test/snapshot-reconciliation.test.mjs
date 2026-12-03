@@ -1577,3 +1577,26 @@ for(const scenario of ["safe","reopened","recurring","young","foreign_claim","ca
     if(scenario==="safe"){assert.equal(leases,2);assert.equal(releases,1);assert.ok(reads>=2);}
   });
 }
+
+for(const scenario of ["young","mature","foreign_claim","reopened","missing_tag","changed_version"]){
+  test("commentless legacy orphan: "+scenario,async()=>{
+    const m={profile:"home",taskId:"legacy-orphan",eventId:"legacy-event",updatedAt:"2020-01-01T00:00:00Z"};
+    const old="2020-01-01T00:00:00Z",start={date:"2020-01-01"};
+    let candidate,retired=0,released=0,reads=0;
+    const state={async syncBlocked(){return false;},async audit(){},
+      async recordOrphanRetirementCandidate(_m,version){candidate={firstAbsentAt:scenario==="young"?new Date().toISOString():old,calendarVersion:version};},
+      async getOrphanRetirementCandidate(){return candidate;},async clearOrphanRetirementCandidate(){candidate=undefined;},
+      async beginMappingRetirement(){return "lease";},async endMappingRetirement(){released++;},
+      async retireConfirmedOrphanStandaloneMapping(){retired++;return true;}};
+    const claim={id:"foreign",project_id:WORK,content:serializeMappingComment({...m,profile:"work",projectId:WORK,mappingRevision:1},WORK)};
+    const pair={todoist:{async getTask(){if(scenario==="reopened")return task({id:m.taskId});throw Object.assign(new Error("gone"),{status:404});},
+      async listProjectComments(project){return scenario==="foreign_claim"&&project===WORK?[claim]:[];}},
+      calendar:{async getEvent(){reads++;return event({id:m.eventId,start,etag:scenario==="changed_version"&&reads>1?"v2":"v1",
+        extendedProperties:{shared:scenario==="missing_tag"?{}:{taskId:m.taskId}}});}}};
+    const reconciler=new SnapshotReconciler(state,async()=>pair);
+    assert.equal(await reconciler.reconcileCommentlessLegacyOrphan("home",m,pair),scenario==="mature"?"orphan_retired":"blocked");
+    assert.equal(retired,scenario==="mature"?1:0);
+    if(scenario==="mature")assert.equal(released,1);
+    if(scenario==="foreign_claim"||scenario==="reopened"||scenario==="missing_tag"||scenario==="changed_version")assert.equal(candidate,undefined);
+  });
+}
