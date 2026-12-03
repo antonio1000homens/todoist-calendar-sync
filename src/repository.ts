@@ -79,10 +79,16 @@ const deletionSnapshotFields = [
   "previousOccurrence", "startedAt", "completedAt", "expiresAt",
 ];
 
-function isLegacyEventRecurrence(row: Record<string, unknown>): boolean {
-  // The retired recordRecurrence writer stored exactly these four attributes.
-  return Object.keys(row).length === 4
-    && Object.hasOwn(row, "pk") && row.sk === "STATE"
+function isLegacyEventRecurrence(row: Record<string, unknown>, profile: Profile, eventId: string): boolean {
+  // Historical writers stored the four base attributes, optionally with the
+  // exact profile lookup-index pair. No ownership or other metadata is allowed.
+  const base = ["pk", "sk", "updatedAt", "recurrence"];
+  const hasLookup = Object.hasOwn(row, "lookupPk") || Object.hasOwn(row, "lookupSk");
+  const fields = hasLookup ? [...base, "lookupPk", "lookupSk"] : base;
+  return Object.keys(row).length === fields.length
+    && fields.every(field => Object.hasOwn(row, field))
+    && row.pk === `RECURRENCE#${profile}#${eventId}` && row.sk === "STATE"
+    && (!hasLookup || row.lookupPk === `PROFILE#${profile}` && row.lookupSk === `RECURRENCE#${eventId}`)
     && typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt))
     && Array.isArray(row.recurrence) && row.recurrence.length > 0
     && row.recurrence.every(rule => typeof rule === "string" && rule.length > 0);
@@ -1777,7 +1783,8 @@ export class StateRepository {
     const readCapacityUnits=snapshots.reduce((sum,result)=>sum+Number(result.ConsumedCapacity?.CapacityUnits||0),0);
     const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [];
     const legacyRowIndex = keys.findIndex(({ pk }, index) =>
-      pk === legacyKey && snapshots[index].Item && isLegacyEventRecurrence(snapshots[index].Item));
+      pk === legacyKey && legacyEventId !== undefined && snapshots[index].Item
+        && isLegacyEventRecurrence(snapshots[index].Item, profile, legacyEventId));
     let identityConflict=false;
     for(let i=0;i<keys.length;i++) {
       const row=snapshots[i].Item;
