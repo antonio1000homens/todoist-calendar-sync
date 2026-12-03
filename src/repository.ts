@@ -2690,6 +2690,7 @@ export class StateRepository {
     // On interruption the comment remains discoverable; a fresh positive
     // terminal task and the same cancelled event can finish the comment-only
     // cleanup even if the exact historical rows were already retired.
+    let metadataIdentity:string|null=null;
     if(cancelledVersion){
       const proofKeys=[key(`COMPLETED_EVENT#${profile}#${eventId}`),key(`COMPLETED_TASK#${profile}#${taskId}`,`EVENT#${eventId}`)];
       const baselineKey=key(`BASELINE#${profile}#TASK#${taskId}`,"RECONCILE");
@@ -2698,6 +2699,7 @@ export class StateRepository {
       const proofs=[eventProof.Item,taskProof.Item], baseline=baselineRead.Item;
       if(proofs.some(row=>row&&(!standaloneCompletionMatches(row,mapping)
         ||nowMs-Date.parse(String(row.completedAt))<standaloneGraceMs)))return undefined;
+      metadataIdentity=createHash("sha256").update(JSON.stringify([proofs.map(row=>row?[row.completedAt,row.expiresAt??null]:null),baseline?.updatedAt??null])).digest("hex");
       const cutoff=Math.min(Date.parse(completedAt),...proofs.filter(Boolean).map(row=>Date.parse(String(row!.completedAt))));
       if(baseline&&(typeof baseline.updatedAt!=="string"||!Number.isFinite(Date.parse(baseline.updatedAt))
         ||Date.parse(baseline.updatedAt)>cutoff))return undefined;
@@ -2711,7 +2713,7 @@ export class StateRepository {
       tx.push(existingToken?{Delete:baselineOperation}:{ConditionCheck:baselineOperation});
     }
     const identity=createHash("sha256").update(JSON.stringify([profile,taskId,eventId,mapping.projectCommentId,
-      mapping.mappingRevision,mapping.updatedAt,completedAt,cancelledVersion||null])).digest("hex");
+      mapping.mappingRevision,mapping.updatedAt,completedAt,cancelledVersion||null,metadataIdentity])).digest("hex");
     if(existingToken) tx.push({ConditionCheck:{TableName:table,Key:lock,
       ConditionExpression:"#token = :token AND mappingIdentity = :identity AND leaseUntilMs > :now",
       ExpressionAttributeNames:{"#token":"token"},ExpressionAttributeValues:{":token":token,":identity":identity,":now":nowMs}}});
