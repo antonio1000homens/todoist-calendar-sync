@@ -119,7 +119,7 @@ test("worker uses the same budgeted client factory for every reconciliation muta
   assert.match(boundary, /boundedBudgetContinuation\(continuation,\{phase:"calendar"/);
   assert.match(boundary, /if \(!planned\) return deferForMutationBudget\("mapped_state"\)/);
   assert.match(boundary, /await enqueueReconciliationContinuation\(delivery,state,planned\)/);
-  assert.match(boundary, /return \{ continuationRequired:false,continuationQueued:true \}/);
+  assert.match(boundary, /return\s*\{\s*continuationRequired\s*:\s*false\s*,\s*continuationQueued\s*:\s*true\s*\}/);
 });
 
 test("repair creation and project moves cannot bypass the shared mutation ceiling", async () => {
