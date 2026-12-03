@@ -1533,26 +1533,53 @@ export class SnapshotReconciler {
       || await this.state.explicitlyExcluded?.(profile,{eventId:masterId})) return "excluded";
     if (await this.state.syncBlocked?.(profile,{taskId:first.taskId,eventId:aliasId})
       || await this.state.syncBlocked?.(profile,{eventId:masterId})) return block("identity_control");
+    let commentBlockReason="provider_project_comments_unverified";
     const readComments=async()=>{
+      const ids=[first.taskId,masterId,aliasId];
       const index=buildProjectMappingIndex(await clients.todoist.listProjectComments(projectId,true));
-      const related=index.parsed.filter(entry=>entry.payload.taskId===first.taskId
-        || [masterId,aliasId].includes(entry.payload.eventId)
-        || [masterId,aliasId].includes(entry.payload.masterEventId||"")
-        || [masterId,aliasId].includes(entry.payload.activeInstanceId||""));
-      if (related.length!==2 || index.malformed.some(entry=>[first.taskId,masterId,aliasId]
-        .some(id=>entry.comment.content?.includes(id)))) return undefined;
+      const related=index.parsed.filter(entry=>ids.some(id=>[entry.payload.taskId,entry.payload.eventId,
+        entry.payload.seriesId,entry.payload.masterEventId,entry.payload.activeInstanceId].includes(id)));
+      if(index.malformed.some(entry=>ids.some(id=>entry.comment.content?.includes(id)))){
+        commentBlockReason="alias_comment_malformed_related_claim";return undefined;
+      }
+      if(related.length!==2){commentBlockReason="alias_comment_related_count_not_two";return undefined;}
       const master=related.find(entry=>entry.payload.eventId===masterId && entry.comment.id===persisted.projectCommentId);
       const alias=related.find(entry=>entry.payload.eventId===aliasId);
-      if (!master || !alias || [master,alias].some(entry=>entry.payload.taskId!==first.taskId
-        || entry.payload.profile!==profile || entry.payload.projectId!==projectId
-        || entry.comment.project_id!==projectId || entry.comment.task_id || entry.comment.is_deleted
-        || entry.payload.seriesId || entry.payload.masterEventId || entry.payload.activeInstanceId
-        || entry.payload.recurrenceOwner || entry.payload.calendarNativeRecurring || entry.payload.todoistPhaseBVersion)
-        || Date.parse(alias.payload.updatedAt)>Date.parse(master.payload.updatedAt)) return undefined;
+      if(!master||!alias){commentBlockReason="alias_comment_exact_pair_missing";return undefined;}
+      // The complete project-scoped inventory proves project membership
+      // when the provider omits its optional project_id field. An explicit
+      // mismatch, a task comment, or a conflicting payload still fails closed.
+      if([master,alias].some(entry=>entry.payload.taskId!==first.taskId
+        ||entry.payload.profile!==profile||entry.payload.projectId!==projectId
+        ||entry.comment.project_id!=null&&entry.comment.project_id!==projectId
+        ||entry.comment.task_id||entry.comment.is_deleted
+        ||entry.payload.calendarId&&entry.payload.calendarId!==profiles[profile].calendarId)){
+        commentBlockReason="alias_comment_identity_mismatch";return undefined;
+      }
+      if([master,alias].some(entry=>entry.payload.seriesId||entry.payload.masterEventId||entry.payload.activeInstanceId
+        ||entry.payload.recurrenceOwner||entry.payload.calendarNativeRecurring||entry.payload.todoistPhaseBVersion
+        ||entry.payload.originalStart||entry.payload.activeEffectiveStart||entry.payload.calendarProgressVersion
+        ||entry.payload.completedThroughOriginalStart)){
+        commentBlockReason="alias_comment_recurrence_claim";return undefined;
+      }
+      if(Date.parse(alias.payload.updatedAt)>Date.parse(master.payload.updatedAt)){
+        commentBlockReason="alias_comment_newer_than_master";return undefined;
+      }
+      for(const p of Object.keys(profiles) as Profile[]){
+        if(p===profile)continue;
+        const other=(await this.clients(p)).todoist;
+        if(typeof other.listProjectComments!=="function"){commentBlockReason="alias_comment_other_inventory_unavailable";return undefined;}
+        const claims=buildProjectMappingIndex(await other.listProjectComments(profiles[p].todoistProjectId,true));
+        if(claims.parsed.some(e=>ids.some(id=>[e.payload.taskId,e.payload.eventId,e.payload.seriesId,
+          e.payload.masterEventId,e.payload.activeInstanceId].includes(id)))
+          ||claims.malformed.some(e=>ids.some(id=>e.comment.content?.includes(id)))){
+          commentBlockReason="alias_comment_foreign_claim";return undefined;
+        }
+      }
       return {master,alias};
     };
     const comments=await readComments();
-    if (!comments) return block("provider_project_comments_unverified");
+    if (!comments) return block(commentBlockReason);
     const verifyCalendar=async()=>{
       const master=await this.currentEvent(clients.calendar,masterId);
       const alias=await this.currentEvent(clients.calendar,aliasId);
@@ -1569,7 +1596,8 @@ export class SnapshotReconciler {
     const task=await this.currentTask(clients.todoist,first.taskId);
     if (task && (task.id!==first.taskId || task.project_id!==projectId)) return block("task_identity_changed");
     const fresh=await readComments();
-    if (!fresh || fresh.master.comment.content!==comments.master.comment.content
+    if(!fresh)return block(commentBlockReason);
+    if (fresh.master.comment.content!==comments.master.comment.content
       || fresh.alias.comment.content!==comments.alias.comment.content || fresh.alias.comment.id!==comments.alias.comment.id
       || await verifyCalendar()!==calendarVersion) return block("provider_evidence_changed");
     const result=await this.state.purgeObsoleteLegacyOccurrenceAlias(
@@ -1578,15 +1606,25 @@ export class SnapshotReconciler {
     // Only delete the verified obsolete PROJECT comment; never the master
     // comment or a task comment. A retry can fence an already absent alias.
     const after=await readComments();
-    if (!after || after.alias.comment.id!==fresh.alias.comment.id || after.alias.comment.content!==fresh.alias.comment.content
+    if(!after)return block(commentBlockReason);
+    if (after.alias.comment.id!==fresh.alias.comment.id || after.alias.comment.content!==fresh.alias.comment.content
       || after.master.comment.content!==fresh.master.comment.content || await verifyCalendar()!==calendarVersion)
       return block("provider_evidence_changed_after_alias_cleanup");
     let oldComment;
     try { oldComment=await clients.todoist.getComment(after.alias.comment.id); }
     catch(error) { if (Number((error as {status?:number}).status)!==404) throw error; }
     if (oldComment && !oldComment.is_deleted) {
-      if (oldComment.id!==after.alias.comment.id || oldComment.project_id!==projectId || oldComment.task_id
+      if (oldComment.id!==after.alias.comment.id || oldComment.project_id!=null && oldComment.project_id!==projectId || oldComment.task_id
         || oldComment.content!==after.alias.comment.content) return block("obsolete_comment_changed");
+      // Recheck the exact master/alias state after the direct comment read.
+      // No provider delete if a new occurrence owner has appeared.
+      const finalComments=await readComments();
+      if(!await this.state.mutationAllowed(profile)||!finalComments||finalComments.alias.comment.id!==oldComment.id
+        ||finalComments.alias.comment.content!==oldComment.content||finalComments.master.comment.content!==after.master.comment.content
+        ||await verifyCalendar()!==calendarVersion)return block("alias_comment_final_verification_changed");
+      const finalGuard=await this.state.purgeObsoleteLegacyOccurrenceAlias(
+        mappingFromProjectMappingComment(after.master),mappingFromProjectMappingComment(after.alias));
+      if(!finalGuard.ok)throw new VerifiedDeletionCleanupError(finalGuard.outcome);
       await clients.todoist.deleteComment(oldComment.id);
     }
     const final=buildProjectMappingIndex(await clients.todoist.listProjectComments(projectId,true));
