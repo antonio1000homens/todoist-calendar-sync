@@ -2197,7 +2197,16 @@ export class SnapshotReconciler {
       ?? (await this.reconcileExistingRecurrence(profile))
       ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
 
-    const tasks = (await clients.todoist.listTasks()).slice().sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const tasks = (await clients.todoist.listTasks()).slice();
+    // A partially handled task can disappear from the inventory between chunks.
+    // Re-read its exact ID before treating absence as terminal; never recreate
+    // from the stale continuation payload.
+    const pendingRetryId = continuation?.retryTaskId;
+    if (pendingRetryId && !tasks.some(task => task.id === pendingRetryId)) {
+      const live = await this.currentTask(clients.todoist, pendingRetryId);
+      if (live && live.id === pendingRetryId && live.project_id === profiles[profile].todoistProjectId) tasks.push(live);
+    }
+    tasks.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const taskById = new Map(tasks.map((task) => [task.id, task]));
     const mappings = (await this.providerMappings(profile, clients.todoist)).slice().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
     await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
@@ -2216,6 +2225,14 @@ export class SnapshotReconciler {
       counts.recurrence_unverified += recurrence.unverified;
     }
     let processedCandidates = 0;
+    // An incomplete candidate which lost both its mapping and task cannot
+    // be declared reconciled merely because a provider inventory omitted it.
+    // Retain a review outcome instead of manufacturing deletion authority.
+    if (pendingRetryId && !mappedTaskIds.has(pendingRetryId) && !taskById.has(pendingRetryId)) {
+      counts.blocked += 1;
+      processedCandidates += 1;
+      await this.state.audit(profile,"todoist_snapshot_reconcile_budget_retry_identity_missing_blocked",{taskId:pendingRetryId});
+    }
     const nextSequence = (continuation?.sequence || 0) + 1;
 
     const finishChunk = async (next: ReconciliationContinuation, budgetDeferred = false, budgetCannotFit = false): Promise<SnapshotReconciliationResult> => {
@@ -2247,7 +2264,7 @@ export class SnapshotReconciler {
             .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "mapped", taskId: mapping.taskId, eventId: mapping.eventId }));
         } catch (error) {
           if (!isMutationBudgetExhausted(error)) throw error;
-          return finishChunk({ sequence: nextSequence, phase: "mapped", afterTaskId: lastCompletedTaskId }, true, error.requested > error.limit);
+          return finishChunk({ sequence: nextSequence, phase: "mapped", afterTaskId: lastCompletedTaskId, retryTaskId: mapping.taskId }, true, error.requested > error.limit);
         }
         counts[outcome] += 1;
         if (isResolvedConflictOutcome(outcome)) {
