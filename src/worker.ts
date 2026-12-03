@@ -611,7 +611,7 @@ const handleDeliveries = async (event: Parameters<SQSHandler>[0], context: Conte
         const reconciliation = await processReconciliation(reconcileDelivery, state);
         if (!reconciliation.continuationRequired && !reconciliation.continuationQueued && delivery.reconcile?.generation) {
           const current = await state.getReconciliationState(delivery.profile);
-          if (current?.generation === delivery.reconcile.generation) {
+          if (current?.generation === delivery.reconcile.generation && !current.pending) {
             const pending = current.pendingRefreshRefs || [];
             const followUp = current.followUpRefreshRefs || [];
             const followUpKeys = new Set(followUp.map(ref => `${ref.profile}:${ref.side}:${ref.id}`));
