@@ -111,6 +111,7 @@ type ReconcileOutcome =
 export interface SnapshotReconciliationResult {
   continuation?: ReconciliationContinuation;
   budgetDeferred?: boolean;
+  budgetCannotFit?: boolean;
   processedCandidates: number;
   counts: Record<ReconcileOutcome, number>;
   recurrence?: RecurrenceReconciliationSummary;
@@ -2217,7 +2218,7 @@ export class SnapshotReconciler {
     let processedCandidates = 0;
     const nextSequence = (continuation?.sequence || 0) + 1;
 
-    const finishChunk = async (next: ReconciliationContinuation, budgetDeferred = false): Promise<SnapshotReconciliationResult> => {
+    const finishChunk = async (next: ReconciliationContinuation, budgetDeferred = false, budgetCannotFit = false): Promise<SnapshotReconciliationResult> => {
       await this.state.audit(profile, "todoist_snapshot_reconcile_chunk_completed", {
         processedCandidates,
         candidateLimit: maxCandidates,
@@ -2227,7 +2228,7 @@ export class SnapshotReconciler {
         counts,
         recurrence,
       });
-      return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}) };
+      return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}), ...(budgetCannotFit ? { budgetCannotFit: true } : {}) };
     };
 
     if (!continuation || continuation.phase === "mapped") {
@@ -2246,7 +2247,7 @@ export class SnapshotReconciler {
             .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "mapped", taskId: mapping.taskId, eventId: mapping.eventId }));
         } catch (error) {
           if (!isMutationBudgetExhausted(error)) throw error;
-          return finishChunk({ sequence: nextSequence, phase: "mapped", afterTaskId: lastCompletedTaskId }, true);
+          return finishChunk({ sequence: nextSequence, phase: "mapped", afterTaskId: lastCompletedTaskId }, true, error.requested > error.limit);
         }
         counts[outcome] += 1;
         if (isResolvedConflictOutcome(outcome)) {
@@ -2290,7 +2291,7 @@ export class SnapshotReconciler {
           .catch((error: unknown) => this.handleCandidateError(profile, error, { stage: "unmapped", taskId: task.id }));
       } catch (error) {
         if (!isMutationBudgetExhausted(error)) throw error;
-        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: lastCompletedUnmappedId, retryTaskId: task.id }, true);
+        return finishChunk({ sequence: nextSequence, phase: "unmapped", afterTaskId: lastCompletedUnmappedId, retryTaskId: task.id }, true, error.requested > error.limit);
       }
       counts[outcome] += 1;
       if (isResolvedConflictOutcome(outcome)) {
