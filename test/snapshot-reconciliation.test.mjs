@@ -1600,3 +1600,32 @@ for(const scenario of ["young","mature","foreign_claim","reopened","missing_tag"
     if(scenario==="foreign_claim"||scenario==="reopened"||scenario==="missing_tag"||scenario==="changed_version")assert.equal(candidate,undefined);
   });
 }
+
+for(const scenario of ["cancelled","changed_version","foreign_tag","recurring","restored","state_conflict","delete_retry"]){
+  test("cancelled Calendar completed comment: "+scenario,async()=>{
+    const m={...mapping(),projectCommentId:"cancelled-comment",mappingRevision:1,updatedAt:"2020-01-01T00:00:00Z"};
+    const done=task({id:m.taskId,is_completed:true,completed_at:"2020-01-02T00:00:00Z",due:{date:"2020-01-01",is_recurring:false}});
+    let comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
+    let deletes=0,reads=0,cleans=0,releases=0,fail=scenario==="delete_retry";
+    const state={async mutationAllowed(){return true;},async syncBlocked(){return false;},
+      async fenceMissingCalendarCompletedComment(_m,_at,token,version){
+        assert.equal(version,"cancelled:v1");
+        if(token){if(scenario==="state_conflict")return undefined;cleans++;}
+        return token||"lease";
+      },async endMappingRetirement(){releases++;}};
+    const pair={todoist:{async listProjectComments(p){return p===HOME&&comment?[comment]:[];},async getTask(){return done;},
+      async getComment(){return comment;},async deleteComment(){assert.ok(cleans>0,"metadata first");if(fail){fail=false;throw Error("interrupted");}deletes++;comment=undefined;}},
+      calendar:{async getEvent(){reads++;return event({id:m.eventId,status:scenario==="restored"?"confirmed":"cancelled",
+        etag:scenario==="changed_version"&&reads>1?"v2":"v1",
+        recurringEventId:scenario==="recurring"?"master":undefined,
+        extendedProperties:{shared:scenario==="foreign_tag"?{taskId:"foreign"}:{}}});}}};
+    const reconciler=new SnapshotReconciler(state,async()=>pair);
+    if(scenario==="delete_retry"){
+      await assert.rejects(()=>reconciler.retireMissingCalendarCompletedComment("home",m,done,pair,true),/interrupted/);
+      assert.ok(comment);assert.equal(releases,1);
+    }
+    const success=scenario==="cancelled"||scenario==="delete_retry";
+    assert.equal(await reconciler.retireMissingCalendarCompletedComment("home",m,done,pair,true),success);
+    assert.equal(deletes,success?1:0);
+  });
+}
