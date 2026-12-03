@@ -279,6 +279,56 @@ test("real DynamoDB Local retirement transactions", async t => {
       for (const k of [...maps,eventProof]) assert.equal(await get(k), undefined);
       assert.equal(await begin(), undefined);
     });
+
+    await t.test("obsolete occurrence cleanup preserves master indexes and atomically rejects changed alias ownership", async () => {
+      const {profiles}=await import("../../dist/config.js");
+      const master={profile:"home",taskId:"local-alias-task",eventId:"local-alias-master",
+        projectId:profiles.home.todoistProjectId,projectCommentId:"local-master-comment",mappingRevision:1,updatedAt:old};
+      const alias={...master,eventId:master.eventId+"_20200101",projectCommentId:"local-old-comment",
+        updatedAt:"2020-01-01T00:00:00Z"};
+      const taskKey=key(`TASK#home#${master.taskId}`,"MAP");
+      const ownerKey=key(`TASKOWNER#${master.taskId}`,"MAP");
+      const masterKey=key(`EVENT#home#${master.eventId}`,"MAP");
+      const aliasKey=key(`EVENT#home#${alias.eventId}`,"MAP");
+      const versionKey=key(`VERSION#TASK#${master.taskId}`);
+      const control=key(`SYNC_CONTROL#home:calendar:${master.eventId}`);
+      const {projectCommentId,mappingRevision,...legacy}=alias;
+      const oldRow={...legacy,commentId:projectCommentId,lookupPk:"PROFILE#home",lookupSk:`MAPPING#EVENT#${alias.eventId}`};
+      await put(taskKey,master);await put(ownerKey,master);await put(aliasKey,oldRow);await put(versionKey,{updatedAt:old});
+      const cleanup=()=>state.purgeObsoleteLegacyOccurrenceAlias(master,alias);
+      for (const changed of [{taskId:"foreign"},{seriesId:"new-series"},{commentId:"foreign-comment"}]) {
+        await put(aliasKey,{...oldRow,...changed});
+        assert.deepEqual(await cleanup(),{ok:false,deletedCount:0,outcome:"identity_conflict"});
+      }
+      await put(aliasKey,oldRow);
+      await put(control,{excluded:true});
+      assert.deepEqual(await cleanup(),{ok:false,deletedCount:0,outcome:"transaction_conflict"});
+      assert.ok(await get(aliasKey));await del(control);
+      const transport=documentClient.send;
+      for(const race of ["master","alias","missing-master"]) {
+        let injected=false;
+        documentClient.send=async command=>{
+          if(!injected && command.input.TransactItems) {
+            injected=true;
+            if(race==="master") await put(taskKey,{...master,mappingRevision:2});
+            else if(race==="alias") await put(aliasKey,{...oldRow,commentId:"new-comment"});
+            else await put(masterKey,{...master,mappingRevision:2});
+          }
+          return transport.call(documentClient,command);
+        };
+        try {
+          assert.deepEqual(await cleanup(),{ok:false,deletedCount:0,outcome:"transaction_conflict"});
+          assert.equal(injected,true);assert.ok(await get(aliasKey));assert.ok(await get(ownerKey));
+        } finally {documentClient.send=transport;}
+        await put(taskKey,master);await put(aliasKey,oldRow);await del(masterKey);
+      }
+      assert.deepEqual(await cleanup(),{ok:true,deletedCount:1,outcome:"deleted"});
+      assert.equal(await get(aliasKey),undefined);
+      assert.deepEqual(await get(taskKey),{...master,...taskKey});
+      assert.deepEqual(await get(ownerKey),{...master,...ownerKey});
+      assert.equal(await get(masterKey),undefined);assert.ok(await get(versionKey));
+      assert.deepEqual(await cleanup(),{ok:true,deletedCount:0,outcome:"already_absent"});
+    });
   } finally {
     await raw.send(new DeleteTableCommand({ TableName: table }));
     raw.destroy();
