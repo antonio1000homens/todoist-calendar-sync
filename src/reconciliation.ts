@@ -1250,8 +1250,8 @@ export class SnapshotReconciler {
       if(!await this.exactTask404(clients.todoist,mapping.taskId)
         ||await state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return undefined;
       const current=await this.currentEvent(clients.calendar,mapping.eventId);
-      if(!standaloneCalendarCompletionIdentity(current,mapping)||current?.extendedProperties?.shared?.taskId!==mapping.taskId
-        ||current?.originalStartTime)return undefined;
+      if(!current||!standaloneCalendarCompletionIdentity(current,mapping)||current.extendedProperties?.shared?.taskId!==mapping.taskId
+        ||current.originalStartTime)return undefined;
       const raw=current.start?.dateTime||(current.start?.date?`${current.start.date}T23:59:59.999Z`:undefined);
       if(!raw||!Number.isFinite(Date.parse(raw))||Date.now()-Date.parse(raw)<COMPLETED_TASK_GRACE_MS)return undefined;
       for(const p of Object.keys(profiles) as Profile[]){
