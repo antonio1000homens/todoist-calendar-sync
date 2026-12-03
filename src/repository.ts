@@ -2656,14 +2656,16 @@ export class StateRepository {
    * and completion records. No completion proof is invented for a missing
    * Calendar event. The caller must positively verify the terminal task. */
   async fenceMissingCalendarCompletedComment(mapping: Mapping, completedAt: string,
-    existingToken?: string): Promise<string | undefined> {
+    existingToken?: string, cancelledVersion?: string): Promise<string | undefined> {
     const {profile,taskId,eventId}=mapping;
     if (mapping.projectId!==profiles[profile].todoistProjectId || !mapping.projectCommentId
       || !mapping.mappingRevision || !Number.isFinite(Date.parse(mapping.updatedAt))
       || !Number.isFinite(Date.parse(completedAt)) || Date.now()-Date.parse(completedAt)<standaloneGraceMs
       || mapping.calendarId && mapping.calendarId!==profiles[profile].calendarId
       || retirementIdentityFields.slice(7).some(field=>mapping[field]!==undefined)
-      || mapping.todoistPhaseBVersion) return undefined;
+      || mapping.todoistPhaseBVersion || mapping.calendarNativeRecurring
+      || Date.parse(mapping.updatedAt)>Date.parse(completedAt)
+      || cancelledVersion!==undefined && !cancelledVersion) return undefined;
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
     const table=this.ensureTable(), token=existingToken||randomUUID(), nowMs=Date.now();
     const lock=key(`MAPPING_RETIREMENT#${taskId}`);
@@ -2671,7 +2673,7 @@ export class StateRepository {
       key(`FUTURE_SPLIT#TASK#${taskId}`),key(`ORPHAN_RETIRE#${profile}#${taskId}`,`EVENT#${eventId}`),
       ...allProfiles.flatMap(p=>[key(`TASK#${p}#${taskId}`,"MAP"),key(`EVENT#${p}#${eventId}`,"MAP"),
         key(`RECURRENCE#${p}#${taskId}`),key(`RECURRENCE#${p}#${eventId}`),
-        key(`COMPLETED_EVENT#${p}#${eventId}`),key(`COMPLETED_TASK#${p}#${taskId}`,`EVENT#${eventId}`),
+        ...(cancelledVersion && p===profile?[]:[key(`COMPLETED_EVENT#${p}#${eventId}`),key(`COMPLETED_TASK#${p}#${taskId}`,`EVENT#${eventId}`)]),
         key(`ERASURE#${p}`,"FENCE")])];
     const tx:NonNullable<TransactWriteCommandInput["TransactItems"]>=[
       ...absent.map(Key=>({ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}})),
@@ -2682,8 +2684,34 @@ export class StateRepository {
         ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
         ExpressionAttributeValues:{":no":false}}}))),
     ];
+    // A cancelled standalone event can leave exact historical proof and
+    // baseline rows even after every mapping index has gone. Retire these
+    // atomically BEFORE deleting the only discoverable project comment.
+    // On interruption the comment remains discoverable; a fresh positive
+    // terminal task and the same cancelled event can finish the comment-only
+    // cleanup even if the exact historical rows were already retired.
+    if(cancelledVersion){
+      const proofKeys=[key(`COMPLETED_EVENT#${profile}#${eventId}`),key(`COMPLETED_TASK#${profile}#${taskId}`,`EVENT#${eventId}`)];
+      const baselineKey=key(`BASELINE#${profile}#TASK#${taskId}`,"RECONCILE");
+      const [eventProof,taskProof,baselineRead]=await Promise.all([...proofKeys,baselineKey].map(Key=>
+        client.send(new GetCommand({TableName:table,Key,ConsistentRead:true}))));
+      const proofs=[eventProof.Item,taskProof.Item], baseline=baselineRead.Item;
+      if(proofs.some(row=>row&&(!standaloneCompletionMatches(row,mapping)
+        ||nowMs-Date.parse(String(row.completedAt))<standaloneGraceMs)))return undefined;
+      const cutoff=Math.min(Date.parse(completedAt),...proofs.filter(Boolean).map(row=>Date.parse(String(row!.completedAt))));
+      if(baseline&&(typeof baseline.updatedAt!=="string"||!Number.isFinite(Date.parse(baseline.updatedAt))
+        ||Date.parse(baseline.updatedAt)>cutoff))return undefined;
+      for(let n=0;n<proofKeys.length;n++){
+        const operation={TableName:table,Key:proofKeys[n],...standaloneProofCondition(proofs[n],mapping)};
+        tx.push(existingToken?{Delete:operation}:{ConditionCheck:operation});
+      }
+      const baselineOperation={TableName:table,Key:baselineKey,
+        ConditionExpression:baseline?"updatedAt = :baseline":"attribute_not_exists(pk)",
+        ...(baseline?{ExpressionAttributeValues:{":baseline":baseline.updatedAt}}:{})};
+      tx.push(existingToken?{Delete:baselineOperation}:{ConditionCheck:baselineOperation});
+    }
     const identity=createHash("sha256").update(JSON.stringify([profile,taskId,eventId,mapping.projectCommentId,
-      mapping.mappingRevision,mapping.updatedAt,completedAt])).digest("hex");
+      mapping.mappingRevision,mapping.updatedAt,completedAt,cancelledVersion||null])).digest("hex");
     if(existingToken) tx.push({ConditionCheck:{TableName:table,Key:lock,
       ConditionExpression:"#token = :token AND mappingIdentity = :identity AND leaseUntilMs > :now",
       ExpressionAttributeNames:{"#token":"token"},ExpressionAttributeValues:{":token":token,":identity":identity,":now":nowMs}}});
