@@ -249,6 +249,36 @@ test("real DynamoDB Local retirement transactions", async t => {
       assert.deepEqual(await cleanup(), { ok: true, deletedCount: 2, outcome: "deleted" });
       assert.deepEqual(await cleanup(), { ok: true, deletedCount: 0, outcome: "already_absent" });
     });
+
+    await t.test("provider revision 11 retires observed legacy revision 1 and absent revisions atomically", async () => {
+      const m = { profile: "home", taskId: "local-revision-task", eventId: "local-revision-event",
+        projectId: "local-project", projectCommentId: "local-revision-comment", mappingRevision: 11, updatedAt: old };
+      const { mappingRevision, ...legacy } = m;
+      const maps = [key(`EVENT#home#${m.eventId}`, "MAP"), key(`TASK#home#${m.taskId}`, "MAP"), key(`TASKOWNER#${m.taskId}`, "MAP")];
+      const proof = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt: old };
+      const eventProof = key(`COMPLETED_EVENT#home#${m.eventId}`);
+      await put(eventProof, proof);
+      const begin = () => state.beginMappingRetirement(m, { kind: "completed", completedAt: old });
+      const finish = token => state.retireVerifiedCompletedStandaloneMapping(m, old, undefined, token);
+      for (const [index, k] of maps.entries()) await put(k, index === 0 ? { ...legacy, mappingRevision: 1 } : legacy);
+      for (const changed of [{ mappingRevision: 12 }, { taskId: "foreign-task" }, { projectCommentId: "foreign-comment" }, { seriesId: "foreign-series" }]) {
+        await put(maps[0], { ...legacy, ...changed });
+        assert.equal(await begin(), undefined);
+      }
+      await put(maps[0], { ...legacy, mappingRevision: 1 });
+      const token = await begin();
+      assert.equal(typeof token, "string");
+      await put(maps[1], { ...legacy, mappingRevision: 2 });
+      assert.equal(await finish(token), false, "even a compatible revision change must invalidate the observed CAS");
+      assert.ok(await get(eventProof));
+      for (const k of maps) assert.ok(await get(k));
+      await state.endMappingRetirement(m.taskId, token);
+      const retry = await begin();
+      assert.equal(typeof retry, "string");
+      assert.equal(await finish(retry), true);
+      for (const k of [...maps,eventProof]) assert.equal(await get(k), undefined);
+      assert.equal(await begin(), undefined);
+    });
   } finally {
     await raw.send(new DeleteTableCommand({ TableName: table }));
     raw.destroy();
