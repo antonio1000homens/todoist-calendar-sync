@@ -60,7 +60,9 @@ test("real DynamoDB Local retirement transactions", async t => {
         let projections = [];
         if (kind === "completed") {
           // Real service test for partially expired evidence: only one lookup remains.
-          await put(markerKeys(m.eventId)[0], proof);
+          await put(markerKeys(m.eventId)[0], { ...proof, completedAt: new Date(Date.parse(old) + 618).toISOString() });
+          await state.putCompletedCalendarProjection(proof);
+          assert.equal((await get(markerKeys(m.eventId)[0])).completedAt, new Date(Date.parse(old) + 618).toISOString());
         } else if (kind === "orphan") {
           await state.recordOrphanRetirementCandidate(m, "local-etag", old);
         } else {
@@ -130,6 +132,56 @@ test("real DynamoDB Local retirement transactions", async t => {
         assert.equal(await begin(), undefined, "no mapping can be retired twice");
       });
     }
+
+    await t.test("completed provider mapping with no MAP rows: drift, exclusion, CAS and repeat", async () => {
+      const m = { profile: "home", taskId: "local-absent-task", eventId: "local-absent-event",
+        projectId: "local-project", projectCommentId: "local-absent-comment", mappingRevision: 1, updatedAt: old };
+      const proof = { profile: m.profile, taskId: m.taskId, eventId: m.eventId, completedAt: old };
+      const eventKey = key(`COMPLETED_EVENT#home#${m.eventId}`);
+      const taskKey = key(`COMPLETED_TASK#home#${m.taskId}`, `EVENT#${m.eventId}`);
+      const mapKey = key(`TASK#home#${m.taskId}`, "MAP");
+      await put(eventKey, { ...proof, completedAt: new Date(Date.parse(old) + 1185).toISOString() });
+      await put(taskKey, proof);
+      await state.putCompletedCalendarProjection(proof);
+      const intent = { kind: "completed", completedAt: old };
+      const begin = () => state.beginMappingRetirement(m, intent);
+      const finish = token => state.retireVerifiedCompletedStandaloneMapping(m, old, undefined, token);
+      await put(mapKey, m);
+      assert.equal(await begin(), undefined, "partial mapping indexes remain blocked");
+      await del(mapKey);
+      const token = await begin();
+      assert.equal(typeof token, "string");
+      await put(mapKey, m);
+      assert.equal(await finish(token), false, "new mapping invalidates absence snapshot");
+      assert.ok(await get(eventKey));
+      await del(mapKey);
+      await state.endMappingRetirement(m.taskId, token);
+      const retry = await begin();
+      assert.equal(typeof retry, "string");
+      assert.equal(await finish(retry), true);
+      assert.equal(await get(eventKey), undefined);
+      assert.equal(await get(taskKey), undefined);
+      assert.equal(await begin(), undefined, "missing proof cannot authorize a repeat");
+    });
+    await t.test("current active task invalidates drifted standalone evidence, recompletion starts grace again", async () => {
+      const proof = { profile: "home", taskId: "local-reopen-task", eventId: "local-reopen-event", completedAt: old };
+      const e = key(`COMPLETED_EVENT#home#${proof.eventId}`);
+      const k = key(`COMPLETED_TASK#home#${proof.taskId}`, `EVENT#${proof.eventId}`);
+      await put(e, proof);
+      await put(k, { ...proof, completedAt: new Date(Date.parse(old) + 618).toISOString() });
+      const reopened = new Date(Date.now() - 120000).toISOString();
+      await state.invalidateReopenedStandaloneCompletion("home", proof.taskId, proof.eventId, old, reopened, true);
+      assert.equal((await get(e)).reopenedAt, reopened);
+      assert.equal((await get(k)).reopenedAt, reopened);
+      const recent = new Date(Date.now() - 60000).toISOString();
+      await state.putCompletedCalendarProjection({ ...proof, completedAt: recent });
+      assert.equal((await get(e)).completedAt, recent);
+      assert.equal((await get(k)).completedAt, recent);
+      assert.equal((await get(k)).reopenedAt, undefined);
+      const m = { profile: "home", taskId: proof.taskId, eventId: proof.eventId,
+        projectId: "local-project", projectCommentId: "local-comment", mappingRevision: 1, updatedAt: old };
+      assert.equal(await state.beginMappingRetirement(m, { kind: "completed", completedAt: old }), undefined);
+    });
   } finally {
     await raw.send(new DeleteTableCommand({ TableName: table }));
     raw.destroy();
