@@ -1469,3 +1469,36 @@ test("snapshot preserves overdue native weekly swimming occurrence without false
     assert.deepEqual([master, overdue, future], [before.master, before.overdue, before.future]);
   }
 });
+
+for (const outcome of ["identity_conflict", "transaction_conflict"]) {
+  test(`stale recurring cleanup reports ${outcome} without provider mutations`, async () => {
+    const master = { ...futureEvent("diagnostic-master.test", 15, "Annual test"),
+      etag: "master-v1", iCalUID: "diagnostic-series@example.test", recurrence: ["RRULE:FREQ=YEARLY"],
+      extendedProperties: { shared: { taskId: "missing-task.test", syncProfile: "home" } } };
+    const active = { ...futureEvent("diagnostic-instance.test", 15, "Annual test"),
+      etag: "instance-v1", recurringEventId: master.id, originalStartTime: { date: master.start.date },
+      extendedProperties: { shared: { taskId: "missing-task.test" } } };
+    const state = fakeState(), clients = fakeClients([master]);
+    let calls = 0;
+    state.purgeDeletedPairWithOutcome = async input => {
+      calls++;
+      assert.equal(input.verifiedLegacyRecurrenceEventId, master.id);
+      return { ok: false, deletedCount: 0, outcome };
+    };
+    clients.pair.calendar.getEvent = async id => structuredClone(id === master.id ? master : active);
+    clients.pair.calendar.listInstances = async () => [structuredClone(active)];
+    clients.pair.calendar.updateSharedEventPropertiesIfUnchanged = async () => { throw new Error("unexpected unlink"); };
+    clients.pair.todoist.deleteComment = async () => { throw new Error("unexpected comment deletion"); };
+    const before = structuredClone([master, active]);
+    await assert.rejects(reconcileUnmappedCalendar("home", state, async () => clients.pair), error => {
+      assert.equal(error.cleanupConflict, outcome);
+      assert.match(error.message, outcome === "identity_conflict" ? /conflicting stored identities/ : /transaction conflict/);
+      return true;
+    });
+    assert.equal(calls, 1);
+    assert.equal(clients.created, 0);
+    assert.equal(clients.deletedEvents, 0);
+    assert.equal(state.mutations, 0);
+    assert.deepEqual([master, active], before);
+  });
+}

@@ -26,7 +26,7 @@ import {
 import { normalizedDescription, normalizedText } from "./security.js";
 import { providerRecurrenceChanges, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
-import { ReconciliationItemError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
+import { ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import { calendarEventHasElapsed, calendarOwnedMetadataResolution, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist } from "./todoist-recurrence.js";
@@ -505,7 +505,7 @@ export async function reconcileUnmappedCalendar(
     if (tasks.some(task => normalizedText(task.content).toLocaleLowerCase() === normalizedText(active.summary).toLocaleLowerCase()
       && startsMatch(active, task))) return decline("competing_live_task");
     if (!pair.calendar.getEvent || !pair.calendar.updateSharedEventPropertiesIfUnchanged
-      || !state.purgeDeletedPair || !pair.todoist.listProjectComments) return decline("required_cleanup_operation_unavailable");
+      || (!state.purgeDeletedPairWithOutcome && !state.purgeDeletedPair) || !pair.todoist.listProjectComments) return decline("required_cleanup_operation_unavailable");
     const missing = async (todoist: typeof pair.todoist): Promise<boolean> => {
       try { await todoist.getTask(taskId); return false; }
       catch (error) { if (Number((error as {status?:number}).status) === 404) return true; throw error; }
@@ -557,9 +557,15 @@ export async function reconcileUnmappedCalendar(
       throw new MutationBudgetExhaustedError(mutationBudget.limit,mutationBudget.used,
         "calendar","retireMissingRecurringLink",profile,needed);
     if (!await missing(pair.todoist)) return decline("task_reappeared_before_cleanup");
-    if (!await state.purgeDeletedPair({profile,taskId,eventIds,seriesIds:[seriesId,master.id],
-      verifiedLegacyRecurrenceEventId:master.id}))
-      throw new Error("Stale recurring correlation state changed concurrently; retry or review");
+    const cleanupInput = {profile,taskId,eventIds,seriesIds:[seriesId,master.id],
+      verifiedLegacyRecurrenceEventId:master.id};
+    if (state.purgeDeletedPairWithOutcome) {
+      const cleanup = await state.purgeDeletedPairWithOutcome(cleanupInput);
+      if (!cleanup.ok) throw new VerifiedDeletionCleanupError(cleanup.outcome);
+    } else if (!await state.purgeDeletedPair(cleanupInput)) {
+      // Older adapters return only a boolean; do not infer concurrency.
+      throw new Error("Stale recurring correlation cleanup was not verified; retry or review");
+    }
     await deleteExactTaskProjectMappingComments(pair.todoist,comments,{profile,projectId,taskId,eventIds});
     // Update the active instance first only when its tag is independent of
     // the master. Clearing the master first avoids creating an unnecessary

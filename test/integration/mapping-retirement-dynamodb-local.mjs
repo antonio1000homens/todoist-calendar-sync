@@ -182,6 +182,73 @@ test("real DynamoDB Local retirement transactions", async t => {
         projectId: "local-project", projectCommentId: "local-comment", mappingRevision: 1, updatedAt: old };
       assert.equal(await state.beginMappingRetirement(m, { kind: "completed", completedAt: old }), undefined);
     });
+
+    await t.test("legacy recurring cleanup accepts exact indexed and unindexed rows; preserves conflicts and retries", async () => {
+      const taskId = "local-legacy-task", eventId = "local-legacy-master";
+      const recurrenceKey = key(`RECURRENCE#home#${eventId}`);
+      const versionKey = key(`VERSION#TASK#${taskId}`);
+      const mappingKey = key(`TASK#home#${taskId}`, "MAP");
+      const recurrence = { updatedAt: old, recurrence: ["RRULE:FREQ=YEARLY"] };
+      const indexed = { ...recurrence, lookupPk: "PROFILE#home", lookupSk: `RECURRENCE#${eventId}` };
+      const version = { updatedAt: old, sourceUpdatedAt: old, deliveryId: "" };
+      const input = { profile: "home", taskId, eventIds: [eventId, eventId + "_occurrence"],
+        seriesIds: [eventId + "@example.test", eventId], verifiedLegacyRecurrenceEventId: eventId };
+      const cleanup = () => state.purgeDeletedPairWithOutcome(input);
+      for (const row of [recurrence, indexed]) {
+        await put(recurrenceKey, row);
+        await put(versionKey, version);
+        assert.deepEqual(await cleanup(), { ok: true, deletedCount: 2, outcome: "deleted" });
+        assert.equal(await get(recurrenceKey), undefined);
+        assert.equal(await get(versionKey), undefined);
+        assert.deepEqual(await cleanup(), { ok: true, deletedCount: 0, outcome: "already_absent" });
+      }
+      for (const row of [
+        { ...recurrence, lookupPk: "PROFILE#home" },
+        { ...recurrence, lookupSk: `RECURRENCE#${eventId}` },
+        { ...indexed, lookupPk: "PROFILE#work" },
+        { ...indexed, lookupSk: "RECURRENCE#other-master" },
+        { ...indexed, taskId: "different-task" },
+        { ...indexed, unknown: true },
+      ]) {
+        await put(recurrenceKey, row);
+        await put(versionKey, version);
+        assert.deepEqual(await cleanup(), { ok: false, deletedCount: 0, outcome: "identity_conflict" });
+        assert.deepEqual(await get(recurrenceKey), { ...row, ...recurrenceKey });
+        assert.deepEqual(await get(versionKey), { ...version, ...versionKey });
+      }
+      await put(recurrenceKey, indexed);
+      await put(mappingKey, { profile: "home", taskId, eventId: "replacement-event", updatedAt: old });
+      assert.deepEqual(await cleanup(), { ok: false, deletedCount: 0, outcome: "identity_conflict" });
+      assert.ok(await get(mappingKey));
+      await del(mappingKey);
+      // Inject a real concurrent write between the consistent reads and the
+      // transaction. The service must roll back BOTH deletes.
+      const transport = documentClient.send;
+      for (const race of ["lookup", "mapping"]) {
+        await put(recurrenceKey, indexed);
+        let injected = false;
+        documentClient.send = async command => {
+          if (!injected && command.input.TransactItems) {
+            injected = true;
+            if (race === "lookup") await put(recurrenceKey, { ...indexed, lookupSk: "RECURRENCE#new-master" });
+            else await put(mappingKey, { profile: "home", taskId, eventId: "replacement-event", updatedAt: old });
+          }
+          return transport.call(documentClient, command);
+        };
+        try {
+          assert.deepEqual(await cleanup(), { ok: false, deletedCount: 0, outcome: "transaction_conflict" });
+          assert.equal(injected, true);
+          assert.ok(await get(recurrenceKey));
+          assert.ok(await get(versionKey));
+          if (race === "lookup") assert.equal((await get(recurrenceKey)).lookupSk, "RECURRENCE#new-master");
+          else assert.ok(await get(mappingKey));
+        } finally { documentClient.send = transport; }
+        await del(mappingKey);
+      }
+      await put(recurrenceKey, indexed);
+      assert.deepEqual(await cleanup(), { ok: true, deletedCount: 2, outcome: "deleted" });
+      assert.deepEqual(await cleanup(), { ok: true, deletedCount: 0, outcome: "already_absent" });
+    });
   } finally {
     await raw.send(new DeleteTableCommand({ TableName: table }));
     raw.destroy();
