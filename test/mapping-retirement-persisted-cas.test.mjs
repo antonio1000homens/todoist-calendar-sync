@@ -28,7 +28,7 @@ test("reservation binds three independently versioned MAP rows instead of the pr
       const index = keys.findIndex(key => key.pk === command.input.Key.pk && key.sk === command.input.Key.sk);
       return index >= 0 ? { Item: rows[index] } : {};
     }
-    if (command instanceof TransactWriteCommand) { transactions.push(command.input.TransactItems); return {}; }
+    if (command instanceof TransactWriteCommand) { validateTransaction(command.input.TransactItems); transactions.push(command.input.TransactItems); return {}; }
     throw new Error(`Unexpected command ${command.constructor.name}`);
   });
   const token = await state.beginMappingRetirement(mapping, { kind: "series", completedAt: mapping.updatedAt });
@@ -77,6 +77,29 @@ test("conditional-only transaction cancellation defers while unexpected transact
 // A mocked DynamoDB success alone would not detect the production ValidationException.
 // Check the actual emitted expressions, alias bindings and value bindings before
 // allowing the synthetic reservation/transaction to succeed.
+function validateKey(key) {
+  assert.ok(key && typeof key === "object" && !Array.isArray(key), "DynamoDB key must be an object");
+  assert.deepEqual(Object.keys(key).sort(), ["pk", "sk"]);
+  assert.ok(typeof key.pk === "string" && key.pk.length > 0);
+  assert.ok(typeof key.sk === "string" && key.sk.length > 0);
+}
+
+function validateTransaction(items) {
+  const targets = new Set();
+  assert.ok(items.length > 0 && items.length <= 100);
+  for (const operation of items) {
+    const entries = Object.entries(operation);
+    assert.equal(entries.length, 1);
+    const [kind, command] = entries[0];
+    const key = kind === "Put" ? { pk: command.Item.pk, sk: command.Item.sk } : command.Key;
+    validateKey(key);
+    const target = JSON.stringify([command.TableName, key.pk, key.sk]);
+    assert.ok(!targets.has(target), `Duplicate transaction target: ${target}`);
+    targets.add(target);
+    validateExpression(command);
+  }
+}
+
 function validateExpression(command) {
   for (const [field, expression] of Object.entries(command)) {
     if (!field.endsWith("Expression") || typeof expression !== "string") continue;
@@ -134,6 +157,7 @@ for (const kind of ["completed", "orphan", "series"]) {
         return {};
       }
       if (command instanceof DeleteCommand) {
+        validateKey(input.Key);
         validateExpression(input);
         assert.equal(input.ConditionExpression, "#token = :token");
         releases.push(input);
@@ -146,7 +170,7 @@ for (const kind of ["completed", "orphan", "series"]) {
         return {};
       }
       if (command instanceof TransactWriteCommand) {
-        for (const operation of input.TransactItems) validateExpression(Object.values(operation)[0]);
+        validateTransaction(input.TransactItems);
         transactions.push(input.TransactItems);
         const put = input.TransactItems.find(item => item.Put?.Item.pk.startsWith("MAPPING_RETIREMENT#"))?.Put;
         if (put) {
