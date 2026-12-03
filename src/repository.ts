@@ -2694,6 +2694,43 @@ export class StateRepository {
     catch(error){if(conditionalFailure(error)||conditionalTransactionCancellation(error))return undefined;throw error;}
   }
 
+  /** The untagged all-day fallback requires both exact historical canonical
+   * records AND the existing three matching minimal mapping indexes. A title
+   * or date match by itself never establishes ownership. */
+  private async commentlessOrphanCanonicalEvidence(mapping:Mapping) {
+    if(!commentlessLegacyOrphan(mapping))return undefined;
+    const table=this.ensureTable(),{profile,taskId,eventId}=mapping;
+    const keys=[key(`CANONICAL#${profile}#todoist#${taskId}`),key(`CANONICAL#${profile}#calendar#${eventId}`)];
+    const rows=(await Promise.all(keys.map(Key=>client.send(new GetCommand({TableName:table,Key,ConsistentRead:true}))))).map(r=>r.Item);
+    const sides=["todoist","calendar"],ids=[taskId,eventId];
+    if(!rows.every((row,i)=>row&&row.profile===profile&&row.side===sides[i]&&row.providerId===ids[i]
+      &&typeof row.updatedAt==="string"&&Number.isFinite(Date.parse(row.updatedAt))
+      &&Date.parse(row.updatedAt)<=Date.now()&&Number.isFinite(row.expiresAt)&&row.expiresAt>Date.now()/1000
+      &&row.identity&&typeof row.identity.normalizedTitle==="string"&&row.identity.normalizedTitle.length>0
+      &&typeof row.identity.normalizedStart==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(row.identity.normalizedStart)
+      &&row.identity.allDay===true&&Object.keys(row.identity).every(k=>["normalizedTitle","normalizedStart","allDay"].includes(k))))return undefined;
+    const [left,right]=rows.map(row=>row!.identity);
+    if(left.normalizedTitle!==right.normalizedTitle||left.normalizedStart!==right.normalizedStart)return undefined;
+    const fingerprint=createHash("sha256").update(JSON.stringify(rows.map((row,i)=>
+      [sides[i],ids[i],row!.updatedAt,row!.expiresAt,left.normalizedTitle,left.normalizedStart,true]))).digest("hex");
+    const operations=keys.map((Key,i)=>({TableName:table,Key,
+      ConditionExpression:"#profile = :profile AND #side = :side AND providerId = :id AND updatedAt = :updated AND #identity = :identity AND expiresAt = :expiry AND expiresAt > :now",
+      ExpressionAttributeNames:{"#profile":"profile","#side":"side","#identity":"identity"},
+      ExpressionAttributeValues:{":profile":profile,":side":sides[i],":id":ids[i],":updated":rows[i]!.updatedAt,
+        ":identity":rows[i]!.identity,":expiry":rows[i]!.expiresAt,":now":Math.floor(Date.now()/1000)}}));
+    const foreign=allProfiles.filter(p=>p!==profile).flatMap(p=>[key(`CANONICAL#${p}#todoist#${taskId}`),key(`CANONICAL#${p}#calendar#${eventId}`)]);
+    const foreignRows=await Promise.all(foreign.map(Key=>client.send(new GetCommand({TableName:table,Key,ConsistentRead:true}))));
+    if(foreignRows.some(r=>r.Item))return undefined;
+    return {fingerprint,normalizedTitle:left.normalizedTitle as string,normalizedStart:left.normalizedStart as string,operations,
+      foreign:foreign.map(Key=>({TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}))};
+  }
+
+  async commentlessOrphanCanonicalFingerprint(mapping:Mapping,normalizedTitle:string,normalizedStart:string):Promise<string|undefined>{
+    if(!await this.persistedMappingIdentity(mapping))return undefined;
+    const evidence=await this.commentlessOrphanCanonicalEvidence(mapping);
+    return evidence?.normalizedTitle===normalizedTitle&&evidence.normalizedStart===normalizedStart?evidence.fingerprint:undefined;
+  }
+
   async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string }): Promise<string | undefined> {
     if (!mapping.updatedAt || input.kind === "completed" && !input.completedAt) return undefined;
@@ -2771,6 +2808,12 @@ export class StateRepository {
       ].map(k=>[k.pk,k])).values()].map(Key=>({ConditionCheck:{TableName:table,Key,
         ConditionExpression:"attribute_not_exists(pk)"}})) : []),
     ];
+    const canonicalFingerprint=commentless?input.calendarVersion?.match(/\|canonical:([a-f0-9]{64})$/)?.[1]:undefined;
+    if(canonicalFingerprint){
+      const evidence=await this.commentlessOrphanCanonicalEvidence(mapping);
+      if(!evidence||evidence.fingerprint!==canonicalFingerprint)return undefined;
+      tx.push(...[...evidence.operations,...evidence.foreign].map(operation=>({ConditionCheck:operation})));
+    }
     const markerKeys = [key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
       key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`)];
     if (input.kind === "orphan") {
@@ -3240,6 +3283,13 @@ export class StateRepository {
       ].map(k=>[k.pk,k])).values()].map(Key=>({ConditionCheck:{TableName:table,Key,
         ConditionExpression:"attribute_not_exists(pk)"}})) : []),
     ];
+    const canonicalFingerprint=commentless?calendarVersion.match(/\|canonical:([a-f0-9]{64})$/)?.[1]:undefined;
+    if(canonicalFingerprint){
+      const evidence=await this.commentlessOrphanCanonicalEvidence(mapping);
+      if(!evidence||evidence.fingerprint!==canonicalFingerprint)return false;
+      tx.push(...evidence.operations.map(operation=>({Delete:operation})),
+        ...evidence.foreign.map(operation=>({ConditionCheck:operation})));
+    }
     try {
       await client.send(new TransactWriteCommand({ TransactItems: tx }));
       return true;
