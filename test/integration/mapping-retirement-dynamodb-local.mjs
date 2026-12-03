@@ -368,6 +368,35 @@ test("real DynamoDB Local retirement transactions", async t => {
       for(const k of keys)assert.equal(await get(k),undefined);
       assert.equal(await state.getOrphanRetirementCandidate("home",m.taskId,m.eventId),undefined);
     });
+
+    await t.test("untagged historical all-day orphan requires dual exact canonical evidence through final CAS",async()=>{
+      const m={profile:"home",taskId:"canonical-orphan-task",eventId:"canonical-orphan-event",updatedAt:old};
+      const maps=[key("TASK#home#"+m.taskId,"MAP"),key("TASKOWNER#"+m.taskId,"MAP"),key("EVENT#home#"+m.eventId,"MAP")];
+      const sides=["todoist","calendar"],ids=[m.taskId,m.eventId];
+      const canonical=sides.map((side,i)=>key("CANONICAL#home#"+side+"#"+ids[i]));
+      const identity={normalizedTitle:"bag2school collection",normalizedStart:"2020-01-01",allDay:true};
+      const rows=sides.map((side,i)=>({profile:"home",side,providerId:ids[i],identity,updatedAt:old,expiresAt:Math.floor(Date.now()/1000)+86400*30}));
+      for(const k of maps)await put(k,m);
+      await put(canonical[0],rows[0]);
+      const evidence=()=>state.commentlessOrphanCanonicalFingerprint(m,identity.normalizedTitle,identity.normalizedStart);
+      assert.equal(await evidence(),undefined);
+      await put(canonical[1],rows[1]);
+      assert.equal(await state.commentlessOrphanCanonicalFingerprint(m,"wrong title",identity.normalizedStart),undefined);
+      const fingerprint=await evidence();assert.ok(fingerprint);
+      const version="calendar-v1|canonical:"+fingerprint;
+      await state.recordOrphanRetirementCandidate(m,version,old);
+      const reserve=()=>state.beginMappingRetirement(m,{kind:"orphan",firstAbsentAt:old,calendarVersion:version});
+      const token=await reserve();assert.ok(token);
+      await put(canonical[1],{...rows[1],identity:{...identity,normalizedTitle:"different"}});
+      assert.equal(await state.retireConfirmedOrphanStandaloneMapping(m,old,version,undefined,token),false);
+      for(const k of maps)assert.ok(await get(k));
+      await state.endMappingRetirement(m.taskId,token);await put(canonical[1],rows[1]);
+      const foreign=key("CANONICAL#work#calendar#"+m.eventId);await put(foreign,{...rows[1],profile:"work"});
+      assert.equal(await evidence(),undefined);assert.equal(await reserve(),undefined);await del(foreign);
+      const final=await reserve();assert.ok(final);
+      assert.equal(await state.retireConfirmedOrphanStandaloneMapping(m,old,version,undefined,final),true);
+      for(const k of [...maps,...canonical])assert.equal(await get(k),undefined);
+    });
   } finally {
     await raw.send(new DeleteTableCommand({ TableName: table }));
     raw.destroy();
