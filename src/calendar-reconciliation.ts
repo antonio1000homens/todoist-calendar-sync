@@ -55,6 +55,8 @@ export interface CalendarRecoverySummary {
   blocked: number;
   providerMutations: number;
   mutationCapReached: boolean;
+  circuitBlocked?: boolean;
+  budgetCannotFit?: boolean;
   continuation?: ReconciliationContinuation;
 }
 
@@ -136,6 +138,7 @@ export async function reconcileUnmappedCalendar(
 
   if (!await state.mutationAllowed(profile)) {
     summary.blocked += 1;
+    summary.circuitBlocked = true;
     finishSummary();
     await state.audit(profile, "calendar_snapshot_reconcile_circuit_open", { summary });
     return summary;
@@ -167,6 +170,7 @@ export async function reconcileUnmappedCalendar(
   const canMutate = async (eventId?:string, taskId?:string): Promise<boolean> => {
     if (!await state.mutationAllowed(profile)) {
       summary.blocked += 1;
+      summary.circuitBlocked = true;
       await state.audit(profile,"calendar_snapshot_reconcile_mutation_gate_blocked",{
         eventId,taskId,reason:"mutation_gate_closed",
       });
@@ -1159,8 +1163,12 @@ export async function reconcileUnmappedCalendar(
     .filter((event) => (!afterEventId || event.id > afterEventId)
       && !ignorableElapsedStandaloneCalendarEvent(event, now, calendarTimeZone));
 
+  let lastCompletedEventId = afterEventId;
   for (let index = 0; index < candidates.length; index += 1) {
     const event = candidates[index];
+    // Counts describe fully handled candidates, not partially executed writes.
+    const before = { scanned: summary.scanned, skipped: summary.skipped, imported: summary.imported,
+      rebound: summary.rebound, conflicts: summary.conflicts, blocked: summary.blocked };
     summary.scanned += 1;
     try {
       if (event.status === "cancelled" || (event.status && event.status !== "confirmed")) {
@@ -1197,8 +1205,12 @@ export async function reconcileUnmappedCalendar(
         throw failure;
       }
       else {
+        Object.assign(summary, before);
         summary.mutationCapReached = true;
-        await state.audit(profile, "calendar_snapshot_reconcile_mutation_budget_exhausted", {
+        if (error.requested > error.limit) summary.budgetCannotFit = true;
+        summary.continuation = { sequence: (continuation?.sequence || 0) + 1,
+          phase: "calendar", afterEventId: lastCompletedEventId };
+        await state.audit(profile, "calendar_snapshot_reconcile_mutation_budget_deferred", {
           eventId: event.id,
           reason: "mutation_budget_exhausted",
           error: error.message,
@@ -1208,8 +1220,11 @@ export async function reconcileUnmappedCalendar(
       }
     }
 
-    if (mutationBudget.exhausted) {
+    lastCompletedEventId = event.id;
+    if (mutationBudget.exhausted && index < candidates.length - 1) {
       summary.mutationCapReached = true;
+      summary.continuation = { sequence: (continuation?.sequence || 0) + 1,
+        phase: "calendar", afterEventId: lastCompletedEventId };
       break;
     }
 

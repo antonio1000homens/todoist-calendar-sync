@@ -133,8 +133,7 @@ export interface ReconciliationState {
     afterEventId?: string;
     observedAt: string;
   };
-  nextContinuation?: { phase: "mapped" | "unmapped" | "calendar"; sequence: number; deliveryId: string;
-    afterTaskId?: string; afterEventId?: string };
+  nextContinuation?: import("./types.js").ReconciliationContinuation & { deliveryId: string };
   queueState?: "accepted" | "running" | "terminal";
   lastDeliveryId?: string;
   lastStartedDeliveryId?: string;

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { profiles } from "../dist/config.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
+import { MutationBudgetExhaustedError } from "../dist/mutation-budget.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
 
 const HOME = profiles.home.todoistProjectId;
@@ -228,4 +229,46 @@ test("mixed-case mapped and unmapped cursors inspect each exact candidate once a
   assert.equal(noop, 3);
   assert.equal(blocked, 0);
   assert.deepEqual(repairs, []);
+});
+
+test("mapped budget stop checkpoints completed candidates, not partially processed item", async t => {
+  const ids=["task-a","task-b","task-c"];
+  const mappings=ids.map(id=>({profile:"home",projectId:HOME,taskId:id,eventId:`event-${id}`,updatedAt:"2026-09-08T08:00:00Z"}));
+  const calls=[], writes=[];
+  let stopped=false, recurrenceRuns=0;
+  t.mock.method(SnapshotReconciler.prototype,"reconcileMappedIdentity",async (_profile,group)=>{
+    const id=group[0].taskId; calls.push(id);
+    if(id==="task-b"&&!stopped){stopped=true;writes.push(id);throw new MutationBudgetExhaustedError(10,10,"todoist","deleteComment","home");}
+    return "noop";
+  });
+  const state={async audit(){}};
+  const clients=async()=>({todoist:{async listTasks(){return ids.map(task);},async listProjectComments(){return commentsFor(mappings);}},calendar:{}});
+  const reconciler=new SnapshotReconciler(state,clients,undefined,async()=>{},async()=>{recurrenceRuns++;return {total:0,converged:0,repaired:0,unsupported:0,excluded:0,blocked:0,stale:0,unverified:0};});
+  const first=await reconciler.reconcile("home",undefined,20);
+  assert.equal(first.budgetDeferred,true);assert.equal(first.counts.noop,1);assert.equal(first.processedCandidates,1);
+  assert.equal(first.continuation.afterTaskId,"task-a");assert.equal(first.continuation.sequence,1);
+  const second=await reconciler.reconcile("home",first.continuation,20);
+  assert.equal(second.counts.noop,2);assert.equal(second.processedCandidates,2);assert.equal(second.continuation,undefined);
+  assert.deepEqual(calls,["task-a","task-b","task-b","task-c"]);assert.deepEqual(writes,["task-b"]);
+  assert.equal(recurrenceRuns,1);assert.equal(second.counts.recurrence_reported,0);
+});
+
+test("partially repaired unmapped task is checked via its new mapping rather than recreated", async t=>{
+  const id="task-a", mappings=[], visits=[];
+  t.mock.method(SnapshotReconciler.prototype,"reconcileUnmappedTask",async(_profile,candidate)=>{
+    visits.push("create:"+candidate.id);
+    mappings.push({profile:"home",projectId:HOME,taskId:id,eventId:"event-a",updatedAt:"2026-09-08T08:00:00Z"});
+    throw new MutationBudgetExhaustedError(10,10,"todoist","upsertProjectComment","home");
+  });
+  t.mock.method(SnapshotReconciler.prototype,"reconcileMappedIdentity",async(_profile,group)=>{
+    visits.push("verify:"+group[0].taskId);return "noop";
+  });
+  const clients=async()=>({todoist:{async listTasks(){return [task(id)];},async listProjectComments(){return commentsFor(mappings);}},calendar:{}});
+  const reconciler=new SnapshotReconciler({async audit(){}},clients,undefined,async()=>{},async()=>{});
+  const first=await reconciler.reconcile("home",undefined,20);
+  assert.equal(first.budgetDeferred,true);assert.equal(first.processedCandidates,0);
+  assert.equal(first.continuation.phase,"unmapped");assert.equal(first.continuation.retryTaskId,id);
+  const second=await reconciler.reconcile("home",first.continuation,20);
+  assert.equal(second.processedCandidates,1);assert.equal(second.counts.noop,1);assert.equal(second.continuation,undefined);
+  assert.deepEqual(visits,["create:"+id,"verify:"+id]);
 });

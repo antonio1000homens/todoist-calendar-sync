@@ -925,6 +925,15 @@ test("snapshot recovery stops provider writes at the ten-mutation budget", async
   assert.equal(clients.comments, 5);
   assert.equal(state.mappings.length, 5);
   assert.equal(state.mutations, 10);
+  assert.equal(summary.continuation.afterEventId, "calendar-5");
+  const next=await reconcileUnmappedCalendar("home",state,async()=>clients.pair,
+    new ReconciliationMutationBudget(10),summary.continuation);
+  assert.equal(next.scanned,3);
+  assert.equal(next.imported,3);
+  assert.equal(next.providerMutations,6);
+  assert.equal(next.continuation,undefined);
+  assert.equal(clients.created,8);
+  assert.equal(state.mappings.length,8);
 });
 
 test("rejected worst-case reservation still keeps reconciliation pending", async () => {
@@ -943,7 +952,10 @@ test("rejected worst-case reservation still keeps reconciliation pending", async
   assert.equal(summary.mutationCapReached, true);
   assert.equal(summary.providerMutations, 0);
   assert.equal(state.mappings.length, 0);
-  const exhausted = state.audits.find((entry) => entry.action === "calendar_snapshot_reconcile_mutation_budget_exhausted");
+  assert.equal(summary.scanned, 0, "incomplete candidate must not count as scanned");
+  assert.equal(summary.continuation.phase, "calendar");
+  assert.equal(summary.continuation.afterEventId, undefined);
+  const exhausted = state.audits.find((entry) => entry.action === "calendar_snapshot_reconcile_mutation_budget_deferred");
   assert.equal(exhausted.detail.eventId, event.id);
   assert.equal(exhausted.detail.reason, "mutation_budget_exhausted");
 });
