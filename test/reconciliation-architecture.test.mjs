@@ -81,7 +81,7 @@ test("worker emits a searchable structured log before returning a DLQ failure", 
 
 test("capped or circuit-blocked reconciliation keeps its durable generation pending", () => {
   assert.match(workerSource, /calendarRecovery\.mutationCapReached/);
-  assert.match(workerSource, /calendarRecovery\.blocked > 0/);
+  assert.match(workerSource, /calendarRecovery\.circuitBlocked/);
   assert.match(workerSource, /reconciliation_circuit_open_deferred/);
   assert.match(workerSource, /reconciliation_calendar_snapshot_circuit_deferred/);
   assert.match(workerSource, /reconciliation_continuation_required/);
