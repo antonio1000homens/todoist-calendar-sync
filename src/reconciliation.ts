@@ -1114,7 +1114,7 @@ export class SnapshotReconciler {
 
   /** Only the exact project comment is obsolete. Require positive terminal
    * task evidence on every read; a missing task is not completion proof. */
-  private async retireMissingCalendarCompletedComment(profile:Profile,mapping:Mapping,task:TodoistTask,clients:ClientPair):Promise<boolean>{
+  private async retireMissingCalendarCompletedComment(profile:Profile,mapping:Mapping,task:TodoistTask,clients:ClientPair,allowCancelled=false):Promise<boolean>{
     const projectId=profiles[profile].todoistProjectId, completedAt=task.completed_at;
     const terminal=(value:TodoistTask|undefined)=>Boolean(value && value.id===mapping.taskId
       && value.project_id===projectId && value.is_completed===true && !value.is_deleted
@@ -1124,7 +1124,7 @@ export class SnapshotReconciler {
       || !mapping.projectCommentId||!mapping.mappingRevision||mapping.calendarId&&mapping.calendarId!==profiles[profile].calendarId
       || mapping.seriesId||mapping.masterEventId||mapping.activeInstanceId||mapping.recurrenceId||mapping.recurrenceOwner
       || mapping.originalStart||mapping.activeEffectiveStart||mapping.calendarProgressVersion||mapping.completedThroughOriginalStart
-      || mapping.todoistPhaseBVersion|| !this.state.fenceMissingCalendarCompletedComment) return false;
+      || mapping.todoistPhaseBVersion||mapping.calendarNativeRecurring|| !this.state.fenceMissingCalendarCompletedComment) return false;
     if (!Number.isFinite(Date.parse(mapping.updatedAt))||Date.parse(mapping.updatedAt)>Date.parse(completedAt)
       || mapping.syncBaseline && Date.parse(mapping.syncBaseline.updatedAt)>Date.parse(completedAt)) return false;
     const ids=[mapping.taskId,mapping.eventId];
@@ -1151,24 +1151,33 @@ export class SnapshotReconciler {
       }
       return exact;
     };
-    const live=async()=>{
-      if(!terminal(await this.currentTask(clients.todoist,mapping.taskId)))return false;
-      try {await clients.calendar.getEvent(mapping.eventId);return false;}
-      catch(error){if(Number((error as {status?:number}).status)===404)return true;
-        if(Number((error as {status?:number}).status)===410)return false;throw error;}
+    const live=async():Promise<string|undefined>=>{
+      if(!terminal(await this.currentTask(clients.todoist,mapping.taskId)))return undefined;
+      try {
+        const current=await clients.calendar.getEvent(mapping.eventId);
+        if(!allowCancelled||!current||current.status!=="cancelled"||current.originalStartTime
+          ||!standaloneCalendarCompletionIdentity({...current,status:"confirmed"},mapping,true))return undefined;
+        const version=current.etag||current.updated;
+        return version?"cancelled:"+version:undefined;
+      }catch(error){const status=Number((error as {status?:number}).status);
+        if(status===404)return allowCancelled?undefined:"absent";
+        if(status===410)return undefined;throw error;}
     };
     const first=await inventory();
-    if(!first||!await live()||!await this.state.mutationAllowed(profile)
+    const observedVersion=await live();
+    if(!first||!observedVersion||!await this.state.mutationAllowed(profile)
       ||await this.state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return false;
-    const token=await this.state.fenceMissingCalendarCompletedComment(mapping,completedAt);
+    const cancelledVersion=allowCancelled?observedVersion:undefined;
+    const token=await this.state.fenceMissingCalendarCompletedComment(mapping,completedAt,undefined,cancelledVersion);
     if(!token)return false;
     try {
       const fresh=await inventory();
-      if(!fresh||fresh.content!==first.content||!await live())return false;
+      if(!fresh||fresh.content!==first.content||await live()!==observedVersion)return false;
       const direct=await clients.todoist.getComment(mapping.projectCommentId);
       if(direct.id!==fresh.id||direct.project_id!==projectId||direct.task_id||direct.is_deleted||direct.content!==fresh.content
         ||!await this.state.mutationAllowed(profile)
-        ||!await this.state.fenceMissingCalendarCompletedComment(mapping,completedAt,token))return false;
+        ||await live()!==observedVersion
+        ||!await this.state.fenceMissingCalendarCompletedComment(mapping,completedAt,token,cancelledVersion))return false;
       await clients.todoist.deleteComment(fresh.id);
       const remaining=await clients.todoist.listProjectComments(projectId,true);
       if(remaining.some(c=>c.id===fresh.id&&!c.is_deleted))return false;
@@ -1938,10 +1947,11 @@ export class SnapshotReconciler {
           && retained.originalStart === undefined && retained.terminalVerified === undefined
           && Number.isFinite(Date.parse(retained.completedAt))
           && Date.now() - Date.parse(retained.completedAt) >= COMPLETED_TASK_GRACE_MS)));
-      if (!verifiedCompletion && task && !event && !retained
-        && await this.retireMissingCalendarCompletedComment(profile,mapping,task,clients)) {
+      if (!verifiedCompletion && task && ((!event && !retained)||event?.status==="cancelled")
+        && await this.retireMissingCalendarCompletedComment(profile,mapping,task,clients,event?.status==="cancelled")) {
         await this.state.audit(profile,"todoist_snapshot_reconcile_completed_mapping_retired",{
-          taskId:mapping.taskId,eventId:mapping.eventId,reason:"positive_terminal_task_exact_calendar_404_obsolete_comment"});
+          taskId:mapping.taskId,eventId:mapping.eventId,reason:event?.status==="cancelled"
+            ?"positive_terminal_task_cancelled_standalone_obsolete_comment":"positive_terminal_task_exact_calendar_404_obsolete_comment"});
         return "completed_retired";
       }
       if (!verifiedCompletion) {

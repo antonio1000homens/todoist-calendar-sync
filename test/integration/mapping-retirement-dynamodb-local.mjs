@@ -369,6 +369,33 @@ test("real DynamoDB Local retirement transactions", async t => {
       assert.equal(await state.getOrphanRetirementCandidate("home",m.taskId,m.eventId),undefined);
     });
 
+    await t.test("cancelled completed comment lease retires only exact old proofs and baseline before comment deletion",async()=>{
+      const {profiles}=await import("../../dist/config.js");
+      const m={profile:"home",taskId:"cancelled-task",eventId:"cancelled-event",projectId:profiles.home.todoistProjectId,
+        projectCommentId:"cancelled-comment",mappingRevision:1,updatedAt:"2020-01-01T00:00:00Z"};
+      const done="2020-01-02T00:00:00Z",proof={profile:m.profile,taskId:m.taskId,eventId:m.eventId,completedAt:"2020-01-02T00:00:01Z"};
+      const keys=[key("COMPLETED_EVENT#home#"+m.eventId),key("COMPLETED_TASK#home#"+m.taskId,"EVENT#"+m.eventId)];
+      const baseline=key("BASELINE#home#TASK#"+m.taskId,"RECONCILE");
+      for(const k of keys)await put(k,proof);await put(baseline,{updatedAt:m.updatedAt});
+      const reserve=()=>state.fenceMissingCalendarCompletedComment(m,done,undefined,"cancelled:v1");
+      const token=await reserve();assert.ok(token);
+      await put(keys[0],{...proof,reopenedAt:"2020-01-03T00:00:00Z"});
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,token,"cancelled:v1"),undefined);
+      assert.ok(await get(keys[1]));await state.endMappingRetirement(m.taskId,token);
+      await put(keys[0],proof);
+      const next=await reserve();assert.ok(next);
+      await put(baseline,{updatedAt:"2020-01-03T00:00:00Z"});
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,next,"cancelled:v1"),undefined);
+      await state.endMappingRetirement(m.taskId,next);await put(baseline,{updatedAt:m.updatedAt});
+      const final=await reserve();assert.ok(final);
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,final,"cancelled:v1"),final);
+      for(const k of [...keys,baseline])assert.equal(await get(k),undefined);
+      await state.endMappingRetirement(m.taskId,final);
+      const retry=await reserve();assert.ok(retry);
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,retry,"cancelled:v1"),retry);
+      await state.endMappingRetirement(m.taskId,retry);
+    });
+
     await t.test("untagged historical all-day orphan requires dual exact canonical evidence through final CAS",async()=>{
       const m={profile:"home",taskId:"canonical-orphan-task",eventId:"canonical-orphan-event",updatedAt:old};
       const maps=[key("TASK#home#"+m.taskId,"MAP"),key("TASKOWNER#"+m.taskId,"MAP"),key("EVENT#home#"+m.eventId,"MAP")];
