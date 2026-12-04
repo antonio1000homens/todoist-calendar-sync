@@ -82,6 +82,44 @@ test("an independently provider-verified occurrence enriches a legacy completion
   }finally{documentClient.send=original;}
 });
 
+test("verified occurrence completion normalizes only a partial legacy marker within two seconds", async () => {
+  const original=documentClient.send;
+  const completedAt=new Date(Date.now()-8*24*60*60_000).toISOString();
+  const priorAt=new Date(Date.parse(completedAt)-1500).toISOString();
+  const current={...projection(completedAt),recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",
+    originalStart:"2026-10-01T09:00:00Z",verifyLegacyOccurrence:true};
+  const legacy={profile:current.profile,taskId:current.taskId,eventId:current.eventId,completedAt:priorAt};
+  let writes;
+  documentClient.send=async command=>{
+    if(command instanceof GetCommand)return {Item:legacy};
+    if(command instanceof TransactWriteCommand){writes=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  };
+  try{
+    await state.putCompletedCalendarProjection(current);
+    const replacements=writes.filter(x=>x.Put?.Item.eventId===current.eventId);
+    assert.equal(replacements.length,2);
+    assert.ok(replacements.every(x=>x.Put.Item.completedAt===completedAt));
+    assert.ok(replacements.every(x=>x.Put.ConditionExpression.includes("completedAt = :previous")
+      &&x.Put.ExpressionAttributeValues[":previous"]===priorAt));
+  }finally{documentClient.send=original;}
+});
+
+test("verified occurrence completion rejects a partial legacy marker beyond the skew bound", async () => {
+  const original=documentClient.send;
+  const completedAt=new Date(Date.now()-8*60_000).toISOString();
+  const priorAt=new Date(Date.parse(completedAt)-2001).toISOString();
+  const current={...projection(completedAt),recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",
+    originalStart:"2026-10-01T09:00:00Z",verifyLegacyOccurrence:true};
+  const legacy={profile:current.profile,taskId:current.taskId,eventId:current.eventId,completedAt:priorAt};
+  documentClient.send=async command=>{
+    if(command instanceof GetCommand)return {Item:legacy};
+    throw new Error("Unexpected command "+command.constructor.name);
+  };
+  try{await assert.rejects(state.putCompletedCalendarProjection(current),/conflicts with immutable/);}
+  finally{documentClient.send=original;}
+});
+
 test("a reopened occurrence proof is replaced only by a later provider-verified completion",async()=>{
   const original=documentClient.send;
   const completedAt=new Date(Date.now()-60_000).toISOString();
