@@ -3083,7 +3083,9 @@ export class StateRepository {
       standalone && row && Date.parse(String(row.completedAt)) < Date.parse(anchor);
     if (eventRow && taskRow && eventRow.expiresAt === undefined && taskRow.expiresAt === undefined
       && !canReplaceReopenedProof && !canReplaceReopenedOccurrence(eventRow)
-      && !canReplaceReopenedOccurrence(taskRow) && !needsAgeRefresh(eventRow) && !needsAgeRefresh(taskRow)) return;
+      && !canReplaceReopenedOccurrence(taskRow)
+      && !canEnrichLegacyOccurrence(eventRow) && !canEnrichLegacyOccurrence(taskRow)
+      && !needsAgeRefresh(eventRow) && !needsAgeRefresh(taskRow)) return;
     const { verifyLegacyOccurrence: _verifyLegacyOccurrence, ...persistedProjection } = projection;
     const item = { ...persistedProjection, completedAt: anchor, updatedAt: now() };
     delete (item as Partial<CompletedCalendarProjection>).expiresAt;
