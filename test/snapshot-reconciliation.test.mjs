@@ -1649,6 +1649,7 @@ for (const shape of [
   { name: "legacy rows, active owner inherited from the master", storedMapping: true, marker: "none", owner: "inherited" },
   { name: "comment-only mapping, event-only completion marker", storedMapping: false, marker: "event", owner: "inherited" },
   { name: "legacy rows, occurrence-owned task without a Todoist series owner", storedMapping: true, marker: "none", owner: "historical" },
+  { name: "newer provider comment repairs a missing legacy revision", storedMapping: true, marker: "none", owner: "historical", refreshComment: true },
   { name: "legacy rows and partial completion markers without a Todoist series owner", storedMapping: true, marker: "partial", owner: "historical" },
   { name: "partial legacy marker with a small provider timestamp skew", storedMapping: true, marker: "partial-skew", owner: "historical" },
   { name: "partial legacy marker with an unverified timestamp skew", storedMapping: true, marker: "partial-mismatch", owner: "historical" },
@@ -1663,6 +1664,10 @@ for (const shape of [
       calendarId: profiles.home.calendarId, recurrenceId: "master-event", masterEventId: "master-event",
       seriesId: "calendar-series-ical", originalStart: occurrenceStart,
       updatedAt: new Date(Date.now() - 2 * 86400000).toISOString() };
+    const providerMapping = shape.refreshComment
+      ? { ...m, updatedAt: new Date(Date.now() - 86400000).toISOString() } : m;
+    const legacyMapping = shape.refreshComment
+      ? { ...m, mappingRevision: undefined, updatedAt: new Date(Date.now() - 3 * 86400000).toISOString() } : m;
     const completed = task({ id: `completed-${shape.marker}-${shape.owner}`, is_completed: true,
       completed_at: completedAt, due: { date: occurrenceStart, is_recurring: false } });
     m.taskId = completed.id;
@@ -1678,8 +1683,8 @@ for (const shape of [
       extendedProperties: { shared: shape.owner === "inherited"
         ? { taskId: active.id, syncTaskId: active.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId }
         : {} } };
-    const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
-    const state = new FakeState(shape.storedMapping ? m : undefined);
+    const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(providerMapping, HOME) };
+    const state = new FakeState(shape.storedMapping ? legacyMapping : undefined);
     state.mutationAllowed = async () => true;
     if (shape.marker === "event") state.completedPair = { event: {
       profile: "home", taskId: completed.id, eventId: m.eventId, completedAt,
@@ -1692,10 +1697,26 @@ for (const shape of [
         task: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt: markerTime },
       };
     }
-    const store = new FakeStore(shape.storedMapping ? m : undefined);
+    const store = new FakeStore(shape.storedMapping ? legacyMapping : undefined);
     const taskById = new Map([[completed.id, completed], ...(shape.owner === "inherited" ? [[active.id, active]] : [])]);
     const clients = fakeClients({ listedTasks: [completed], taskById,
       calendarEvents: new Map([[occurrence.id, occurrence], [master.id, master]]), projectComment });
+    if (shape.refreshComment) {
+      const factory = clients.factory;
+      let mappingInventoryReads = 0;
+      clients.factory = async profile => {
+        const pair = await factory(profile);
+        if (profile === "home") {
+          const list = pair.todoist.listProjectComments;
+          pair.todoist.listProjectComments = async projectId => {
+            mappingInventoryReads += 1;
+            if (mappingInventoryReads === 1) return [];
+            return list(projectId);
+          };
+        }
+        return pair;
+      };
+    }
     const result = await makeReconciler({ state, store, clients }).reconcile("home");
     const shouldRetire = shape.marker !== "partial-mismatch";
     assert.equal(result.counts.completed_retired, shouldRetire ? 1 : 0,
