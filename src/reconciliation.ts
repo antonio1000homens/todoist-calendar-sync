@@ -1248,8 +1248,14 @@ export class SnapshotReconciler {
     const state=this.state as unknown as StateRepository;
     const pair=await state.readCompletedCalendarProjectionPair?.(profile,mapping.taskId,mapping.eventId);
     const matches=(row:Record<string,unknown>|undefined)=>!row||row.profile===profile&&row.taskId===mapping.taskId
-      &&row.eventId===mapping.eventId&&row.completedAt===completedAt&&row.seriesId===mapping.seriesId
-      &&row.masterEventId===mapping.masterEventId&&row.originalStart===mapping.originalStart
+      &&row.eventId===mapping.eventId&&row.completedAt===completedAt
+      // Pre-occurrence-retirement completion markers can be partial. Their
+      // missing recurrence fields are accepted only after readLive() has
+      // independently verified the exact occurrence, master, owner and task.
+      // Any recurrence identity that is present must still match exactly.
+      &&(row.seriesId===undefined||row.seriesId===mapping.seriesId)
+      &&(row.masterEventId===undefined||row.masterEventId===mapping.masterEventId)
+      &&(row.originalStart===undefined||row.originalStart===mapping.originalStart)
       &&row.reopenedAt===undefined&&(row.recurrenceOwner===undefined||row.recurrenceOwner==="calendar");
     if(pair&&(!matches(pair.event)||!matches(pair.task)))return false;
     let existingMarker=Boolean(pair&&(pair.event||pair.task));
