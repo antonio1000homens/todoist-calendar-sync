@@ -1208,10 +1208,42 @@ export class SnapshotReconciler {
     completedTask?: TodoistTask): Promise<boolean|string> {
     let deferredReason="occurrence_identity_unverified";
     const projectId=profiles[profile].todoistProjectId, calendarId=profiles[profile].calendarId;
-    if(mapping.profile!==profile||mapping.projectId!==projectId||mapping.calendarId&&mapping.calendarId!==calendarId
-      ||!mapping.projectCommentId
+    if(mapping.profile!==profile||mapping.projectId&&mapping.projectId!==projectId
+      ||mapping.calendarId&&mapping.calendarId!==calendarId
       ||mapping.recurrenceOwner==="todoist"||mapping.calendarNativeRecurring||mapping.todoistPhaseBVersion)
       return "mapping_scope_or_owner_unverified";
+    // A newer provider-owned project comment may be the only authoritative
+    // mapping revision when legacy rows have a missing revision or were
+    // partially expired. Re-read that exact comment inventory and merge only
+    // non-conflicting identity fields before the occurrence proof.
+    if(!mapping.projectCommentId||!mapping.mappingRevision||!mapping.updatedAt
+      ||!Number.isFinite(Date.parse(mapping.updatedAt))||!mapping.projectId){
+      if(typeof clients.todoist.listProjectComments!=="function")return "provider_mapping_comment_unavailable";
+      const index=buildProjectMappingIndex(await clients.todoist.listProjectComments(projectId,true));
+      const related=[mapping.taskId,mapping.eventId,mapping.masterEventId,mapping.seriesId]
+        .filter((id):id is string=>Boolean(id));
+      if(index.malformed.some(entry=>related.some(id=>entry.comment.content?.includes(id))))
+        return "provider_mapping_comment_malformed_related_claim";
+      const exact=index.parsed.filter(entry=>entry.payload.taskId===mapping.taskId
+        &&entry.payload.eventId===mapping.eventId);
+      if(exact.length!==1)return "provider_mapping_comment_missing_or_ambiguous";
+      const entry=exact[0],fresh=mappingFromProjectMappingComment(entry);
+      if(entry.comment.project_id!==projectId||entry.comment.task_id||entry.comment.is_deleted
+        ||fresh.profile!==profile||fresh.projectId!==projectId||fresh.taskId!==mapping.taskId||fresh.eventId!==mapping.eventId
+        ||mapping.projectCommentId&&mapping.projectCommentId!==fresh.projectCommentId
+        ||mapping.mappingRevision&&fresh.mappingRevision!<mapping.mappingRevision
+        ||mapping.updatedAt&&Date.parse(fresh.updatedAt)<Date.parse(mapping.updatedAt))
+        return "provider_mapping_comment_identity_or_version_mismatch";
+      const identityFields=["calendarId","recurrenceOwner","seriesId","masterEventId","activeInstanceId",
+        "originalStart","activeEffectiveStart","calendarProgressVersion","completedThroughOriginalStart",
+        "calendarNativeRecurring","todoistPhaseBVersion"] as const;
+      if(identityFields.some(field=>mapping[field]!==undefined&&fresh[field]!==undefined
+        &&mapping[field]!==fresh[field]))return "provider_mapping_comment_conflicts_with_legacy_identity";
+      mapping={...mapping,...fresh,...Object.fromEntries(identityFields.flatMap(field=>
+        mapping[field]!==undefined&&fresh[field]===undefined?[[field,mapping[field]]]:[]))};
+    }
+    if(mapping.projectId!==projectId||!mapping.projectCommentId||!mapping.mappingRevision||!mapping.updatedAt)
+      return "provider_mapping_comment_identity_incomplete";
     const readLive=async()=>{
       const [currentTask,occurrence]=await Promise.all([this.currentTask(clients.todoist,mapping.taskId),
         this.currentEvent(clients.calendar,mapping.eventId)]);
