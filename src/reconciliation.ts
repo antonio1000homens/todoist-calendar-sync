@@ -1207,6 +1207,7 @@ export class SnapshotReconciler {
   private async retireCompletedHistoricalOccurrence(profile: Profile, mapping: Mapping, clients: ClientPair,
     completedTask?: TodoistTask): Promise<boolean|string> {
     let deferredReason="occurrence_identity_unverified";
+    let deletedProjectCommentContent:string|undefined;
     const projectId=profiles[profile].todoistProjectId, calendarId=profiles[profile].calendarId;
     if(mapping.profile!==profile||mapping.projectId&&mapping.projectId!==projectId
       ||mapping.calendarId&&mapping.calendarId!==calendarId
@@ -1226,9 +1227,29 @@ export class SnapshotReconciler {
         return "provider_mapping_comment_malformed_related_claim";
       const exact=index.parsed.filter(entry=>entry.payload.taskId===mapping.taskId
         &&entry.payload.eventId===mapping.eventId);
-      if(exact.length!==1)return "provider_mapping_comment_missing_or_ambiguous";
-      const entry=exact[0],fresh=mappingFromProjectMappingComment(entry);
-      if(entry.comment.project_id!==projectId||entry.comment.task_id||entry.comment.is_deleted
+      let entry:ReturnType<typeof buildProjectMappingIndex>["parsed"][number]|undefined=exact[0];
+      if(exact.length>1)return "provider_mapping_comment_missing_or_ambiguous";
+      if(!entry&&mapping.projectCommentId&&typeof clients.todoist.getComment==="function"){
+        // A deleted project breadcrumb remains useful as exact historical
+        // identity evidence when Todoist still returns it by ID. The full
+        // active inventory above must contain no competing task/event claim.
+        // The deleted comment is never recreated or deleted again.
+        try{
+          const deleted=await clients.todoist.getComment(mapping.projectCommentId);
+          if(deleted.id===mapping.projectCommentId&&deleted.project_id===projectId&&!deleted.task_id
+            &&deleted.is_deleted===true){
+            const parsed=buildProjectMappingIndex([{...deleted,is_deleted:false}]);
+            if(parsed.parsed.length===1&&parsed.malformed.length===0)entry=parsed.parsed[0];
+            if(entry?.comment.id===deleted.id&&entry.payload.taskId===mapping.taskId
+              &&entry.payload.eventId===mapping.eventId)deletedProjectCommentContent=deleted.content;
+            else entry=undefined;
+          }
+        }catch(error){if(![404,410].includes(Number((error as {status?:number}).status)))throw error;}
+      }
+      if(!entry)return "provider_mapping_comment_missing_or_ambiguous";
+      const fresh=mappingFromProjectMappingComment(entry);
+      if(entry.comment.id!==mapping.projectCommentId||entry.comment.project_id!==projectId||entry.comment.task_id
+        ||entry.comment.is_deleted
         ||fresh.profile!==profile||fresh.projectId!==projectId||fresh.taskId!==mapping.taskId||fresh.eventId!==mapping.eventId
         ||mapping.projectCommentId&&mapping.projectCommentId!==fresh.projectCommentId
         ||mapping.mappingRevision&&fresh.mappingRevision!<mapping.mappingRevision
@@ -1338,7 +1359,8 @@ export class SnapshotReconciler {
         }
       }
       if(ambiguous)return undefined;
-      if(exact.length===0)return allowMissing&&existingMarker?{profile,comment:undefined,payload:undefined}:undefined;
+      if(exact.length===0)return allowMissing&&(existingMarker||deletedProjectCommentContent!==undefined)
+        ?{profile,comment:undefined,payload:undefined}:undefined;
       if(exact.length!==1)return undefined;
       const x=exact[0];
       return x.profile===profile&&x.comment.id===mapping.projectCommentId&&x.comment.project_id===projectId
@@ -1351,7 +1373,7 @@ export class SnapshotReconciler {
         &&x.payload.recurrenceOwner!=="todoist"&&!x.payload.calendarNativeRecurring&&!x.payload.todoistPhaseBVersion
         ?x:undefined;
     };
-    const exactComment=await inventory(existingMarker);
+    const exactComment=await inventory(existingMarker||deletedProjectCommentContent!==undefined);
     if(!exactComment)return "project_mapping_comment_missing_ambiguous_or_changed";
     if(!await this.state.mutationAllowed(profile)
       ||await this.state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return "mutation_or_sync_fence_blocked";
@@ -1370,6 +1392,9 @@ export class SnapshotReconciler {
       try{comment=await clients.todoist.getComment(mapping.projectCommentId!);}
       catch(error){if(![404,410].includes(Number((error as {status?:number}).status)))throw error;}
       if(comment?.id!==undefined&&comment.id!==mapping.projectCommentId)return "project_comment_id_changed";
+      if(deletedProjectCommentContent!==undefined&&(!comment||comment.id!==mapping.projectCommentId
+        ||comment.project_id!==projectId||comment.task_id||comment.is_deleted!==true
+        ||comment.content!==deletedProjectCommentContent))return "deleted_project_comment_changed";
       if(comment?.is_deleted)comment=undefined;
       const reindexed=await inventory(true);
       if(!current||current.task.completed_at!==completedAt

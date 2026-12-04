@@ -1650,6 +1650,7 @@ for (const shape of [
   { name: "comment-only mapping, event-only completion marker", storedMapping: false, marker: "event", owner: "inherited" },
   { name: "legacy rows, occurrence-owned task without a Todoist series owner", storedMapping: true, marker: "none", owner: "historical" },
   { name: "newer provider comment repairs a missing legacy revision", storedMapping: true, marker: "none", owner: "historical", refreshComment: true },
+  { name: "exact deleted provider comment repairs a missing legacy revision", storedMapping: true, marker: "none", owner: "historical", refreshComment: true, deletedComment: true },
   { name: "legacy rows and partial completion markers without a Todoist series owner", storedMapping: true, marker: "partial", owner: "historical" },
   { name: "partial legacy marker with a small provider timestamp skew", storedMapping: true, marker: "partial-skew", owner: "historical" },
   { name: "partial legacy marker with an unverified timestamp skew", storedMapping: true, marker: "partial-mismatch", owner: "historical" },
@@ -1683,7 +1684,8 @@ for (const shape of [
       extendedProperties: { shared: shape.owner === "inherited"
         ? { taskId: active.id, syncTaskId: active.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId }
         : {} } };
-    const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(providerMapping, HOME) };
+    const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(providerMapping, HOME),
+      ...(shape.deletedComment ? { is_deleted: true } : {}) };
     const state = new FakeState(shape.storedMapping ? legacyMapping : undefined);
     state.mutationAllowed = async () => true;
     if (shape.marker === "event") state.completedPair = { event: {
@@ -1721,7 +1723,7 @@ for (const shape of [
     const shouldRetire = shape.marker !== "partial-mismatch";
     assert.equal(result.counts.completed_retired, shouldRetire ? 1 : 0,
       JSON.stringify({ counts: result.counts, audits: state.audits }));
-    assert.deepEqual(clients.metrics.commentDeletes, shouldRetire ? [m.projectCommentId] : []);
+    assert.deepEqual(clients.metrics.commentDeletes, shouldRetire && !shape.deletedComment ? [m.projectCommentId] : []);
     assert.deepEqual(clients.metrics.calendarDeletes, []);
     assert.deepEqual(clients.metrics.calendarUpdates, []);
     assert.deepEqual(clients.metrics.todoistDeletes, []);
