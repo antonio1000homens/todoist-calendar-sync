@@ -2049,7 +2049,11 @@ export class SnapshotReconciler {
     if (completedSeriesOutcome) return completedSeriesOutcome;
     if ((mapping.recurrenceId || mapping.masterEventId && mapping.seriesId && mapping.originalStart)
       && mapping.recurrenceOwner !== "todoist" && !mapping.calendarNativeRecurring) {
-      const occurrenceTask = await this.currentTask(clients.todoist, mapping.taskId);
+      const activeOccurrenceTask = await this.currentTask(clients.todoist, mapping.taskId);
+      // The active-only endpoint returns 404 for a completed task. A completed
+      // snapshot may enter this path only as a timestamp anchor; the retirement
+      // helper re-reads bounded completed-task history before trusting it.
+      const occurrenceTask = activeOccurrenceTask || (listedTask?.is_completed === true ? listedTask : undefined);
       if (occurrenceTask?.is_completed === true || typeof occurrenceTask?.completed_at === "string") {
         if (typeof occurrenceTask.completed_at === "string"
           && Date.now() - Date.parse(occurrenceTask.completed_at) < COMPLETED_TASK_GRACE_MS) return "completed_retained";
