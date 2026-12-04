@@ -133,6 +133,9 @@ test("reservation recognizes only the exact stale recurrence link for the retire
       if(pk.startsWith("EVENT#")||pk.startsWith("TASK#")||pk.startsWith("TASKOWNER#"))
         return {Item:row("2026-10-01T10:00:00Z",{recurrenceId:"master"})};
       if(pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`)return {Item:recurrenceRow};
+      if(pk.startsWith("COMPLETED_"))return {Item:{profile:mapping.profile,taskId:mapping.taskId,eventId:mapping.eventId,
+        completedAt,recurrenceOwner:"calendar",seriesId:mapping.seriesId,masterEventId:mapping.masterEventId,
+        originalStart:mapping.originalStart}};
       return {};
     }
     if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
