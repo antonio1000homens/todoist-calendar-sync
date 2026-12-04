@@ -1697,3 +1697,35 @@ for(const scenario of ["young","young_conflict","young_reservation_conflict","yo
     assert.deepEqual(clients.metrics.todoistDeletes,[]);
   });
 }
+
+
+test("newer or invalid legacy baseline blocks completion retirement before project comment deletion", async () => {
+  for (const status of ["legacy_baseline_newer_than_completion", "invalid_legacy_baseline", "clear"]) {
+    const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+    const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
+    const completed = task({ is_completed: true, completed_at: completedAt });
+    const e = event();
+    const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
+    const state = new FakeState(m);
+    let reserved = false;
+    state.beginMappingRetirement = async () => { reserved = true; return "reservation-token"; };
+    state.endMappingRetirement = async (id, token) => {
+      assert.equal(id, m.taskId); assert.equal(token, "reservation-token"); reserved = false;
+    };
+    state.completedStandaloneRetirementBaselineStatus = async (candidate, at) => {
+      assert.equal(reserved, true);
+      assert.equal(candidate.taskId, m.taskId);
+      assert.equal(at, completedAt);
+      return status;
+    };
+    const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+      calendarEvents: new Map([[e.id, e]]), projectComment: comment });
+    const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+    assert.equal(reserved, false, "retirement releases its reservation even on a preflight block");
+    assert.equal(result.counts.blocked, status === "clear" ? 0 : 1);
+    assert.equal(result.counts.completed_retired, status === "clear" ? 1 : 0);
+    assert.deepEqual(clients.metrics.commentDeletes, status === "clear" ? ["comment-1"] : []);
+    assert.deepEqual(clients.metrics.calendarDeletes, []);
+    assert.deepEqual(clients.metrics.todoistDeletes, []);
+  }
+});
