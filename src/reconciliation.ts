@@ -18,7 +18,7 @@ import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./to
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask } from "./cancelled-mapping-recovery-policy.js";
 import { logEvent } from "./observability.js";
 import { providerSyncBaseline } from "./provider-sync-baseline.js";
-import { historicalOccurrenceCompletionIdentity } from "./historical-occurrence-completion.js";
+import { historicalOccurrenceCompletionIdentityFailure } from "./historical-occurrence-completion.js";
 import { COMPLETED_TASK_GRACE_MS, terminalCompletionDecision } from "./completed-history-policy.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, ProviderSyncBaseline, ReconciliationContinuation,
   CompletedCalendarProjection, RecurrenceReconciliationSummary, TodoistTask } from "./types.js";
@@ -1233,9 +1233,9 @@ export class SnapshotReconciler {
       const originalStart=occurrence?.originalStartTime?.dateTime||occurrence?.originalStartTime?.date;
       if(!originalStart||mapping.originalStart&&mapping.originalStart!==originalStart){deferredReason="original_occurrence_start_mismatch";return undefined;}
       const resolved={...mapping,recurrenceId:masterId,seriesId,masterEventId:masterId,originalStart};
-      if(!historicalOccurrenceCompletionIdentity({profile,projectId,calendarId,mapping:resolved,task,occurrence,master})){
-        deferredReason="historical_occurrence_identity_unverified";return undefined;
-      }
+      const identityFailure=historicalOccurrenceCompletionIdentityFailure({profile,projectId,calendarId,
+        mapping:resolved,task,occurrence,master});
+      if(identityFailure){deferredReason=`historical_${identityFailure}`;return undefined;}
       const masterShared=master!.extendedProperties?.shared||{};
       const owners=[...new Set([masterShared.taskId,masterShared.syncTaskId].filter((id):id is string=>Boolean(id)))];
       if(owners.length>1||owners[0]===resolved.taskId
