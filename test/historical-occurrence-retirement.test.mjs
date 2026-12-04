@@ -121,3 +121,68 @@ test("reservation recognizes the four reported legacy row and marker shapes",asy
     t.mock.restoreAll();
   }
 });
+
+test("reservation recognizes only the exact stale recurrence link for the retired historical occurrence",async t=>{
+  const recurrenceRow={profile:mapping.profile,owner:"calendar",seriesId:mapping.seriesId,taskId:mapping.taskId,
+    eventId:mapping.eventId,masterEventId:mapping.masterEventId,activeInstanceId:mapping.eventId,
+    originalStart:mapping.originalStart,updatedAt:"2026-11-06T20:17:01.157Z"};
+  let transaction;
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand){
+      const {pk}=command.input.Key;
+      if(pk.startsWith("EVENT#")||pk.startsWith("TASK#")||pk.startsWith("TASKOWNER#"))
+        return {Item:row("2026-10-01T10:00:00Z",{recurrenceId:"master"})};
+      if(pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`)return {Item:recurrenceRow};
+      if(pk.startsWith("COMPLETED_"))return {Item:{profile:mapping.profile,taskId:mapping.taskId,eventId:mapping.eventId,
+        completedAt,recurrenceOwner:"calendar",seriesId:mapping.seriesId,masterEventId:mapping.masterEventId,
+        originalStart:mapping.originalStart}};
+      return {};
+    }
+    if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  const reservation=await state.beginMappingRetirement(mapping,{kind:"occurrence",completedAt});
+  assert.equal(typeof reservation,"string");
+  assert.ok(transaction.some(item=>item.ConditionCheck?.Key.pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`));
+  documentClient.send.mock.restore();
+
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand){
+      const {pk}=command.input.Key;
+      if(pk===`MAPPING_RETIREMENT#${mapping.taskId}`)return {Item:{token,profile:mapping.profile,taskId:mapping.taskId,
+        eventId:mapping.eventId,projectId:mapping.projectId,projectCommentId:mapping.projectCommentId,
+        mappingRevision:mapping.mappingRevision,kind:"occurrence",persistedSnapshot:JSON.stringify({
+          eventUpdatedAt:"2026-10-01T10:01:00Z",taskUpdatedAt:"2026-10-01T10:02:00Z",ownerUpdatedAt:"2026-10-01T10:03:00Z",
+          completedRows:[row("2026-10-01T10:01:00Z",{recurrenceId:"master"}),row("2026-10-01T10:02:00Z"),row("2026-10-01T10:03:00Z")],
+          recurrenceRow})}};
+      if(pk.startsWith("COMPLETED_"))return {Item:{profile:mapping.profile,taskId:mapping.taskId,eventId:mapping.eventId,
+        completedAt,recurrenceOwner:"calendar",seriesId:mapping.seriesId,masterEventId:mapping.masterEventId,
+        originalStart:mapping.originalStart}};
+      return {};
+    }
+    if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  assert.equal(await state.retireVerifiedCompletedOccurrenceMapping(mapping,completedAt,token),true);
+  const cleanup=transaction.find(item=>item.Delete?.Key.pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`);
+  assert.ok(cleanup,"the stale legacy occurrence link is removed atomically with its exact MAP rows");
+  assert.equal(cleanup.Delete.ExpressionAttributeValues[":rec3"],mapping.taskId);
+  assert.equal(cleanup.Delete.ExpressionAttributeValues[":rec4"],mapping.eventId);
+  assert.equal(transaction.some(item=>item.Delete?.Key.pk.includes("MASTER")),false);
+});
+
+test("reservation rejects a recurrence link that only partially claims the historical occurrence",async t=>{
+  const recurrenceRow={profile:mapping.profile,owner:"calendar",seriesId:mapping.seriesId,taskId:mapping.taskId,
+    eventId:mapping.eventId,masterEventId:mapping.masterEventId,activeInstanceId:"different-active-occurrence",
+    originalStart:mapping.originalStart,updatedAt:"2026-11-06T20:17:01.157Z"};
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand){const {pk}=command.input.Key;
+      if(pk.startsWith("EVENT#")||pk.startsWith("TASK#")||pk.startsWith("TASKOWNER#"))
+        return {Item:row("2026-10-01T10:00:00Z",{recurrenceId:"master"})};
+      if(pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`)return {Item:recurrenceRow};
+      return {};}
+    if(command instanceof TransactWriteCommand)throw new Error("An unverified recurrence link must not reserve retirement");
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  assert.equal(await state.beginMappingRetirement(mapping,{kind:"occurrence",completedAt}),undefined);
+});
