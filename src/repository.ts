@@ -243,6 +243,13 @@ function eligibleHistoricalOccurrenceMapRow(row: Record<string, unknown>, mappin
     &&["recurrenceId","seriesId","masterEventId","originalStart","recurrenceOwner"].every(field=>
       row[field]===undefined||row[field]===expected[field]);
 }
+function staleHistoricalOccurrenceRecurrenceRow(row:Record<string,unknown>|null|undefined,mapping:Mapping):boolean{
+  return Boolean(row&&row.profile===mapping.profile&&row.owner==="calendar"&&row.taskId===mapping.taskId
+    &&row.eventId===mapping.eventId&&row.activeInstanceId===mapping.eventId
+    &&row.seriesId===mapping.seriesId&&row.masterEventId===mapping.masterEventId
+    &&row.originalStart===mapping.originalStart&&typeof row.updatedAt==="string"
+    &&Number.isFinite(Date.parse(row.updatedAt)));
+}
 function observedRetirementRow(row: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries([...retirementIdentityFields, "updatedAt"].flatMap(field =>
     row[field] === undefined ? [] : [[field, row[field]]]));
@@ -2800,8 +2807,10 @@ export class StateRepository {
       recurrenceRow=recurrenceRead.Item;
       if(recurrenceRow&&(recurrenceRow.profile!==mapping.profile||recurrenceRow.seriesId!==mapping.seriesId
         ||recurrenceRow.masterEventId!==mapping.masterEventId||recurrenceRow.owner!=="calendar"
-        ||recurrenceRow.taskId===mapping.taskId||recurrenceRow.eventId===mapping.eventId
-        ||recurrenceRow.activeInstanceId===mapping.eventId||typeof recurrenceRow.updatedAt!=="string"))return undefined;
+        ||typeof recurrenceRow.updatedAt!=="string"||!Number.isFinite(Date.parse(recurrenceRow.updatedAt))
+        ||(recurrenceRow.taskId===mapping.taskId||recurrenceRow.eventId===mapping.eventId
+          ||recurrenceRow.activeInstanceId===mapping.eventId)
+          &&!staleHistoricalOccurrenceRecurrenceRow(recurrenceRow,mapping)))return undefined;
     }
     const fields = ["profile", "taskId", "eventId", "projectId", "projectCommentId", "mappingRevision",
       "calendarId", "recurrenceOwner", "recurrenceId", "seriesId", "masterEventId", "activeInstanceId",
@@ -2969,8 +2978,9 @@ export class StateRepository {
         if(snapshot.recurrenceRow!==null&&(!snapshot.recurrenceRow
           ||snapshot.recurrenceRow.profile!==mapping.profile||snapshot.recurrenceRow.owner!=="calendar"
           ||snapshot.recurrenceRow.seriesId!==mapping.seriesId||snapshot.recurrenceRow.masterEventId!==mapping.masterEventId
-          ||snapshot.recurrenceRow.taskId===mapping.taskId||snapshot.recurrenceRow.eventId===mapping.eventId
-          ||snapshot.recurrenceRow.activeInstanceId===mapping.eventId))return undefined;
+          ||(snapshot.recurrenceRow.taskId===mapping.taskId||snapshot.recurrenceRow.eventId===mapping.eventId
+            ||snapshot.recurrenceRow.activeInstanceId===mapping.eventId)
+            &&!staleHistoricalOccurrenceRecurrenceRow(snapshot.recurrenceRow,mapping)))return undefined;
         if(snapshot.recurrenceRow===undefined)return undefined;
       }
       if(row.kind==="occurrence")return versions.every(value=>value===null
@@ -3322,8 +3332,11 @@ export class StateRepository {
     const items:NonNullable<TransactWriteCommandInput["TransactItems"]>=[
       ...mapKeys.map((Key,index)=>({Delete:{TableName:table,Key,...(snapshot.completedRows![index]
         ? observedRetirementCondition(snapshot.completedRows![index]!) : {ConditionExpression:"attribute_not_exists(pk)"})}})),
-      {ConditionCheck:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
-        ...recurrenceObservedCondition(snapshot.recurrenceRow||null)}},
+      ...(snapshot.recurrenceRow&&staleHistoricalOccurrenceRecurrenceRow(snapshot.recurrenceRow,mapping)
+        ?[{Delete:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
+          ...recurrenceObservedCondition(snapshot.recurrenceRow)}}]
+        :[{ConditionCheck:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
+          ...recurrenceObservedCondition(snapshot.recurrenceRow||null)}}]),
       ...markerKeys.map((Key,index)=>({ConditionCheck:{TableName:table,Key,...markerCondition(markerReads[index].Item)}})),
       {ConditionCheck:{TableName:table,Key:key(`CALENDAR_WRITE#${mapping.taskId}`),
         ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":Date.now()}}},
