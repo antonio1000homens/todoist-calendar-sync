@@ -1650,6 +1650,8 @@ for (const shape of [
   { name: "comment-only mapping, event-only completion marker", storedMapping: false, marker: "event", owner: "inherited" },
   { name: "legacy rows, occurrence-owned task without a Todoist series owner", storedMapping: true, marker: "none", owner: "historical" },
   { name: "legacy rows and partial completion markers without a Todoist series owner", storedMapping: true, marker: "partial", owner: "historical" },
+  { name: "partial legacy marker with a small provider timestamp skew", storedMapping: true, marker: "partial-skew", owner: "historical" },
+  { name: "partial legacy marker with an unverified timestamp skew", storedMapping: true, marker: "partial-mismatch", owner: "historical" },
 ]) {
   test(`retires verified historical occurrence ownership: ${shape.name}`, async () => {
     const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
@@ -1682,23 +1684,31 @@ for (const shape of [
     if (shape.marker === "event") state.completedPair = { event: {
       profile: "home", taskId: completed.id, eventId: m.eventId, completedAt,
     } };
-    if (shape.marker === "partial") state.completedPair = {
-      event: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt },
-      task: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt },
-    };
+    if (shape.marker.startsWith("partial")) {
+      const markerTime = new Date(Date.parse(completedAt) + (shape.marker === "partial-skew" ? 1500
+        : shape.marker === "partial-mismatch" ? 5000 : 0)).toISOString();
+      state.completedPair = {
+        event: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt: markerTime },
+        task: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt: markerTime },
+      };
+    }
     const store = new FakeStore(shape.storedMapping ? m : undefined);
     const taskById = new Map([[completed.id, completed], ...(shape.owner === "inherited" ? [[active.id, active]] : [])]);
     const clients = fakeClients({ listedTasks: [completed], taskById,
       calendarEvents: new Map([[occurrence.id, occurrence], [master.id, master]]), projectComment });
     const result = await makeReconciler({ state, store, clients }).reconcile("home");
-    assert.equal(result.counts.completed_retired, 1, JSON.stringify({ counts: result.counts, audits: state.audits }));
-    assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+    const shouldRetire = shape.marker !== "partial-mismatch";
+    assert.equal(result.counts.completed_retired, shouldRetire ? 1 : 0,
+      JSON.stringify({ counts: result.counts, audits: state.audits }));
+    assert.deepEqual(clients.metrics.commentDeletes, shouldRetire ? [m.projectCommentId] : []);
     assert.deepEqual(clients.metrics.calendarDeletes, []);
     assert.deepEqual(clients.metrics.calendarUpdates, []);
     assert.deepEqual(clients.metrics.todoistDeletes, []);
     assert.deepEqual(clients.metrics.todoistUpdates, []);
-    assert.equal(state.occurrenceRetirement.mapping.eventId, m.eventId);
-    assert.equal(state.occurrenceRetirement.mapping.seriesId, m.seriesId);
+    if (shouldRetire) {
+      assert.equal(state.occurrenceRetirement.mapping.eventId, m.eventId);
+      assert.equal(state.occurrenceRetirement.mapping.seriesId, m.seriesId);
+    } else assert.equal(state.occurrenceRetirement, undefined);
   });
 }
 
