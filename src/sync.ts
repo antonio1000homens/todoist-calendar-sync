@@ -2444,11 +2444,24 @@ export class Synchronizer {
         let master: CalendarEvent;
         try { master = await calendar.getEvent(masterIds[0]); }
         catch (error) {
-          if (calendarEventGoneOnDirectRead(error)) { recordOutcome("stale"); continue; }
+          if (calendarEventGoneOnDirectRead(error)) {
+            await this.state.audit(profile, "calendar_recurrence_provider_correlation_stale", {
+              taskId: task.id, masterEventId: masterIds[0], reason: "master_missing_on_direct_read",
+            });
+            recordOutcome("stale"); continue;
+          }
           throw error;
         }
-        if (master.status === "cancelled" || !master.recurrence?.length
-          || master.extendedProperties?.shared?.taskId !== task.id) { recordOutcome("stale"); continue; }
+        const shared = master.extendedProperties?.shared || {};
+        const staleReason = master.status === "cancelled" ? "master_cancelled"
+          : !master.recurrence?.length ? "master_recurrence_missing"
+            : shared.taskId !== task.id ? "master_owner_mismatch" : undefined;
+        if (staleReason) {
+          await this.state.audit(profile, "calendar_recurrence_provider_correlation_stale", {
+            taskId: task.id, masterEventId: master.id, reason: staleReason,
+          });
+          recordOutcome("stale"); continue;
+        }
         const proof = proven[0];
         if (!proof?.etag || master.id !== proof.id || master.etag !== proof.etag) {
           await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {
@@ -2457,8 +2470,7 @@ export class Synchronizer {
           recordOutcome("blocked"); continue;
         }
         const receivedAt = new Date().toISOString();
-        if (master.extendedProperties.shared.syncSeriesId === task.id
-          && master.extendedProperties.shared.syncProgressVersion !== "1") {
+        if (shared.syncSeriesId === task.id && shared.syncProgressVersion !== "1") {
           const delivery: Delivery = {
             id: `snapshot-reconcile:${profile}:todoist-series:${task.id}:${task.updated_at || receivedAt}`,
             kind: "todoist", profile, mode: "aws", receivedAt,
