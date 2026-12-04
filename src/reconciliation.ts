@@ -1233,19 +1233,22 @@ export class SnapshotReconciler {
       const resolved={...mapping,recurrenceId:masterId,seriesId,masterEventId:masterId,originalStart};
       if(!historicalOccurrenceCompletionIdentity({profile,projectId,calendarId,mapping:resolved,task,occurrence,master}))return undefined;
       const masterShared=master!.extendedProperties?.shared||{};
-      const owners=[masterShared.taskId,masterShared.syncTaskId].filter((id):id is string=>Boolean(id));
-      const activeTaskId=owners[0];
-      if(!activeTaskId||activeTaskId===resolved.taskId||owners.some(id=>id!==activeTaskId))return undefined;
-      let activeTask:TodoistTask;
-      try{activeTask=await clients.todoist.getTask(activeTaskId);}
-      catch(error){if(Number((error as {status?:number}).status)===404)return undefined;throw error;}
-      const activeDue=activeTask.due?.datetime||activeTask.due?.date;
-      const effectiveStart=occurrence!.start?.dateTime||occurrence!.start?.date;
-      const activeDueMs=activeDue?Date.parse(activeDue):NaN;
-      const occurrenceMs=effectiveStart?Date.parse(effectiveStart):NaN;
-      if(activeTask.id!==activeTaskId||activeTask.project_id!==projectId||activeTask.is_deleted
-        ||activeTask.is_completed||activeTask.completed_at||!activeTask.due?.is_recurring
-        ||!Number.isFinite(activeDueMs)||!Number.isFinite(occurrenceMs)||activeDueMs<=occurrenceMs)return undefined;
+      const owners=[...new Set([masterShared.taskId,masterShared.syncTaskId].filter((id):id is string=>Boolean(id)))];
+      if(owners.length>1||owners[0]===resolved.taskId
+        ||!owners.length&&masterShared.syncRecurrenceOwner==="todoist")return undefined;
+      let activeTask:TodoistTask|undefined;
+      if(owners.length){
+        const activeTaskId=owners[0];
+        try{activeTask=await clients.todoist.getTask(activeTaskId);}
+        catch(error){if(Number((error as {status?:number}).status)===404)return undefined;throw error;}
+        const activeDue=activeTask.due?.datetime||activeTask.due?.date;
+        const effectiveStart=occurrence!.start?.dateTime||occurrence!.start?.date;
+        const activeDueMs=activeDue?Date.parse(activeDue):NaN;
+        const occurrenceMs=effectiveStart?Date.parse(effectiveStart):NaN;
+        if(activeTask.id!==activeTaskId||activeTask.project_id!==projectId||activeTask.is_deleted
+          ||activeTask.is_completed||activeTask.completed_at||!activeTask.due?.is_recurring
+          ||!Number.isFinite(activeDueMs)||!Number.isFinite(occurrenceMs)||activeDueMs<=occurrenceMs)return undefined;
+      }
       return {task:task!,occurrence:occurrence!,master:master!,mapping:resolved,activeTask};
     };
     const live=await readLive();
@@ -1253,8 +1256,8 @@ export class SnapshotReconciler {
     mapping=live.mapping;
     const completedAt=live.task.completed_at!;
     const providerVersion=JSON.stringify([live.occurrence.etag||live.occurrence.updated,
-      live.master.etag||live.master.updated,live.task.updated_at||null,live.activeTask.id,
-      live.activeTask.updated_at||null,live.activeTask.due?.datetime||live.activeTask.due?.date]);
+      live.master.etag||live.master.updated,live.task.updated_at||null,live.activeTask?.id||null,
+      live.activeTask?.updated_at||null,live.activeTask?.due?.datetime||live.activeTask?.due?.date||null]);
     const state=this.state as unknown as StateRepository;
     const pair=await state.readCompletedCalendarProjectionPair?.(profile,mapping.taskId,mapping.eventId);
     const matches=(row:Record<string,unknown>|undefined)=>!row||row.profile===profile&&row.taskId===mapping.taskId
@@ -1327,8 +1330,8 @@ export class SnapshotReconciler {
       const reindexed=await inventory(true);
       if(!current||current.task.completed_at!==completedAt
         ||JSON.stringify([current.occurrence.etag||current.occurrence.updated,
-          current.master.etag||current.master.updated,current.task.updated_at||null,current.activeTask.id,
-          current.activeTask.updated_at||null,current.activeTask.due?.datetime||current.activeTask.due?.date])!==providerVersion||!reindexed
+          current.master.etag||current.master.updated,current.task.updated_at||null,current.activeTask?.id||null,
+          current.activeTask?.updated_at||null,current.activeTask?.due?.datetime||current.activeTask?.due?.date||null])!==providerVersion||!reindexed
         ||Boolean(reindexed.comment)!==Boolean(exactComment.comment)
         ||reindexed.comment&&exactComment.comment&&(reindexed.comment.id!==exactComment.comment.id
           ||reindexed.comment.content!==exactComment.comment.content)
@@ -1347,8 +1350,8 @@ export class SnapshotReconciler {
       if(!postCommentDelete||postCommentDelete.task.completed_at!==completedAt
         ||JSON.stringify([postCommentDelete.occurrence.etag||postCommentDelete.occurrence.updated,
           postCommentDelete.master.etag||postCommentDelete.master.updated,postCommentDelete.task.updated_at||null,
-          postCommentDelete.activeTask.id,postCommentDelete.activeTask.updated_at||null,
-          postCommentDelete.activeTask.due?.datetime||postCommentDelete.activeTask.due?.date])!==providerVersion
+          postCommentDelete.activeTask?.id||null,postCommentDelete.activeTask?.updated_at||null,
+          postCommentDelete.activeTask?.due?.datetime||postCommentDelete.activeTask?.due?.date||null])!==providerVersion
         ||!await this.state.mutationAllowed(profile)
         ||await this.state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return false;
       const owner=this.store?.retireVerifiedCompletedOccurrenceMapping?this.store:state;

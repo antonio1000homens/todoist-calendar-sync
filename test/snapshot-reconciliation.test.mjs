@@ -1645,6 +1645,63 @@ test("retires a completed one-off mapped only by its exact project comment to a 
   assert.deepEqual(clients.metrics.comments, []);
 });
 
+for (const shape of [
+  { name: "legacy rows, active owner inherited from the master", storedMapping: true, marker: "none", owner: "inherited" },
+  { name: "comment-only mapping, event-only completion marker", storedMapping: false, marker: "event", owner: "inherited" },
+  { name: "legacy rows, occurrence-owned task without a Todoist series owner", storedMapping: true, marker: "none", owner: "historical" },
+  { name: "legacy rows and partial completion markers without a Todoist series owner", storedMapping: true, marker: "partial", owner: "historical" },
+]) {
+  test(`retires verified historical occurrence ownership: ${shape.name}`, async () => {
+    const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
+    const occurrenceStart = new Date(Date.now() - 40 * 86400000).toISOString();
+    const active = task({ id: "active-series-task", is_completed: false, completed_at: null,
+      due: { date: new Date(Date.now() + 30 * 86400000).toISOString(), is_recurring: true } });
+    const m = { ...mapping(), eventId: `occurrence-${shape.marker}-${shape.owner}`,
+      projectCommentId: `comment-${shape.marker}-${shape.owner}`, mappingRevision: 25,
+      calendarId: profiles.home.calendarId, recurrenceId: "master-event", masterEventId: "master-event",
+      seriesId: "calendar-series-ical", originalStart: occurrenceStart,
+      updatedAt: new Date(Date.now() - 2 * 86400000).toISOString() };
+    const completed = task({ id: `completed-${shape.marker}-${shape.owner}`, is_completed: true,
+      completed_at: completedAt, due: { date: occurrenceStart, is_recurring: false } });
+    m.taskId = completed.id;
+    const occurrenceShared = shape.owner === "inherited"
+      ? { taskId: active.id, syncTaskId: active.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId }
+      : { taskId: completed.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId,
+        syncMasterEventId: m.masterEventId, syncSeriesId: m.seriesId };
+    const occurrence = event({ id: m.eventId, etag: `occ-${shape.marker}-${shape.owner}`,
+      recurringEventId: m.masterEventId, originalStartTime: { dateTime: occurrenceStart },
+      start: { dateTime: occurrenceStart }, extendedProperties: { shared: occurrenceShared } });
+    const master = { id: m.masterEventId, status: "confirmed", iCalUID: m.seriesId,
+      recurrence: ["RRULE:FREQ=WEEKLY"], etag: `master-${shape.marker}-${shape.owner}`,
+      extendedProperties: { shared: shape.owner === "inherited"
+        ? { taskId: active.id, syncTaskId: active.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId }
+        : {} } };
+    const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+    const state = new FakeState(shape.storedMapping ? m : undefined);
+    state.mutationAllowed = async () => true;
+    if (shape.marker === "event") state.completedPair = { event: {
+      profile: "home", taskId: completed.id, eventId: m.eventId, completedAt,
+    } };
+    if (shape.marker === "partial") state.completedPair = {
+      event: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt },
+      task: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt },
+    };
+    const store = new FakeStore(shape.storedMapping ? m : undefined);
+    const taskById = new Map([[completed.id, completed], ...(shape.owner === "inherited" ? [[active.id, active]] : [])]);
+    const clients = fakeClients({ listedTasks: [completed], taskById,
+      calendarEvents: new Map([[occurrence.id, occurrence], [master.id, master]]), projectComment });
+    const result = await makeReconciler({ state, store, clients }).reconcile("home");
+    assert.equal(result.counts.completed_retired, 1, JSON.stringify({ counts: result.counts, audits: state.audits }));
+    assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+    assert.deepEqual(clients.metrics.calendarDeletes, []);
+    assert.deepEqual(clients.metrics.calendarUpdates, []);
+    assert.deepEqual(clients.metrics.todoistDeletes, []);
+    assert.deepEqual(clients.metrics.todoistUpdates, []);
+    assert.equal(state.occurrenceRetirement.mapping.eventId, m.eventId);
+    assert.equal(state.occurrenceRetirement.mapping.seriesId, m.seriesId);
+  });
+}
+
 test("active-only absence with two different historical completion timestamps still retires", async () => {
   const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
