@@ -284,6 +284,8 @@ export interface CompletedCalendarProjection {
   seriesId?: string;
   masterEventId?: string;
   originalStart?: string;
+  /** Caller verified exact provider occurrence + master identity before enriching a legacy completion marker. */
+  verifyLegacyOccurrence?: true;
   /** Set when an exact active-task read proves this completion was reopened. */
   reopenedAt?: string;
   /** Legacy DynamoDB TTL timestamp; newly captured completion proof is non-expiring. */

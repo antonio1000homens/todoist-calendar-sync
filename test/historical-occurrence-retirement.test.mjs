@@ -1,0 +1,123 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { GetCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { documentClient } from "../dist/dynamodb-capacity.js";
+import { StateRepository } from "../dist/repository.js";
+
+const state=new StateRepository();
+const mapping={profile:"antonio",taskId:"one-off",eventId:"occurrence",projectId:"project",
+  projectCommentId:"comment-v3",mappingRevision:3,updatedAt:"2026-10-01T10:00:00Z",
+  recurrenceId:"master",seriesId:"ical",masterEventId:"master",originalStart:"2026-10-01T09:00:00Z",
+  recurrenceOwner:"calendar",calendarId:"calendar"};
+const completedAt=new Date(Date.now()-8*24*60*60_000).toISOString();
+const token="occurrence-reservation";
+const row=(updatedAt,extra={})=>({profile:mapping.profile,taskId:mapping.taskId,eventId:mapping.eventId,
+  projectId:mapping.projectId,updatedAt,...extra});
+
+test("occurrence retirement CAS-deletes only captured task mapping rows and retains durable completion markers",async t=>{
+  const rows=[row("2026-10-01T10:01:00Z",{recurrenceId:"master",seriesId:"ical",masterEventId:"master",originalStart:mapping.originalStart}),
+    row("2026-10-01T10:02:00Z",{recurrenceId:"master"}),row("2026-10-01T10:03:00Z")];
+  const persistedSnapshot=JSON.stringify({eventUpdatedAt:rows[0].updatedAt,taskUpdatedAt:rows[1].updatedAt,
+    ownerUpdatedAt:rows[2].updatedAt,completedRows:rows,recurrenceRow:null});
+  let transaction;
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand){
+      if(command.input.Key.pk===`MAPPING_RETIREMENT#${mapping.taskId}`)return {Item:{token,profile:mapping.profile,
+        taskId:mapping.taskId,eventId:mapping.eventId,projectId:mapping.projectId,projectCommentId:mapping.projectCommentId,
+        mappingRevision:mapping.mappingRevision,kind:"occurrence",persistedSnapshot}};
+      if(command.input.Key.pk.startsWith("COMPLETED_EVENT#"))return {Item:{profile:mapping.profile,taskId:mapping.taskId,
+        eventId:mapping.eventId,completedAt,recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",
+        originalStart:mapping.originalStart}};
+      if(command.input.Key.pk.startsWith("COMPLETED_TASK#"))return {Item:{profile:mapping.profile,taskId:mapping.taskId,
+        eventId:mapping.eventId,completedAt,recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",
+        originalStart:mapping.originalStart}};
+      return {};
+    }
+    if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  assert.equal(await state.retireVerifiedCompletedOccurrenceMapping(mapping,completedAt,token),true);
+  const deletes=transaction.filter(item=>item.Delete);
+  assert.equal(deletes.filter(item=>item.Delete.Key.sk==="MAP").length,3);
+  assert.ok(deletes.every(item=>!item.Delete.Key.pk.startsWith("COMPLETED_")));
+  assert.equal(transaction.filter(item=>item.ConditionCheck?.Key.pk.startsWith("COMPLETED_")).length,2);
+  assert.ok(transaction.some(item=>item.Delete?.Key.pk===`MAPPING_RETIREMENT#${mapping.taskId}`));
+  assert.ok(deletes.filter(item=>item.Delete.Key.sk==="MAP")
+    .every(item=>/updatedAt = :updated/.test(item.Delete.ConditionExpression)));
+});
+
+test("reopened or conflicting occurrence completion proof prevents retirement",async t=>{
+  const persistedSnapshot=JSON.stringify({eventUpdatedAt:"v1",taskUpdatedAt:"v2",ownerUpdatedAt:"v3",
+    completedRows:[row("v1"),row("v2"),row("v3")],recurrenceRow:null});
+  let writes=0;
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand){
+      if(command.input.Key.pk===`MAPPING_RETIREMENT#${mapping.taskId}`)return {Item:{token,profile:mapping.profile,
+        taskId:mapping.taskId,eventId:mapping.eventId,projectId:mapping.projectId,projectCommentId:mapping.projectCommentId,
+        mappingRevision:mapping.mappingRevision,kind:"occurrence",persistedSnapshot}};
+      if(command.input.Key.pk.startsWith("COMPLETED_EVENT#"))return {Item:{profile:mapping.profile,taskId:mapping.taskId,
+        eventId:mapping.eventId,completedAt,reopenedAt:"2026-12-01T00:00:00Z",seriesId:"ical",
+        masterEventId:"master",originalStart:mapping.originalStart}};
+      return {};
+    }
+    if(command instanceof TransactWriteCommand){writes++;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  assert.equal(await state.retireVerifiedCompletedOccurrenceMapping(mapping,completedAt,token),false);
+  assert.equal(writes,0);
+});
+
+test("a concurrent occurrence reopen marks durable evidence with an exact conditional update",async t=>{
+  let transaction;
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand)return command.input.Key.pk.startsWith("COMPLETED_EVENT#")
+      ?{Item:{profile:mapping.profile,taskId:mapping.taskId,eventId:mapping.eventId,completedAt,
+        recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",originalStart:mapping.originalStart}}:{};
+    if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  await state.invalidateReopenedOccurrenceCompletion(mapping.profile,mapping.taskId,mapping.eventId,
+    "ical","master",mapping.originalStart,"2026-12-01T12:00:00Z");
+  assert.equal(transaction.length,1,"the missing peer remains absent and is not recreated");
+  assert.match(transaction[0].Update.ConditionExpression,/attribute_not_exists\(reopenedAt\)/);
+  assert.equal(transaction[0].Update.UpdateExpression,"SET reopenedAt = :reopened");
+});
+
+test("reservation recognizes the four reported legacy row and marker shapes",async t=>{
+  const scenarios=[
+    {name:"three recurrence-index rows",rows:true,markers:[true,true]},
+    {name:"no legacy mapping rows",rows:false,markers:[true,false]},
+    {name:"one legacy index row is missing",rows:[true,false,true],markers:[true,true]},
+    {name:"three recurrence rows without retained markers",rows:true,markers:[true,true]},
+    {name:"three recurrence rows and both marker rows",rows:true,markers:[true,true]},
+  ];
+  for(const scenario of scenarios){
+    let transaction;
+    t.mock.method(documentClient,"send",async command=>{
+      if(command instanceof GetCommand){
+        const {pk,sk}=command.input.Key;
+        if(pk.startsWith("EVENT#")||pk.startsWith("TASK#")||pk.startsWith("TASKOWNER#")){
+          const index=pk.startsWith("EVENT#")?0:pk.startsWith("TASKOWNER#")?2:1;
+          if(!scenario.rows||Array.isArray(scenario.rows)&&!scenario.rows[index])return {};
+          return {Item:row(`2026-10-01T10:0${index}:00Z`,index===0?{recurrenceId:"master",seriesId:"ical",
+            masterEventId:"master",originalStart:mapping.originalStart}: {})};
+        }
+        if(pk.startsWith("COMPLETED_")){
+          const index=pk.startsWith("COMPLETED_EVENT#")?0:1;
+          if(!scenario.markers[index])return {};
+          return {Item:{profile:mapping.profile,taskId:mapping.taskId,eventId:mapping.eventId,completedAt,
+            recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",originalStart:mapping.originalStart}};
+        }
+        return {};
+      }
+      if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
+      throw new Error("Unexpected command "+command.constructor.name);
+    });
+    const reservation=await state.beginMappingRetirement(mapping,{kind:"occurrence",completedAt});
+    assert.equal(typeof reservation,"string",scenario.name);
+    assert.ok(transaction.some(item=>item.Put?.Item.kind==="occurrence"),scenario.name);
+    assert.ok(transaction.some(item=>item.ConditionCheck?.Key.pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),scenario.name);
+    assert.equal(transaction.some(item=>item.Delete?.Key.pk.startsWith("COMPLETED_")),false,scenario.name);
+    t.mock.restoreAll();
+  }
+});

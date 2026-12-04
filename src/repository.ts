@@ -216,7 +216,7 @@ const retirementIdentityFields = ["profile", "taskId", "eventId", "projectId", "
   "calendarId", "recurrenceOwner", "recurrenceId", "seriesId", "masterEventId", "activeInstanceId",
   "originalStart", "activeEffectiveStart", "calendarProgressVersion", "completedThroughOriginalStart"] as const;
 type RetirementSnapshot = { eventUpdatedAt: string | null; taskUpdatedAt: string | null; ownerUpdatedAt: string | null;
-  completedRows?: Array<Record<string, unknown> | null> };
+  completedRows?: Array<Record<string, unknown> | null>; recurrenceRow?: Record<string, unknown> | null };
 function eligibleStandaloneMapRow(row: Record<string, unknown>, mapping: Mapping): boolean {
   // Provider comments are authoritative; legacy revision and optional calendar
   // identity may be older or absent. Never accept a conflicting claim.
@@ -230,6 +230,18 @@ function eligibleStandaloneMapRow(row: Record<string, unknown>, mapping: Mapping
     && typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt))
     && retirementIdentityFields.slice(7).every(field => row[field] === undefined
       && (mapping as unknown as Record<string, unknown>)[field] === undefined);
+}
+function eligibleHistoricalOccurrenceMapRow(row: Record<string, unknown>, mapping: Mapping): boolean {
+  const expected=mapping as unknown as Record<string,unknown>;
+  return row.profile===mapping.profile&&row.taskId===mapping.taskId&&row.eventId===mapping.eventId
+    &&row.projectId===mapping.projectId&&typeof row.updatedAt==="string"&&Number.isFinite(Date.parse(row.updatedAt))
+    &&(row.projectCommentId===undefined||row.projectCommentId===mapping.projectCommentId)
+    &&(row.calendarId===undefined||row.calendarId===mapping.calendarId
+      ||mapping.calendarId===undefined&&row.calendarId===profiles[mapping.profile].calendarId)
+    &&(row.mappingRevision===undefined||Number.isSafeInteger(row.mappingRevision)
+      &&Number(row.mappingRevision)>0&&Number(row.mappingRevision)<=(mapping.mappingRevision||0))
+    &&["recurrenceId","seriesId","masterEventId","originalStart","recurrenceOwner"].every(field=>
+      row[field]===undefined||row[field]===expected[field]);
 }
 function observedRetirementRow(row: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries([...retirementIdentityFields, "updatedAt"].flatMap(field =>
@@ -245,6 +257,15 @@ function observedRetirementCondition(row: Record<string, unknown> | null) {
     ExpressionAttributeValues: { ...Object.fromEntries(fields.flatMap((field,index) =>
       Object.hasOwn(row,field) ? [[`:observed${index}`,row[field]]] : [])), ":updated": row.updatedAt },
   };
+}
+function recurrenceObservedCondition(row: Record<string, unknown> | null) {
+  if(!row)return {ConditionExpression:"attribute_not_exists(pk)"};
+  const fields=["profile","owner","seriesId","taskId","eventId","masterEventId","activeInstanceId",
+    "originalStart","activeEffectiveStart","updatedAt"];
+  const names=Object.fromEntries(fields.map((field,index)=>[`#rec${index}`,field]));
+  const values=Object.fromEntries(fields.flatMap((field,index)=>Object.hasOwn(row,field)?[[`:rec${index}`,row[field]]]:[]));
+  return {ConditionExpression:fields.map((field,index)=>Object.hasOwn(row,field)?`#rec${index} = :rec${index}`:`attribute_not_exists(#rec${index})`).join(" AND "),
+    ExpressionAttributeNames:names,ExpressionAttributeValues:values};
 }
 /** Deliberately narrow compatibility for pre-project-comment standalone rows.
  * No optional identity or recurrence fields may be present. */
@@ -2761,7 +2782,7 @@ export class StateRepository {
     return evidence?.normalizedTitle===normalizedTitle&&evidence.normalizedStart===normalizedStart?evidence.fingerprint:undefined;
   }
 
-  async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "orphan" | "series";
+  async beginMappingRetirement(mapping: Mapping, input: { kind: "completed" | "occurrence" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string }): Promise<string | undefined> {
     if (!mapping.updatedAt || input.kind === "completed" && !input.completedAt) return undefined;
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
@@ -2772,6 +2793,16 @@ export class StateRepository {
       TableName: table, Key, ConsistentRead: true,
     }))));
     const rowValues = rows.map(result => result.Item);
+    let recurrenceRow: Record<string,unknown>|undefined;
+    if(input.kind==="occurrence"){
+      const recurrenceRead=await client.send(new GetCommand({TableName:table,
+        Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),ConsistentRead:true}));
+      recurrenceRow=recurrenceRead.Item;
+      if(recurrenceRow&&(recurrenceRow.profile!==mapping.profile||recurrenceRow.seriesId!==mapping.seriesId
+        ||recurrenceRow.masterEventId!==mapping.masterEventId||recurrenceRow.owner!=="calendar"
+        ||recurrenceRow.taskId===mapping.taskId||recurrenceRow.eventId===mapping.eventId
+        ||recurrenceRow.activeInstanceId===mapping.eventId||typeof recurrenceRow.updatedAt!=="string"))return undefined;
+    }
     const fields = ["profile", "taskId", "eventId", "projectId", "projectCommentId", "mappingRevision",
       "calendarId", "recurrenceOwner", "recurrenceId", "seriesId", "masterEventId", "activeInstanceId",
       "originalStart", "activeEffectiveStart", "calendarProgressVersion", "completedThroughOriginalStart"] as const;
@@ -2784,17 +2815,24 @@ export class StateRepository {
       }));
     // A provider-owned project mapping can survive after all three legacy MAP
     // rows have gone. Only completed retirement may fence this exact absence.
-    const absentMapping = input.kind === "completed" && rowValues.every(row => !row);
+    const absentMapping = (input.kind === "completed" || input.kind === "occurrence") && rowValues.every(row => !row);
     const completed = input.kind === "completed";
+    const occurrence = input.kind === "occurrence";
     const commentless = input.kind === "orphan" && commentlessLegacyOrphan(mapping);
+    const exactOccurrenceMapRow = (row: Record<string, unknown> | undefined) => Boolean(row
+      && eligibleHistoricalOccurrenceMapRow(row,mapping));
     if ((!absentMapping && !rowValues.every(row => completed
-      ? Boolean(row && eligibleStandaloneMapRow(row, mapping)) : commentless ? commentlessOrphanRow(row,mapping) : same(row)))
+      ? Boolean(row && eligibleStandaloneMapRow(row, mapping)) : occurrence ? !row || exactOccurrenceMapRow(row)
+        : commentless ? commentlessOrphanRow(row,mapping) : same(row)))
       || !commentless && (!mapping.projectCommentId || !mapping.mappingRevision)) return undefined;
-    const snapshot: RetirementSnapshot = { eventUpdatedAt: absentMapping ? null : rowValues[0]!.updatedAt as string,
-      taskUpdatedAt: absentMapping ? null : rowValues[1]!.updatedAt as string,
-      ownerUpdatedAt: absentMapping ? null : rowValues[2]!.updatedAt as string,
-      ...(completed ? { completedRows: rowValues.map(row => row ? observedRetirementRow(row) : null) } : {}) };
-    const mappingIdentity = absentMapping ? "absent" : completed
+    const snapshot: RetirementSnapshot = { eventUpdatedAt: rowValues[0]?.updatedAt as string|null|undefined ?? null,
+      taskUpdatedAt: rowValues[1]?.updatedAt as string|null|undefined ?? null,
+      ownerUpdatedAt: rowValues[2]?.updatedAt as string|null|undefined ?? null,
+      ...(completed || occurrence ? { completedRows: rowValues.map(row => row ? observedRetirementRow(row) : null) } : {}),
+      ...(occurrence ? {recurrenceRow:recurrenceRow?Object.fromEntries(["profile","owner","seriesId","taskId","eventId",
+        "masterEventId","activeInstanceId","originalStart","activeEffectiveStart","updatedAt"].flatMap(field=>
+          recurrenceRow![field]===undefined?[]:[[field,recurrenceRow![field]]])):null} : {}) };
+    const mappingIdentity = absentMapping ? "absent" : completed || occurrence
       ? createHash("sha256").update(JSON.stringify(snapshot.completedRows)).digest("hex")
       : await this.persistedMappingIdentity(mapping);
     if (!mappingIdentity) return undefined;
@@ -2809,7 +2847,7 @@ export class StateRepository {
     }).concat("updatedAt = :updated").join(" AND ");
     const identityNames = Object.fromEntries(identityFields.map((field, index) => [`#identity${index}`, field]));
     const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
-      ...mapKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key, ...(completed
+      ...mapKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key, ...(completed || occurrence
         ? observedRetirementCondition(snapshot.completedRows![index])
         : absentMapping ? { ConditionExpression: "attribute_not_exists(pk)" }
         : commentless ? commentlessOrphanCondition(mapping,versionValues[index])
@@ -2819,6 +2857,8 @@ export class StateRepository {
             return value === undefined || value === null ? [] : [[`:identity${fieldIndex}`, value]];
           })), ":updated": versionValues[index],
         } }) } })),
+      ...(occurrence?[{ConditionCheck:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
+        ...recurrenceObservedCondition(snapshot.recurrenceRow||null)}}]:[]),
       { ConditionCheck: { TableName: table, Key: key(`CALENDAR_WRITE#${mapping.taskId}`),
         ConditionExpression: "attribute_not_exists(pk) OR leaseUntilMs < :now", ExpressionAttributeValues: { ":now": nowMs } } },
       { ConditionCheck: { TableName: table, Key: key(`ERASURE#${mapping.profile}`, "FENCE"),
@@ -2868,6 +2908,22 @@ export class StateRepository {
           || nowMs - Date.parse(String(read.Item.completedAt)) < standaloneGraceMs))) return undefined;
       tx.push(...markerKeys.map((Key, index) => ({ ConditionCheck: { TableName: table, Key,
         ...standaloneProofCondition(markerReads[index].Item, mapping) } })));
+    } else if (occurrence && input.completedAt) {
+      const markerReads = await Promise.all(markerKeys.map(Key => client.send(new GetCommand({ TableName: table, Key, ConsistentRead: true }))));
+      const valid = (row: Record<string, unknown> | undefined) => Boolean(row
+        && row.profile === mapping.profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
+        && row.completedAt === input.completedAt && row.seriesId === mapping.seriesId
+        && row.masterEventId === mapping.masterEventId && row.originalStart === mapping.originalStart
+        && row.reopenedAt === undefined);
+      if (nowMs - Date.parse(input.completedAt) < standaloneGraceMs
+        || !markerReads.some(read => valid(read.Item)) || markerReads.some(read => read.Item && !valid(read.Item))) return undefined;
+      tx.push(...markerKeys.map((Key,index)=>({ConditionCheck:{TableName:table,Key,
+        ConditionExpression: markerReads[index].Item
+          ? "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed AND seriesId = :series AND masterEventId = :master AND originalStart = :start AND attribute_not_exists(reopenedAt)"
+          : "attribute_not_exists(pk)",
+        ...(markerReads[index].Item?{ExpressionAttributeNames:{"#profile":"profile"},ExpressionAttributeValues:{
+          ":profile":mapping.profile,":task":mapping.taskId,":event":mapping.eventId,":completed":input.completedAt,
+          ":series":mapping.seriesId,":master":mapping.masterEventId,":start":mapping.originalStart}}:{})}})));
     } else if (input.kind === "series") {
       tx.push({ ConditionCheck: { TableName: table,
         Key: key(`COMPLETED_SERIES#${mapping.profile}#${mapping.seriesId}`),
@@ -2902,12 +2958,23 @@ export class StateRepository {
     try {
       const snapshot = JSON.parse(row.persistedSnapshot) as RetirementSnapshot;
       const versions = [snapshot.eventUpdatedAt, snapshot.taskUpdatedAt, snapshot.ownerUpdatedAt];
-      if (row.kind === "completed" && snapshot.completedRows !== undefined) {
+      if ((row.kind === "completed" || row.kind === "occurrence") && snapshot.completedRows !== undefined) {
         const observed = snapshot.completedRows;
         if (!Array.isArray(observed) || observed.length !== 3
-          || !(observed.every(entry => entry === null) || observed.every((entry,index) =>
-            entry && eligibleStandaloneMapRow(entry, mapping) && entry.updatedAt === versions[index]))) return undefined;
+          || !observed.every((entry,index) => entry === null || Boolean(entry
+            && (row.kind === "completed" ? eligibleStandaloneMapRow(entry, mapping)
+              : eligibleHistoricalOccurrenceMapRow(entry,mapping)) && entry.updatedAt === versions[index]))) return undefined;
       }
+      if(row.kind==="occurrence"){
+        if(snapshot.recurrenceRow!==null&&(!snapshot.recurrenceRow
+          ||snapshot.recurrenceRow.profile!==mapping.profile||snapshot.recurrenceRow.owner!=="calendar"
+          ||snapshot.recurrenceRow.seriesId!==mapping.seriesId||snapshot.recurrenceRow.masterEventId!==mapping.masterEventId
+          ||snapshot.recurrenceRow.taskId===mapping.taskId||snapshot.recurrenceRow.eventId===mapping.eventId
+          ||snapshot.recurrenceRow.activeInstanceId===mapping.eventId))return undefined;
+        if(snapshot.recurrenceRow===undefined)return undefined;
+      }
+      if(row.kind==="occurrence")return versions.every(value=>value===null
+        ||typeof value==="string"&&value.length>0)?snapshot:undefined;
       return versions.every(value => typeof value === "string" && value.length > 0)
         || row.kind === "completed" && versions.every(value => value === null) ? snapshot : undefined;
     } catch { return undefined; }
@@ -2982,8 +3049,26 @@ export class StateRepository {
       && row.terminalVerified === projection.terminalVerified
       && row.seriesId === projection.seriesId && row.masterEventId === projection.masterEventId
       && row.originalStart === projection.originalStart && row.reopenedAt === undefined);
-    if (eventRow && !matchesIdentity(eventRow) && !canReplaceReopenedProof
-      || taskRow && !matchesIdentity(taskRow) && !canReplaceReopenedProof)
+    const canEnrichLegacyOccurrence = (row: Record<string, unknown> | undefined) => Boolean(
+      projection.verifyLegacyOccurrence === true && projection.recurrenceOwner === "calendar"
+      && projection.seriesId && projection.masterEventId && projection.originalStart && row
+      && row.profile === projection.profile && row.taskId === projection.taskId && row.eventId === projection.eventId
+      && row.completedAt === projection.completedAt && row.reopenedAt === undefined
+      && row.terminalVerified === undefined && row.recurrenceOwner === undefined
+      && row.seriesId === undefined && row.masterEventId === undefined && row.originalStart === undefined);
+    const canReplaceReopenedOccurrence = (row:Record<string,unknown>|undefined)=>Boolean(
+      projection.verifyLegacyOccurrence===true&&projection.recurrenceOwner==="calendar"&&projection.seriesId
+      &&projection.masterEventId&&projection.originalStart&&row&&row.profile===projection.profile
+      &&row.taskId===projection.taskId&&row.eventId===projection.eventId&&row.reopenedAt
+      &&Number.isFinite(Date.parse(String(row.reopenedAt)))&&Date.parse(String(row.reopenedAt))<=completedAtMs
+      &&typeof row.completedAt==="string"&&Number.isFinite(Date.parse(row.completedAt))
+      &&Date.parse(row.completedAt)<completedAtMs&&row.seriesId===projection.seriesId
+      &&row.masterEventId===projection.masterEventId&&row.originalStart===projection.originalStart
+      &&(row.recurrenceOwner===undefined||row.recurrenceOwner==="calendar")&&row.terminalVerified===undefined);
+    if (eventRow && !matchesIdentity(eventRow) && !canReplaceReopenedProof && !canEnrichLegacyOccurrence(eventRow)
+      &&!canReplaceReopenedOccurrence(eventRow)
+      || taskRow && !matchesIdentity(taskRow) && !canReplaceReopenedProof && !canEnrichLegacyOccurrence(taskRow)
+      &&!canReplaceReopenedOccurrence(taskRow))
       throw new Error("Completed projection conflicts with immutable retained history");
     // Retain the later age anchor conservatively; no equality or tolerance
     // requirement is imposed on verified standalone completion observations.
@@ -2994,8 +3079,10 @@ export class StateRepository {
     const needsAgeRefresh = (row: Record<string, unknown> | undefined) =>
       standalone && row && Date.parse(String(row.completedAt)) < Date.parse(anchor);
     if (eventRow && taskRow && eventRow.expiresAt === undefined && taskRow.expiresAt === undefined
-      && !canReplaceReopenedProof && !needsAgeRefresh(eventRow) && !needsAgeRefresh(taskRow)) return;
-    const item = { ...projection, completedAt: anchor, updatedAt: now() };
+      && !canReplaceReopenedProof && !canReplaceReopenedOccurrence(eventRow)
+      && !canReplaceReopenedOccurrence(taskRow) && !needsAgeRefresh(eventRow) && !needsAgeRefresh(taskRow)) return;
+    const { verifyLegacyOccurrence: _verifyLegacyOccurrence, ...persistedProjection } = projection;
+    const item = { ...persistedProjection, completedAt: anchor, updatedAt: now() };
     delete (item as Partial<CompletedCalendarProjection>).expiresAt;
     const identityTerms = ["#profile = :profile", "taskId = :task", "eventId = :event", "completedAt = :completed"];
     const optionalValues: Record<string, unknown> = {};
@@ -3038,6 +3125,25 @@ export class StateRepository {
       else if (survivor && standalone && needsAgeRefresh(survivor)) transactionItems.push({ Put: {
         TableName: table, Item: { ...item, ...rowKey }, ...standaloneProofCondition(survivor, projection),
       } });
+      else if (survivor && canEnrichLegacyOccurrence(survivor)) transactionItems.push({ Put: {
+        TableName: table, Item: { ...item, ...rowKey },
+        ConditionExpression: "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed"
+          + " AND attribute_not_exists(reopenedAt) AND attribute_not_exists(terminalVerified)"
+          + " AND attribute_not_exists(recurrenceOwner) AND attribute_not_exists(seriesId)"
+          + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)",
+        ExpressionAttributeNames: conditionNames,
+        ExpressionAttributeValues: { ":profile": projection.profile, ":task": projection.taskId,
+          ":event": projection.eventId, ":completed": projection.completedAt },
+      } });
+      else if(survivor&&canReplaceReopenedOccurrence(survivor))transactionItems.push({Put:{
+        TableName:table,Item:{...item,...rowKey},
+        ConditionExpression:"#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :previous"
+          +" AND reopenedAt = :reopened AND seriesId = :series AND masterEventId = :master AND originalStart = :start",
+        ExpressionAttributeNames:conditionNames,ExpressionAttributeValues:{":profile":projection.profile,
+          ":task":projection.taskId,":event":projection.eventId,":previous":survivor.completedAt,
+          ":reopened":survivor.reopenedAt,":series":projection.seriesId,":master":projection.masterEventId,
+          ":start":projection.originalStart},
+      }});
       else if (survivor && Number.isSafeInteger(survivor.expiresAt)) transactionItems.push({ Update: {
         TableName: table, Key: rowKey, UpdateExpression: "REMOVE expiresAt",
         ...(standalone ? standaloneProofCondition(survivor, projection) : {
@@ -3167,6 +3273,88 @@ export class StateRepository {
         && cancelled.CancellationReasons.every(reason => reason.Code === "None" || reason.Code === "ConditionalCheckFailed")) return false;
       throw error;
     }
+  }
+
+  /**
+   * Retire only the Todoist mapping for a verified historical Calendar
+   * occurrence. Durable event/task completion rows are intentionally retained
+   * so calendar reconciliation cannot import the retired occurrence again.
+   */
+  async retireVerifiedCompletedOccurrenceMapping(
+    mapping: Mapping, completedAt: string, reservationToken: string,
+  ): Promise<boolean> {
+    if (!reservationToken || !mapping.updatedAt || !mapping.projectCommentId
+      || !mapping.recurrenceId || !mapping.seriesId || !mapping.masterEventId || !mapping.originalStart
+      || mapping.recurrenceOwner === "todoist" || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion
+      || !Number.isFinite(Date.parse(completedAt)) || Date.now() - Date.parse(completedAt) < standaloneGraceMs) return false;
+    await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
+    const table = this.ensureTable();
+    const snapshot = await this.mappingRetirementSnapshot(mapping, reservationToken);
+    if (!snapshot?.completedRows) return false;
+    const mapKeys = [key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"),
+      key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), key(`TASKOWNER#${mapping.taskId}`, "MAP")];
+    const markerKeys = [key(`COMPLETED_EVENT#${mapping.profile}#${mapping.eventId}`),
+      key(`COMPLETED_TASK#${mapping.profile}#${mapping.taskId}`, `EVENT#${mapping.eventId}`)];
+    const markerReads = await Promise.all(markerKeys.map(Key => client.send(new GetCommand({TableName:table,Key,ConsistentRead:true}))));
+    const validMarker = (row: Record<string, unknown> | undefined) => Boolean(row
+      && row.profile===mapping.profile && row.taskId===mapping.taskId && row.eventId===mapping.eventId
+      && row.completedAt===completedAt && row.seriesId===mapping.seriesId
+      && row.masterEventId===mapping.masterEventId && row.originalStart===mapping.originalStart
+      && row.reopenedAt===undefined);
+    if (!markerReads.some(read=>validMarker(read.Item)) || markerReads.some(read=>read.Item&&!validMarker(read.Item))) return false;
+    const baselineKey=key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`,"RECONCILE");
+    const baselineRead=await client.send(new GetCommand({TableName:table,Key:baselineKey,ConsistentRead:true}));
+    const baseline=baselineRead.Item;
+    if (baseline && (typeof baseline.updatedAt!=="string" || !Number.isFinite(Date.parse(baseline.updatedAt))
+      || Date.parse(baseline.updatedAt)>Date.parse(completedAt))) return false;
+    const names={"#profile":"profile"};
+    const markerCondition=(row:Record<string,unknown>|undefined)=>row?{
+      ConditionExpression:"#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed AND seriesId = :series AND masterEventId = :master AND originalStart = :start AND attribute_not_exists(reopenedAt)",
+      ExpressionAttributeNames:names,ExpressionAttributeValues:{":profile":mapping.profile,":task":mapping.taskId,
+        ":event":mapping.eventId,":completed":completedAt,":series":mapping.seriesId,
+        ":master":mapping.masterEventId,":start":mapping.originalStart},
+    }:{ConditionExpression:"attribute_not_exists(pk)"};
+    const items:NonNullable<TransactWriteCommandInput["TransactItems"]>=[
+      ...mapKeys.map((Key,index)=>({Delete:{TableName:table,Key,...(snapshot.completedRows![index]
+        ? observedRetirementCondition(snapshot.completedRows![index]!) : {ConditionExpression:"attribute_not_exists(pk)"})}})),
+      {ConditionCheck:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
+        ...recurrenceObservedCondition(snapshot.recurrenceRow||null)}},
+      ...markerKeys.map((Key,index)=>({ConditionCheck:{TableName:table,Key,...markerCondition(markerReads[index].Item)}})),
+      {ConditionCheck:{TableName:table,Key:key(`CALENDAR_WRITE#${mapping.taskId}`),
+        ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":Date.now()}}},
+      {ConditionCheck:{TableName:table,Key:key(`ERASURE#${mapping.profile}`,"FENCE"),ConditionExpression:"attribute_not_exists(pk)"}},
+      ...[`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,`SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`]
+        .map(pk=>({ConditionCheck:{TableName:table,Key:key(pk),
+          ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
+          ExpressionAttributeValues:{":no":false}}})),
+      ...allProfiles.filter(p=>p!==mapping.profile).flatMap(p=>[
+        key(`TASK#${p}#${mapping.taskId}`,"MAP"),key(`EVENT#${p}#${mapping.eventId}`,"MAP")])
+        .map(Key=>({ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}})),
+      {Delete:{TableName:table,Key:key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+        ConditionExpression:"#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+        ExpressionAttributeNames:{"#token":"token"},ExpressionAttributeValues:{":token":reservationToken,
+          ":profile":mapping.profile,":event":mapping.eventId,":updated":mapping.updatedAt}}},
+      {Delete:{TableName:table,Key:baselineKey,ConditionExpression:baseline?"updatedAt = :baseline":"attribute_not_exists(pk)",
+        ...(baseline?{ExpressionAttributeValues:{":baseline":baseline.updatedAt}}:{})}},
+    ];
+    try { await client.send(new TransactWriteCommand({TransactItems:items})); return true; }
+    catch(error) { if(conditionalTransactionCancellation(error)) return false; throw error; }
+  }
+
+  /** Check the legacy baseline while the occurrence retirement reservation is
+   * held, before the project mapping comment is removed. Finalization repeats
+   * this check and its conditional delete. */
+  async completedOccurrenceRetirementBaselineStatus(mapping: Mapping, completedAt: string):
+    Promise<"clear" | "invalid_legacy_baseline" | "legacy_baseline_newer_than_completion"> {
+    const completion=Date.parse(completedAt);
+    if(!Number.isFinite(completion))return "invalid_legacy_baseline";
+    const result=await client.send(new GetCommand({TableName:this.ensureTable(),
+      Key:key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`,"RECONCILE"),ConsistentRead:true}));
+    const row=result.Item;
+    if(!row)return "clear";
+    const updated=typeof row.updatedAt==="string"?Date.parse(row.updatedAt):NaN;
+    if(!Number.isFinite(updated))return "invalid_legacy_baseline";
+    return updated>completion?"legacy_baseline_newer_than_completion":"clear";
   }
 
   /** Retire legacy standalone metadata only after the caller has twice
@@ -3654,6 +3842,30 @@ export class StateRepository {
       ExpressionAttributeValues: { ":profile": profile, ":task": taskId, ":event": eventId,
         ":completed": row.completedAt, ":reopened": reopenedAt },
     } })) as never }));
+  }
+
+  /** Mark a verified occurrence completion stale when its one-off task is reopened. */
+  async invalidateReopenedOccurrenceCompletion(profile:Profile,taskId:string,eventId:string,seriesId:string,
+    masterEventId:string,originalStart:string,reopenedAt:string):Promise<void>{
+    await assertReplayAdmissionIfEnabled({profile,taskId,eventIds:[eventId]});
+    const table=this.ensureTable();
+    const keys=[key(`COMPLETED_EVENT#${profile}#${eventId}`),key(`COMPLETED_TASK#${profile}#${taskId}`,`EVENT#${eventId}`)];
+    const reads=await Promise.all(keys.map(Key=>client.send(new GetCommand({TableName:table,Key,ConsistentRead:true}))));
+    const rows=reads.map((result,index)=>({row:result.Item,Key:keys[index]}))
+      .filter((entry):entry is {row:Record<string,unknown>;Key:typeof keys[number]}=>Boolean(entry.row));
+    if(!rows.length||rows.some(({row})=>row.profile!==profile||row.taskId!==taskId||row.eventId!==eventId
+      ||!Number.isFinite(Date.parse(String(row.completedAt||"")))||row.reopenedAt!==undefined
+      ||row.seriesId!==seriesId||row.masterEventId!==masterEventId||row.originalStart!==originalStart
+      ||row.terminalVerified!==undefined||(row.recurrenceOwner!==undefined&&row.recurrenceOwner!=="calendar")))return;
+    await client.send(new TransactWriteCommand({TransactItems:rows.map(({row,Key})=>({Update:{
+      TableName:table,Key,UpdateExpression:"SET reopenedAt = :reopened",
+      ConditionExpression:"#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed"
+        +" AND seriesId = :series AND masterEventId = :master AND originalStart = :start"
+        +" AND attribute_not_exists(reopenedAt)",
+      ExpressionAttributeNames:{"#profile":"profile"},ExpressionAttributeValues:{":profile":profile,":task":taskId,
+        ":event":eventId,":completed":row.completedAt,":series":seriesId,":master":masterEventId,
+        ":start":originalStart,":reopened":reopenedAt},
+    }})) as never}));
   }
 
   async mutationAllowed(profile: Profile): Promise<boolean> {
