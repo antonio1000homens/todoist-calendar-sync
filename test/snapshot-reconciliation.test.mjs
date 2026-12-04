@@ -1614,6 +1614,9 @@ test("retires a completed one-off mapped only by its exact project comment to a 
       syncProfile: "home", syncCalendarId: profiles.home.calendarId } } };
   const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
   const state = new FakeState(m);
+  // Legacy completion evidence may have only the event row and no recurrence
+  // identity; the fresh occurrence/master/owner reads above are authoritative.
+  state.completedPair = { event: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt }, task: undefined };
   state.mutationAllowed = async () => true;
   const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed], [active.id, active]]),
     calendarEvents: new Map([[occurrence.id, occurrence], [master.id, master]]), projectComment });
