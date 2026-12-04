@@ -476,7 +476,9 @@ test("retire a completed one-off mapping from one verified historical Calendar o
   const store=new FakeStore(m);
   const comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
   const calendarEvents=new Map([[occurrence.id,occurrence],[master.id,master]]);
-  const taskById=new Map([[done.id,done]]);
+  const active=task({id:"active-series-task",is_completed:false,completed_at:null,
+    due:{date:"2026-12-31",is_recurring:true}});
+  const taskById=new Map([[done.id,done],[active.id,active]]);
   const clients=fakeClients({listedTasks:[],taskById,calendarEvents,projectComment:comment});
   const result=await makeReconciler({state,store,clients,reconcileRecurrence:async()=>({total:0,converged:0,repaired:0,
     unsupported:0,excluded:0,blocked:0,stale:0,unverified:0})}).reconcile("home");
@@ -502,10 +504,12 @@ test("a newer historical-occurrence baseline blocks retirement before deleting i
   const master={id:masterId,status:"confirmed",etag:"master-v1",iCalUID:m.seriesId,
     recurrence:["RRULE:FREQ=WEEKLY"],extendedProperties:{shared:{taskId:"active-series-task",
       syncProfile:"home",syncCalendarId:profiles.home.calendarId}}};
+  const active=task({id:"active-series-task",is_completed:false,completed_at:null,
+    due:{date:"2026-12-31",is_recurring:true}});
   const state=new FakeState(m);state.mutationAllowed=async()=>true;
   state.completedOccurrenceRetirementBaselineStatus=async()=>"legacy_baseline_newer_than_completion";
   const comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
-  const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done]]),
+  const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done],[active.id,active]]),
     calendarEvents:new Map([[occurrence.id,occurrence],[master.id,master]]),projectComment:comment});
   const result=await makeReconciler({state,store:new FakeStore(m),clients,
     reconcileRecurrence:async()=>({total:0,converged:0,repaired:0,unsupported:0,excluded:0,blocked:0,stale:0,unverified:0})
@@ -530,11 +534,13 @@ test("occurrence retirement resumes idempotently after project-comment deletion 
   const master={id:masterId,status:"confirmed",etag:"master-v1",iCalUID:m.seriesId,
     recurrence:["RRULE:FREQ=WEEKLY"],extendedProperties:{shared:{taskId:"active-series-task",
       syncProfile:"home",syncCalendarId:profiles.home.calendarId}}};
+  const active=task({id:"active-series-task",is_completed:false,completed_at:null,
+    due:{date:"2026-12-31",is_recurring:true}});
   const state=new FakeState(m);state.mutationAllowed=async()=>true;state.occurrenceRetirementResult=false;
   const store=new FakeStore(m);
   const comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
   const calendarEvents=new Map([[occurrence.id,occurrence],[master.id,master]]);
-  const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done]]),calendarEvents,projectComment:comment});
+  const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done],[active.id,active]]),calendarEvents,projectComment:comment});
   const reconcileRecurrence=async()=>({total:0,converged:0,repaired:0,unsupported:0,excluded:0,blocked:0,stale:0,unverified:0});
   const reconciler=makeReconciler({state,store,clients,reconcileRecurrence});
   assert.equal((await reconciler.reconcile("home")).counts.blocked,1);
@@ -560,10 +566,12 @@ test("a changed Calendar occurrence version defers occurrence retirement",async(
   const master={id:masterId,status:"confirmed",etag:"master-v1",iCalUID:m.seriesId,
     recurrence:["RRULE:FREQ=WEEKLY"],extendedProperties:{shared:{taskId:"active-series-task",
       syncProfile:"home",syncCalendarId:profiles.home.calendarId}}};
+  const active=task({id:"active-series-task",is_completed:false,completed_at:null,
+    due:{date:"2026-12-31",is_recurring:true}});
   const state=new FakeState(m);state.mutationAllowed=async()=>true;
   const store=new FakeStore(m),comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
   const calendarEvents=new Map([[occurrence.id,occurrence],[master.id,master]]);
-  const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done]]),calendarEvents,projectComment:comment});
+  const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done],[active.id,active]]),calendarEvents,projectComment:comment});
   const originalFactory=clients.factory;
   clients.factory=async profile=>{
     const pair=await originalFactory(profile),get=pair.calendar.getEvent;
@@ -1587,6 +1595,39 @@ test("verified completed standalone retirement ignores legacy receipt-time drift
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
   assert.deepEqual(clients.metrics.todoistUpdates, []);
+});
+
+test("retires a completed one-off mapped only by its exact project comment to a historical occurrence", async () => {
+  const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
+  const occurrenceStart = new Date(Date.now() - 40 * 86400000).toISOString();
+  const m = { ...mapping(), projectCommentId: "occurrence-comment-v3", mappingRevision: 3,
+    calendarId: profiles.home.calendarId, updatedAt: new Date(Date.now() - 35 * 86400000).toISOString() };
+  const completed = task({ is_completed: true, completed_at: completedAt, due: { date: occurrenceStart, is_recurring: false } });
+  const active = task({ id: "active-series-task", is_completed: false, completed_at: null,
+    due: { date: new Date(Date.now() + 30 * 86400000).toISOString(), is_recurring: true } });
+  const occurrence = event({ id: m.eventId, etag: "occ-v1", recurringEventId: "master-event",
+    originalStartTime: { dateTime: occurrenceStart }, start: { dateTime: occurrenceStart },
+    extendedProperties: { shared: { taskId: m.taskId, syncProfile: "home", syncCalendarId: profiles.home.calendarId } } });
+  const master = { id: "master-event", status: "confirmed", iCalUID: "calendar-series-ical",
+    recurrence: ["RRULE:FREQ=WEEKLY"], etag: "master-v1",
+    extendedProperties: { shared: { taskId: active.id, syncTaskId: active.id,
+      syncProfile: "home", syncCalendarId: profiles.home.calendarId } } };
+  const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const state = new FakeState(m);
+  state.mutationAllowed = async () => true;
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed], [active.id, active]]),
+    calendarEvents: new Map([[occurrence.id, occurrence], [master.id, master]]), projectComment });
+  const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
+  assert.equal(result.counts.completed_retired, 1, JSON.stringify({ counts: result.counts, audits: state.audits }));
+  assert.equal(state.occurrenceRetirement.mapping.masterEventId, master.id);
+  assert.equal(state.occurrenceRetirement.mapping.seriesId, master.iCalUID);
+  assert.equal(state.occurrenceRetirement.mapping.originalStart, occurrenceStart);
+  assert.deepEqual(clients.metrics.commentDeletes, [m.projectCommentId]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+  assert.deepEqual(clients.metrics.todoistUpdates, []);
+  assert.deepEqual(clients.metrics.comments, []);
 });
 
 test("active-only absence with two different historical completion timestamps still retires", async () => {
