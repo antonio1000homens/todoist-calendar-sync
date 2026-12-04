@@ -42,9 +42,18 @@ export function historicalOccurrenceCompletionIdentity(input: {
 
   const occurrenceShared = occurrence.extendedProperties?.shared || {};
   const masterShared = master.extendedProperties?.shared || {};
-  const occurrenceOwners = [occurrenceShared.taskId, occurrenceShared.syncTaskId].filter(Boolean);
-  const masterOwners = [masterShared.taskId, masterShared.syncTaskId].filter(Boolean);
-  return occurrenceOwners.length > 0 && occurrenceOwners.every(id => id === mapping.taskId)
+  const occurrenceOwners = [...new Set([occurrenceShared.taskId, occurrenceShared.syncTaskId].filter(Boolean))];
+  const masterOwners = [...new Set([masterShared.taskId, masterShared.syncTaskId].filter(Boolean))];
+  const occurrenceOwnedByHistory = occurrenceOwners.length > 0
+    && occurrenceOwners.every(id => id === mapping.taskId);
+  // Google can expose the active series owner's shared properties on every
+  // occurrence. The exact project mapping comment identifies the historical
+  // one-off task; accept that inherited owner only when it agrees with the
+  // master and names a different task.
+  const occurrenceInheritsActiveOwner = masterOwners.length > 0
+    && occurrenceOwners.length === masterOwners.length
+    && occurrenceOwners.every(id => masterOwners.includes(id) && id !== mapping.taskId);
+  return (occurrenceOwnedByHistory || occurrenceInheritsActiveOwner)
     && masterOwners.every(id => id !== mapping.taskId)
     && (!occurrenceShared.syncProfile || occurrenceShared.syncProfile === profile)
     && (!masterShared.syncProfile || masterShared.syncProfile === profile)
