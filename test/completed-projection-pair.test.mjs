@@ -59,6 +59,52 @@ test("conflicting surviving history stops the write", async () => {
   } finally { documentClient.send = original; }
 });
 
+test("an independently provider-verified occurrence enriches a legacy completion guard by CAS", async () => {
+  const original=documentClient.send;
+  const completedAt=new Date(Date.now()-8*24*60*60_000).toISOString();
+  const occurrenceProjection={...projection(completedAt),recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",
+    originalStart:"2026-10-01T09:00:00Z",verifyLegacyOccurrence:true};
+  const legacy={profile:occurrenceProjection.profile,taskId:occurrenceProjection.taskId,eventId:occurrenceProjection.eventId,completedAt,
+    expiresAt:Math.ceil((Date.parse(completedAt)+7*24*60*60_000)/1000)};
+  let writes;
+  documentClient.send=async command=>{
+    if(command instanceof GetCommand)return {Item:legacy};
+    if(command instanceof TransactWriteCommand){writes=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  };
+  try{
+    await state.putCompletedCalendarProjection(occurrenceProjection);
+    assert.equal(writes.filter(x=>x.Put?.Item.eventId===occurrenceProjection.eventId).length,2);
+    assert.ok(writes.filter(x=>x.Put?.Item.eventId===occurrenceProjection.eventId)
+      .every(x=>/attribute_not_exists\(seriesId\)/.test(x.Put.ConditionExpression)));
+    assert.ok(writes.filter(x=>x.Put?.Item.eventId===occurrenceProjection.eventId)
+      .every(x=>x.Put.Item.verifyLegacyOccurrence===undefined&&x.Put.Item.expiresAt===undefined));
+  }finally{documentClient.send=original;}
+});
+
+test("a reopened occurrence proof is replaced only by a later provider-verified completion",async()=>{
+  const original=documentClient.send;
+  const completedAt=new Date(Date.now()-60_000).toISOString();
+  const previous={profile:"home",taskId:"synthetic-task",eventId:"synthetic-event",
+    completedAt:new Date(Date.now()-14*24*60*60_000).toISOString(),reopenedAt:new Date(Date.now()-2*24*60*60_000).toISOString(),
+    recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",originalStart:"2026-10-01T09:00:00Z"};
+  const current={...projection(completedAt),recurrenceOwner:"calendar",seriesId:"ical",masterEventId:"master",
+    originalStart:previous.originalStart,verifyLegacyOccurrence:true};
+  let writes;
+  documentClient.send=async command=>{
+    if(command instanceof GetCommand)return {Item:previous};
+    if(command instanceof TransactWriteCommand){writes=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  };
+  try{
+    await state.putCompletedCalendarProjection(current);
+    const replacements=writes.filter(x=>x.Put?.Item.eventId===current.eventId);
+    assert.equal(replacements.length,2);
+    assert.ok(replacements.every(x=>/reopenedAt = :reopened/.test(x.Put.ConditionExpression)));
+    assert.ok(replacements.every(x=>x.Put.Item.completedAt===completedAt&&x.Put.Item.reopenedAt===undefined));
+  }finally{documentClient.send=original;}
+});
+
 test("a later verified completion replaces matching reopened standalone proof, including one-sided survivors", async () => {
   const original = documentClient.send;
   const previous = projection(new Date(Date.now() - 14 * 24 * 60 * 60_000).toISOString());

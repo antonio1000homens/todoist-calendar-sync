@@ -5,7 +5,7 @@ import { DynamoDBClient, CreateTableCommand, DeleteTableCommand, waitUntilTableE
 import { DynamoDBDocumentClient, GetCommand, PutCommand, DeleteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 
 assert.equal(process.env.DYNAMODB_LOCAL_TEST, "1", "run only with the explicit local integration flag");
-const endpoint = "http://127.0.0.1:8000";
+const endpoint = process.env.DYNAMODB_LOCAL_ENDPOINT || "http://127.0.0.1:8000";
 const table = "retirement-local-test";
 process.env.STATE_TABLE_NAME = table;
 const { documentClient } = await import("../../dist/dynamodb-capacity.js");
@@ -36,12 +36,15 @@ test("real DynamoDB Local retirement transactions", async t => {
     KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }, { AttributeName: "sk", KeyType: "RANGE" }] }));
   try {
     await waitUntilTableExists({ client: raw, maxWaitTime: 30 }, { TableName: table });
-    for (const kind of ["completed", "orphan", "series"]) {
+    for (const kind of ["completed", "orphan", "series", "occurrence"]) {
       await t.test(kind + ": reservation, live fence, stale lease, conditional rollback and retirement", async () => {
         const m = { profile: "home", taskId: "local-task-" + kind, eventId: "local-event-" + kind,
           projectId: "local-project", projectCommentId: "local-comment-" + kind,
           mappingRevision: 3, updatedAt: old,
-          ...(kind === "series" ? { seriesId: "local-series", masterEventId: "local-master" } : {}) };
+          ...(kind === "series" || kind === "occurrence" ? { seriesId: "local-series-" + kind,
+            masterEventId: "local-master-" + kind } : {}),
+          ...(kind === "occurrence" ? { calendarId: "local-calendar", recurrenceId: "local-master-occurrence",
+            recurrenceOwner: "calendar", originalStart: "2026-10-01T09:00:00Z" } : {}) };
         const maps = [key(`EVENT#home#${m.eventId}`, "MAP"), key(`TASK#home#${m.taskId}`, "MAP"),
           key(`TASKOWNER#${m.taskId}`, "MAP")];
         const versions = [1, 2, 3].map(day => new Date(Date.parse(old) + day * 86400000).toISOString());
@@ -65,6 +68,13 @@ test("real DynamoDB Local retirement transactions", async t => {
           assert.equal((await get(markerKeys(m.eventId)[0])).completedAt, new Date(Date.parse(old) + 618).toISOString());
         } else if (kind === "orphan") {
           await state.recordOrphanRetirementCandidate(m, "local-etag", old);
+        } else if (kind === "occurrence") {
+          await put(recurrenceKey, { profile: m.profile, seriesId: m.seriesId, masterEventId: m.masterEventId,
+            owner: "calendar", taskId: "local-active-series-task", eventId: m.masterEventId,
+            activeInstanceId: "local-active-series-occurrence", updatedAt: old });
+          const occurrenceProof = { ...proof, recurrenceOwner: "calendar", seriesId: m.seriesId,
+            masterEventId: m.masterEventId, originalStart: m.originalStart };
+          for (const k of markerKeys(m.eventId)) await put(k, occurrenceProof);
         } else {
           await put(certKey, cert);
           await put(recurrenceKey, { ...m, owner: "todoist" });
@@ -85,8 +95,10 @@ test("real DynamoDB Local retirement transactions", async t => {
         const begin = () => state.beginMappingRetirement(m, intent);
         const finish = token => kind === "completed"
           ? state.retireVerifiedCompletedStandaloneMapping(m, old, undefined, token)
-          : kind === "orphan"
+            : kind === "orphan"
             ? state.retireConfirmedOrphanStandaloneMapping(m, old, "local-etag", undefined, token)
+            : kind === "occurrence"
+              ? state.retireVerifiedCompletedOccurrenceMapping(m, old, token)
             : state.retireVerifiedCompletedSeriesMapping({ mapping: m, completedAt: old,
                 projections, certificate: cert, reservationToken: token });
         await put(control, { excluded: true });
@@ -110,6 +122,7 @@ test("real DynamoDB Local retirement transactions", async t => {
           for (const k of maps) assert.ok(await get(k));
           assert.ok(await get(lock));
           if (kind === "completed") assert.ok(await get(markerKeys(m.eventId)[0]));
+          if (kind === "occurrence") assert.ok(await get(markerKeys(m.eventId)[0]));
           if (kind === "series") assert.ok(await get(certKey));
           await del(guard);
         }
@@ -121,6 +134,10 @@ test("real DynamoDB Local retirement transactions", async t => {
         for (const k of maps) assert.equal(await get(k), undefined);
         assert.equal(await get(lock), undefined);
         if (kind === "completed") for (const k of markerKeys(m.eventId)) assert.equal(await get(k), undefined);
+        if (kind === "occurrence") {
+          for (const k of markerKeys(m.eventId)) assert.ok(await get(k), "durable occurrence completion blocks reimport");
+          assert.ok(await get(recurrenceKey), "active series ownership remains intact");
+        }
         if (kind === "orphan") assert.equal(await get(orphanKey), undefined);
         if (kind === "series") {
           for (const row of projections) for (const k of markerKeys(row.eventId)) assert.equal(await get(k), undefined);
@@ -129,7 +146,16 @@ test("real DynamoDB Local retirement transactions", async t => {
         }
         await state.endMappingRetirement(m.taskId, finalToken);
         assert.equal(await finish(finalToken), false);
-        assert.equal(await begin(), undefined, "no mapping can be retired twice");
+        if (kind === "occurrence") {
+          const repeated = await begin();
+          assert.equal(typeof repeated, "string", "provider-authoritative occurrence proof permits a safe retry without legacy rows");
+          assert.equal(await finish(repeated), true, "repeated occurrence retirement is idempotent");
+          await state.endMappingRetirement(m.taskId, repeated);
+          for (const k of markerKeys(m.eventId)) assert.ok(await get(k));
+          assert.ok(await get(recurrenceKey));
+        } else {
+          assert.equal(await begin(), undefined, "no mapping can be retired twice");
+        }
       });
     }
 
