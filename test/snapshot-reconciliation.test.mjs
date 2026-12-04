@@ -1664,13 +1664,13 @@ for (const shape of [
       calendarId: profiles.home.calendarId, recurrenceId: "master-event", masterEventId: "master-event",
       seriesId: "calendar-series-ical", originalStart: occurrenceStart,
       updatedAt: new Date(Date.now() - 2 * 86400000).toISOString() };
+    const completed = task({ id: `completed-${shape.marker}-${shape.owner}`, is_completed: true,
+      completed_at: completedAt, due: { date: occurrenceStart, is_recurring: false } });
+    m.taskId = completed.id;
     const providerMapping = shape.refreshComment
       ? { ...m, updatedAt: new Date(Date.now() - 86400000).toISOString() } : m;
     const legacyMapping = shape.refreshComment
       ? { ...m, mappingRevision: undefined, updatedAt: new Date(Date.now() - 3 * 86400000).toISOString() } : m;
-    const completed = task({ id: `completed-${shape.marker}-${shape.owner}`, is_completed: true,
-      completed_at: completedAt, due: { date: occurrenceStart, is_recurring: false } });
-    m.taskId = completed.id;
     const occurrenceShared = shape.owner === "inherited"
       ? { taskId: active.id, syncTaskId: active.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId }
       : { taskId: completed.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId,
