@@ -3094,6 +3094,21 @@ export class StateRepository {
    * but a conflicting survivor, changed mapping, active writer, repair, or
    * cross-profile claim cancels the whole transaction.
    */
+  /** Check the legacy baseline under the retirement reservation before deleting
+   * provider-owned correlation. Finalization repeats this check and its CAS. */
+  async completedStandaloneRetirementBaselineStatus(mapping: Mapping, completedAt: string):
+    Promise<"clear" | "invalid_legacy_baseline" | "legacy_baseline_newer_than_completion"> {
+    const completion = Date.parse(completedAt);
+    if (!Number.isFinite(completion)) return "invalid_legacy_baseline";
+    const result = await client.send(new GetCommand({ TableName: this.ensureTable(),
+      Key: key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`, "RECONCILE"), ConsistentRead: true }));
+    const row = result.Item;
+    if (!row) return "clear";
+    const updated = typeof row.updatedAt === "string" ? Date.parse(row.updatedAt) : NaN;
+    if (!Number.isFinite(updated)) return "invalid_legacy_baseline";
+    return updated > completion ? "legacy_baseline_newer_than_completion" : "clear";
+  }
+
   async retireVerifiedCompletedStandaloneMapping(
     mapping: Mapping, completedAt: string, baselineUpdatedAt?: string, reservationToken?: string,
   ): Promise<boolean> {
