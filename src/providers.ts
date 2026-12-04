@@ -1525,7 +1525,11 @@ export class Todoist {
         matched = item;
       }
       const next = response.next_cursor;
-      if (next === undefined || next === null || next === "") return matched;
+      if (next === undefined || next === null || next === "")
+        // Membership in the completed-task endpoint is the provider's
+        // terminal signal. Normalize it for callers that share the active
+        // TodoistTask shape, while keeping the exact completion timestamp.
+        return matched ? { ...matched, is_completed: true } : undefined;
       if (typeof next !== "string" || cursorSet.has(next))
         throw new Error("Todoist completed-task inventory repeated an invalid cursor");
       cursorSet.add(next); cursor = next;

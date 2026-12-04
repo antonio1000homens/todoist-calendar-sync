@@ -479,7 +479,19 @@ test("retire a completed one-off mapping from one verified historical Calendar o
   const active=task({id:"active-series-task",is_completed:false,completed_at:null,
     due:{date:"2026-12-31",is_recurring:true}});
   const taskById=new Map([[done.id,done],[active.id,active]]);
-  const clients=fakeClients({listedTasks:[],taskById,calendarEvents,projectComment:comment});
+  const clients=fakeClients({listedTasks:[done],taskById,calendarEvents,projectComment:comment});
+  const originalFactory=clients.factory;
+  clients.factory=async profile=>{
+    const pair=await originalFactory(profile),getTask=pair.todoist.getTask;
+    pair.todoist.getTask=async id=>{
+      if(id===done.id)throw Object.assign(new Error("completed tasks are absent from active-only GET"),{status:404});
+      return getTask(id);
+    };
+    pair.todoist.findCompletedTaskById=async(id,recordedCompletedAt)=>{
+      assert.equal(id,done.id);assert.equal(recordedCompletedAt,completedAt);return done;
+    };
+    return pair;
+  };
   const result=await makeReconciler({state,store,clients,reconcileRecurrence:async()=>({total:0,converged:0,repaired:0,
     unsupported:0,excluded:0,blocked:0,stale:0,unverified:0})}).reconcile("home");
   assert.equal(result.counts.completed_retired,1,JSON.stringify({counts:result.counts,audits:state.audits}));

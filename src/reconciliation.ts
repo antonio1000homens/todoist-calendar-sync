@@ -1204,14 +1204,24 @@ export class SnapshotReconciler {
     }finally{await this.state.endMappingRetirement(mapping.taskId,token);}
   }
 
-  private async retireCompletedHistoricalOccurrence(profile: Profile, mapping: Mapping, clients: ClientPair): Promise<boolean> {
+  private async retireCompletedHistoricalOccurrence(profile: Profile, mapping: Mapping, clients: ClientPair,
+    completedTask?: TodoistTask): Promise<boolean> {
     const projectId=profiles[profile].todoistProjectId, calendarId=profiles[profile].calendarId;
     if(mapping.profile!==profile||mapping.projectId!==projectId||mapping.calendarId&&mapping.calendarId!==calendarId
       ||!mapping.projectCommentId
       ||mapping.recurrenceOwner==="todoist"||mapping.calendarNativeRecurring||mapping.todoistPhaseBVersion)return false;
     const readLive=async()=>{
-      const [task,occurrence]=await Promise.all([this.currentTask(clients.todoist,mapping.taskId),
+      const [currentTask,occurrence]=await Promise.all([this.currentTask(clients.todoist,mapping.taskId),
         this.currentEvent(clients.calendar,mapping.eventId)]);
+      let task=currentTask;
+      // Todoist's exact task GET is active-only. For completed tasks, require
+      // a fresh exact match from the bounded completed-task inventory, anchored
+      // to the completion timestamp observed in the reconciliation snapshot.
+      if(!task&&completedTask?.id===mapping.taskId&&typeof completedTask.completed_at==="string"
+        &&typeof clients.todoist.findCompletedTaskById==="function"){
+        const evidence=await clients.todoist.findCompletedTaskById(mapping.taskId,completedTask.completed_at);
+        if(evidence?.id===mapping.taskId&&evidence.completed_at===completedTask.completed_at)task=evidence;
+      }
       const masterId=occurrence?.recurringEventId;
       if(!masterId||mapping.masterEventId&&mapping.masterEventId!==masterId
         ||mapping.recurrenceId&&mapping.recurrenceId!==masterId)return undefined;
@@ -2039,11 +2049,15 @@ export class SnapshotReconciler {
     if (completedSeriesOutcome) return completedSeriesOutcome;
     if ((mapping.recurrenceId || mapping.masterEventId && mapping.seriesId && mapping.originalStart)
       && mapping.recurrenceOwner !== "todoist" && !mapping.calendarNativeRecurring) {
-      const occurrenceTask = await this.currentTask(clients.todoist, mapping.taskId);
+      const activeOccurrenceTask = await this.currentTask(clients.todoist, mapping.taskId);
+      // The active-only endpoint returns 404 for a completed task. A completed
+      // snapshot may enter this path only as a timestamp anchor; the retirement
+      // helper re-reads bounded completed-task history before trusting it.
+      const occurrenceTask = activeOccurrenceTask || (listedTask?.is_completed === true ? listedTask : undefined);
       if (occurrenceTask?.is_completed === true || typeof occurrenceTask?.completed_at === "string") {
         if (typeof occurrenceTask.completed_at === "string"
           && Date.now() - Date.parse(occurrenceTask.completed_at) < COMPLETED_TASK_GRACE_MS) return "completed_retained";
-        if (await this.retireCompletedHistoricalOccurrence(profile, mapping, clients)) return "completed_retired";
+        if (await this.retireCompletedHistoricalOccurrence(profile, mapping, clients, occurrenceTask)) return "completed_retired";
         await this.state.audit(profile,"todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",{
           taskId:mapping.taskId,eventId:mapping.eventId,masterEventId:mapping.masterEventId,
           reason:"occurrence_identity_or_provider_comment_or_retirement_fence_unverified"});
@@ -2199,8 +2213,9 @@ export class SnapshotReconciler {
       if(!verifiedCompletion&&task?.is_completed===true&&!task.is_deleted
         &&task.due?.is_recurring!==true&&event?.id===mapping.eventId&&event.recurringEventId
         &&Number.isFinite(completedAtMs)&&Date.now()-completedAtMs>=COMPLETED_TASK_GRACE_MS
-        &&await this.retireCompletedHistoricalOccurrence(profile,mapping,clients)){
-        return "completed_retired";
+        ){
+        const occurrenceRetirement=await this.retireCompletedHistoricalOccurrence(profile,mapping,clients,task);
+        if(occurrenceRetirement)return "completed_retired";
       }
       if (!verifiedCompletion) {
         if (task?.is_completed === false && typeof task.completed_at === "string"
