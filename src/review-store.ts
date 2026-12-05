@@ -596,7 +596,7 @@ export class ReviewStore {
     if (items.length <= 95) {
       // Keep the ordinary final commit atomic. When a prior receipt-only
       // batch exists, fence erasure admission through the last write as well.
-      const root=items.find(op=>op.Update?.Key.pk===`REVIEW_CASE#${caseId}`)?.Update;
+      const root=items.find(op=>op.Update?.Key?.pk===`REVIEW_CASE#${caseId}`)?.Update;
       if(root?.ExpressionAttributeValues?.[":receiptCleanupFingerprint"]!==undefined
         && process.env.ERASURE_PROTOCOL_VERSION==="1")items.push({ConditionCheck:{
         TableName:reviewTable(),Key:{pk:`ERASURE#${expected.profile}`,sk:"FENCE"},
@@ -1216,9 +1216,9 @@ export class ReviewStore {
   private async scrubVerifiedDeletionReceiptBatch(caseId:string, expected:VerifiedDeletionEvidence,
     items:VerifiedDeletionTransaction):Promise<boolean> {
     const blocked=(reason:string):false=>{this.lastVerifiedDeletionBlocker=reason;return false;};
-    const receipts=items.filter(op=>op.Update?.Key.pk?.startsWith("DELIVERY#") && op.Update.Key.sk==="COMPLETED");
+    const receipts=items.filter(op=>op.Update?.Key?.pk?.startsWith("DELIVERY#") && op.Update?.Key?.sk==="COMPLETED");
     const rest=items.filter(op=>!receipts.includes(op));
-    const root=rest.find(op=>op.Update?.Key.pk===`REVIEW_CASE#${caseId}`)?.Update;
+    const root=rest.find(op=>op.Update?.Key?.pk===`REVIEW_CASE#${caseId}`)?.Update;
     if(!root || !receipts.length)return blocked("transaction_item_limit_exceeded");
     const current=await this.getCase(caseId) as (ReviewCase & {receiptCleanupFingerprint?:string})|undefined;
     if(!current || current.updatedAt!==root.ExpressionAttributeValues?.[":version"]
@@ -1251,7 +1251,7 @@ export class ReviewStore {
       const op=item.Update||item.Delete;
       if(!op)return blocked("receipt_cleanup_guard_unavailable");
       if(!op.ConditionExpression){
-        if(!item.Delete || !op.Key.pk?.startsWith("DELETION_REVIEW#")||op.Key.sk!==`CASE#${caseId}`)
+        if(!item.Delete || !op.Key?.pk?.startsWith("DELETION_REVIEW#")||op.Key?.sk!==`CASE#${caseId}`)
           return blocked("receipt_cleanup_guard_unavailable");
         guards.push({ConditionCheck:{TableName:op.TableName,Key:op.Key,
           ConditionExpression:"attribute_not_exists(pk) OR caseId = :caseId",
