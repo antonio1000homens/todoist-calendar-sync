@@ -3283,6 +3283,11 @@ export class StateRepository {
     ];
     const absentCrossProfile = (["home", "antonio", "work"] as Profile[]).filter(p => p !== mapping.profile)
       .flatMap(p => [key(`TASK#${p}#${mapping.taskId}`, "MAP"), key(`EVENT#${p}#${mapping.eventId}`, "MAP")]);
+    const reservationCondition = { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
+      ConditionExpression: "#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
+      ExpressionAttributeNames: { "#token": "token" },
+      ExpressionAttributeValues: { ":token": reservationToken, ":profile": mapping.profile,
+        ":event": mapping.eventId, ":updated": mapping.updatedAt } };
     const tx: NonNullable<TransactWriteCommandInput["TransactItems"]> = [
       ...mapKeys.map((Key, index) => ({ Delete: { TableName: table, Key, ...observedRetirementCondition(observed[index]) } })),
       ...markerKeys.map((Key, index) => ({ Delete: { TableName: table, Key,
@@ -3297,16 +3302,12 @@ export class StateRepository {
         ExpressionAttributeValues: { ":no": false } } })),
       ...absentCrossProfile.map(Key => ({ ConditionCheck: { TableName: table, Key,
         ConditionExpression: "attribute_not_exists(pk)" } })),
-      ...(reservationToken ? [
-        // Keep the fence through provider comment removal for fresh retirement.
-        // If the state commit fails, the only provider-native breadcrumb remains.
-        { [freshTerminal ? "ConditionCheck" : "Delete"]: { TableName: table, Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
-          ConditionExpression: "#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated"
-            + (freshTerminal ? " AND leaseUntilMs > :now" : ""),
-          ExpressionAttributeNames: { "#token": "token" },
-          ExpressionAttributeValues: { ":token": reservationToken, ":profile": mapping.profile,
-            ":event": mapping.eventId, ":updated": mapping.updatedAt, ...(freshTerminal ? { ":now": Date.now() } : {}) } } },
-      ] : []),
+      // Keep the fence through provider comment removal for fresh retirement.
+      // If the state commit fails, the only provider-native breadcrumb remains.
+      ...(freshTerminal ? [{ ConditionCheck: { ...reservationCondition,
+        ConditionExpression: reservationCondition.ConditionExpression + " AND leaseUntilMs > :now",
+        ExpressionAttributeValues: { ...reservationCondition.ExpressionAttributeValues, ":now": Date.now() },
+      } }] : [{ Delete: reservationCondition }]),
       { Delete: { TableName: table, Key: baselineKey,
         ...(freshTerminal ? retirementBaselineCondition(persistedBaseline) : {
           ConditionExpression: persistedBaseline ? "updatedAt = :baseline" : "attribute_not_exists(pk)",
