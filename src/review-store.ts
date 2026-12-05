@@ -593,7 +593,16 @@ export class ReviewStore {
   async resolveVerifiedDeletedCase(caseId: string, expected: VerifiedDeletionEvidence): Promise<boolean> {
     const items = await this.planVerifiedDeletion(caseId, expected, Date.now());
     if (!items) return false;
-    if (items.length <= 95) return this.commitVerifiedDeletion(items);
+    if (items.length <= 95) {
+      // Keep the ordinary final commit atomic. When a prior receipt-only
+      // batch exists, fence erasure admission through the last write as well.
+      const root=items.find(op=>op.Update?.Key.pk===`REVIEW_CASE#${caseId}`)?.Update;
+      if(root?.ExpressionAttributeValues?.[":receiptCleanupFingerprint"]!==undefined
+        && process.env.ERASURE_PROTOCOL_VERSION==="1")items.push({ConditionCheck:{
+        TableName:reviewTable(),Key:{pk:`ERASURE#${expected.profile}`,sk:"FENCE"},
+        ConditionExpression:"attribute_not_exists(pk)"}});
+      return this.commitVerifiedDeletion(items);
+    }
     // The case remains discoverable until a fresh complete inventory fits the
     // final atomic transaction. Scrubbed references are durable progress; no
     // cursor or stale receipt plan is carried between reconciliation runs.
@@ -1201,12 +1210,6 @@ export class ReviewStore {
     }
     if (items.length > 95 || selected && items.length+receiptItems.length>95)
       return blocked("transaction_item_limit_exceeded");
-    if (!selected && items.length+receiptItems.length>95) {
-      // A batch must use the same case identity and all terminal transaction
-      // preconditions. Pass its fingerprint without placing it in a write
-      // expression until the actual receipt-only transaction is constructed.
-      return [...items, ...receiptItems];
-    }
     return [...items, ...receiptItems];
   }
 
