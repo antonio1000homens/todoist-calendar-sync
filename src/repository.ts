@@ -292,7 +292,7 @@ function recurrenceObservedCondition(row: Record<string, unknown> | null) {
  * No optional identity or recurrence fields may be present. */
 function commentlessLegacyOrphan(mapping: Mapping): boolean {
   const absentFields=[...retirementIdentityFields.slice(3),"commentId","taskCommentId",
-    "calendarNativeRecurring","todoistPhaseBVersion","syncBaseline","syncedTitle","syncedDescription","syncedDue"];
+    "calendarNativeRecurring","todoistPhaseBVersion","syncBaseline","syncedTitle","syncedDescription","syncedDue","metadataBaseline"];
   return Boolean(mapping.profile && mapping.taskId && mapping.eventId
     && Number.isFinite(Date.parse(mapping.updatedAt))
     && absentFields.every(field=>(mapping as unknown as Record<string,unknown>)[field]===undefined));
@@ -304,7 +304,7 @@ function commentlessOrphanRow(row:Record<string,unknown>|undefined,mapping:Mappi
 }
 function commentlessOrphanCondition(mapping:Mapping,updatedAt:string|null){
   const fields=[...retirementIdentityFields.slice(3),"commentId","taskCommentId","calendarNativeRecurring",
-    "todoistPhaseBVersion","syncBaseline","syncedTitle","syncedDescription","syncedDue"];
+    "todoistPhaseBVersion","syncBaseline","syncedTitle","syncedDescription","syncedDue","metadataBaseline"];
   return {ConditionExpression:"#profile = :profile AND taskId = :task AND eventId = :event AND updatedAt = :updated AND "
     +fields.map((_,i)=>`attribute_not_exists(#legacy${i})`).join(" AND "),
     ExpressionAttributeNames:{"#profile":"profile",...Object.fromEntries(fields.map((f,i)=>[`#legacy${i}`,f]))},
@@ -2014,7 +2014,7 @@ export class StateRepository {
     // Fence the actual observed fields and their absence, not provider revision
     // equality. Historical commentId is never used to fetch a task comment.
     const fields=[...new Set([...retirementIdentityFields,"updatedAt","commentId","taskCommentId","lookupPk","lookupSk",
-      "calendarNativeRecurring","todoistPhaseBVersion","syncedTitle","syncedDescription","syncedDue","syncBaseline"])];
+      "calendarNativeRecurring","todoistPhaseBVersion","syncedTitle","syncedDescription","syncedDue","metadataBaseline","syncBaseline"])];
     const condition=(row:Record<string,unknown>|undefined)=>{
       if (!row) return {ConditionExpression:"attribute_not_exists(pk)"};
       return {ConditionExpression:fields.map((field,i)=>Object.hasOwn(row,field)
