@@ -1088,7 +1088,7 @@ export class Synchronizer {
 
   async persistProviderMapping(mapping: Mapping, todoist?: Todoist, guard?: {
     masterEtag: string; task: TodoistTask; occurrence: CalendarEvent; previous?: Mapping;
-  }): Promise<Mapping> {
+  }, observed?: Mapping): Promise<Mapping> {
     const projectId = mapping.projectId || profiles[mapping.profile].todoistProjectId;
     let next: Mapping = { ...mapping, projectId, calendarId: profiles[mapping.profile].calendarId };
     delete next.recurrenceOwner;
@@ -1174,7 +1174,7 @@ export class Synchronizer {
         ...((next.activeEffectiveStart || start) ? { syncedDue: next.activeEffectiveStart || start } : {}),
       };
     }
-    next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, guard?.previous || mapping);
+    next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, observed || guard?.previous || mapping);
     return next;
   }
 
@@ -3095,7 +3095,7 @@ export class Synchronizer {
           ...(existingRecurrence.completedThroughOriginalStart ? { completedThroughOriginalStart: existingRecurrence.completedThroughOriginalStart } : {}),
           updatedAt: new Date().toISOString(),
         };
-        await this.persistProviderMapping(nextMapping);
+        await this.persistProviderMapping(nextMapping, todoist, undefined, existingRecurrence);
         await this.state.recordMutation(delivery.profile);
         return this.state.audit(delivery.profile, "calendar_recurrence_instance_deleted_rolled", { seriesId: series, eventId: next.id, taskId: nextTask.id });
       }
@@ -3385,8 +3385,12 @@ export class Synchronizer {
       syncedDescription: normalizedDescription(event.description),
       updatedAt: new Date().toISOString(),
     };
-    const comment = await todoist.upsertComment(nextTask.id, taskComment(event), existingComment?.id, draftMapping);
-    const nextMapping = attachProjectCommentReference(draftMapping, projectId, comment.id);
+    const comment = await todoist.upsertComment(nextTask.id, taskComment(event), existingComment?.id, draftMapping, undefined, mapping);
+    const committed = this.providerCommentReaderAvailable(todoist)
+      ? await this.providerMappingByTask(delivery.profile, nextTask.id, todoist) : undefined;
+    const nextMapping = attachProjectCommentReference({ ...draftMapping,
+      ...(committed?.projectCommentId === comment.id ? { mappingRevision: committed.mappingRevision,
+        syncedTitle: undefined, syncedDescription: undefined, metadataBaseline: committed.metadataBaseline } : {}) }, projectId, comment.id);
     await this.persistProviderMapping(nextMapping);
     await this.state.recordMutation(delivery.profile);
     await this.state.audit(delivery.profile, task ? "calendar_updated_task" : "calendar_created_task", { eventId: event.id, taskId: nextTask.id });
@@ -4241,7 +4245,7 @@ export class Synchronizer {
         : { calendarProgressVersion: 1 as const }),
       updatedAt: new Date().toISOString(),
     };
-    await this.persistProviderMapping(mapping);
+    await this.persistProviderMapping(mapping, todoist, undefined, existing);
     await this.state.recordMutation(delivery.profile);
     await this.state.audit(delivery.profile, task ? "calendar_recurrence_updated_task" : "calendar_recurrence_created_task", { seriesId, eventId: active.id, taskId: nextTask.id });
     return "repaired";
@@ -5271,7 +5275,7 @@ export class Synchronizer {
       }
       // The provider-owned series comment records the successor task and
       // occurrence. The profile writer lease serializes this re-read/update.
-      await this.persistProviderMapping(nextMapping, todoist);
+      await this.persistProviderMapping(nextMapping, todoist, undefined, mapping);
       await this.putCompletedProjection(retained);
       await this.state.recordMutation(delivery.profile);
       return this.state.audit(delivery.profile, "calendar_recurrence_completed_rolled", {
@@ -5449,7 +5453,7 @@ export class Synchronizer {
         activeEffectiveStart: eventEffectiveStart(active),
         updatedAt: new Date().toISOString(),
       };
-      await this.persistProviderMapping(nextMapping);
+      await this.persistProviderMapping(nextMapping, todoist, undefined, mapping);
       const retained = completedCalendarProjection(mapping, delivery.receivedAt);
       await this.putCompletedProjection(retained);
       await this.state.audit(delivery.profile, "todoist_recurrence_completed_calendar_retained", {
