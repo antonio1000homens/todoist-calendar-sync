@@ -626,9 +626,9 @@ export async function upsertProjectMappingComment(
   // when a recreated counterpart has a new Calendar ID. This replaces stale
   // machine metadata in place instead of leaving multiple apparent owners.
   const existing = seriesEntries[0] || taskEntries[0] || findProjectMappingComment(projectIndex, mapping);
-  if (existing && observed.projectCommentId && observed.mappingRevision !== undefined
+  if (observed.projectCommentId && observed.mappingRevision !== undefined
     && (observed.syncedTitle !== undefined || observed.syncedDescription !== undefined)
-    && (existing.comment.id !== observed.projectCommentId || existing.payload.mappingRevision !== observed.mappingRevision))
+    && (!existing || existing.comment.id !== observed.projectCommentId || existing.payload.mappingRevision !== observed.mappingRevision))
     throw new MetadataMigrationDeferred("Observed project mapping revision or identity changed before metadata migration");
   if (existing?.payload.schemaVersion === 2) {
     const desired = parseMappingComment({
