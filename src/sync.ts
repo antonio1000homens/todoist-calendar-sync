@@ -5,7 +5,7 @@ import { profileForTodoistProject, profiles, googleCredentials, todoistToken } f
 import { otherProfileCalendarOrganizer } from "./calendar-profile-ownership.js";
 import { attachProjectCommentReference, buildProjectMappingIndex,
   deleteExactTaskProjectMappingComments, deleteMappingComments, mappingFromProjectMappingComment,
-  upsertProjectMappingComment, serializeMappingComment } from "./mapping-comments.js";
+  upsertProjectMappingComment, serializeMappingComment, migrateLegacyMetadataComment, MetadataMigrationDeferred } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, withTodoistInventoryScope, readScopedExactState, invalidateScopedExactState, resolveLiveRecurringCalendarAlias, AmbiguousCalendarLinkError } from "./providers.js";
 import { StateRepository } from "./repository.js";
 import { ReconciliationItemError } from "./reconciliation-diagnostics.js";
@@ -847,9 +847,7 @@ export function calendarDeltaIsStaleAgainstTodoist(mapping: Mapping | undefined,
   const baseline = mirroredMetadataBaseline(mapping);
   // Older title-only comments implicitly treated a missing description as empty.
   if (!baseline?.title) return false;
-  const description = baseline.description ?? (mapping.syncedTitle !== undefined
-    ? mirroredMetadataHash("description", "") : undefined);
-  if (!description) return false;
+  const description = baseline.description ?? mirroredMetadataHash("description", "");
   const calendarStillAtBaseline = mirroredMetadataHash("title", event.summary) === baseline.title
     && mirroredMetadataHash("description", event.description) === description
     && (event.start?.dateTime || event.start?.date) === mapping.syncedDue;
@@ -1068,6 +1066,26 @@ export class Synchronizer {
     for(const eventId of input.eventIds) invalidateScopedExactState(`event-mapping:${input.profile}:${eventId}`);
   }
 
+  /** Optional format-only migration respects the same mutation and identity
+   * controls as provider writes, without refreshing either provider baseline. */
+  async migrateLegacyMappingMetadata(mapping: Mapping, todoist: Todoist): Promise<Mapping | undefined> {
+    if (!hasLegacyRawMetadata(mapping) || !this.providerCommentApiAvailable(todoist)) return undefined;
+    const profile = mapping.profile;
+    const ids = [...new Set([mapping.eventId, mapping.masterEventId, mapping.activeInstanceId]
+      .filter((id): id is string => Boolean(id)))];
+    if (!await this.state.mutationAllowed(profile)) return undefined;
+    for (const eventId of ids) if (await this.state.syncBlocked(profile, { taskId: mapping.taskId, eventId })) return undefined;
+    try {
+      return await migrateLegacyMetadataComment(todoist, mapping);
+    } catch (error) {
+      if (!(error instanceof MetadataMigrationDeferred)) throw error;
+      await this.state.audit(profile, "project_mapping_metadata_migration_deferred", {
+        taskId: mapping.taskId, eventId: mapping.eventId, reason: error.message,
+      });
+      return undefined;
+    }
+  }
+
   async persistProviderMapping(mapping: Mapping, todoist?: Todoist, guard?: {
     masterEtag: string; task: TodoistTask; occurrence: CalendarEvent; previous?: Mapping;
   }): Promise<Mapping> {
@@ -1156,7 +1174,7 @@ export class Synchronizer {
         ...((next.activeEffectiveStart || start) ? { syncedDue: next.activeEffectiveStart || start } : {}),
       };
     }
-    next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex);
+    next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, guard?.previous || mapping);
     return next;
   }
 
@@ -1989,6 +2007,11 @@ export class Synchronizer {
         });
         return { blocked: true, changed: false, task, mapping };
       }
+    }
+    if (!resolution.calendarChanged && !resolution.todoistChanged && hasLegacyRawMetadata(mapping)
+      && mirroredMetadataMatches(mapping, resolution.summary, resolution.description)) {
+      const migrated = await this.migrateLegacyMappingMetadata(mapping, todoist);
+      return { blocked: false, changed: Boolean(migrated), task: nextTask, mapping: migrated || mapping };
     }
     const nextMapping: Mapping = {
       ...mapping, syncedTitle: resolution.summary, syncedDescription: resolution.description,
@@ -3324,9 +3347,9 @@ export class Synchronizer {
       if (exactLocalPair && mapping?.syncBaseline
         && JSON.stringify(mapping.syncBaseline.todoist) === JSON.stringify(baseline.todoist)
         && JSON.stringify(mapping.syncBaseline.calendar) === JSON.stringify(baseline.calendar)
-        && !hasLegacyRawMetadata(mapping)
         && mirroredMetadataMatches(mapping, event.summary, event.description)
         && mapping.syncedDue === (event.start?.dateTime || event.start?.date)) {
+        if (hasLegacyRawMetadata(mapping)) await this.migrateLegacyMappingMetadata(mapping, todoist);
         return this.state.audit(delivery.profile, "calendar_noop_canonical_state", { eventId: event.id, taskId: task.id });
       }
       const nextMapping: Mapping = {
