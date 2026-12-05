@@ -1256,9 +1256,17 @@ export class ReviewStore {
         guards.push({ConditionCheck:{TableName:op.TableName,Key:op.Key,
           ConditionExpression:"attribute_not_exists(pk) OR caseId = :caseId",
           ExpressionAttributeValues:{":caseId":caseId}}});
-      }else guards.push({ConditionCheck:{TableName:op.TableName,Key:op.Key,
-        ConditionExpression:op.ConditionExpression,ExpressionAttributeNames:op.ExpressionAttributeNames,
-        ExpressionAttributeValues:op.ExpressionAttributeValues}});
+      }else {
+        // DynamoDB rejects expression aliases that are only used by the
+        // discarded update expression. Carry only condition operands.
+        const tokens=new Set(op.ConditionExpression.match(/[#:]\w+/g)||[]);
+        const names=Object.fromEntries(Object.entries(op.ExpressionAttributeNames||{}).filter(([k])=>tokens.has(k)));
+        const values=Object.fromEntries(Object.entries(op.ExpressionAttributeValues||{}).filter(([k])=>tokens.has(k)));
+        guards.push({ConditionCheck:{TableName:op.TableName,Key:op.Key,
+          ConditionExpression:op.ConditionExpression,
+          ...(Object.keys(names).length?{ExpressionAttributeNames:names}:{}),
+          ...(Object.keys(values).length?{ExpressionAttributeValues:values}:{})}});
+      }
     }
     // The manual decision must not appear between preflight and batching.
     if(!rest.some(op=>(op.Update?.Key||op.Delete?.Key||op.ConditionCheck?.Key)?.pk===`MANUAL#${caseId}`))
