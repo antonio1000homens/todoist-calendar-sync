@@ -619,6 +619,10 @@ export async function upsertProjectMappingComment(
   // when a recreated counterpart has a new Calendar ID. This replaces stale
   // machine metadata in place instead of leaving multiple apparent owners.
   const existing = seriesEntries[0] || taskEntries[0] || findProjectMappingComment(projectIndex, mapping);
+  if (existing && observed.projectCommentId && observed.mappingRevision !== undefined
+    && (observed.syncedTitle !== undefined || observed.syncedDescription !== undefined)
+    && (existing.comment.id !== observed.projectCommentId || existing.payload.mappingRevision !== observed.mappingRevision))
+    throw new MetadataMigrationDeferred("Observed project mapping revision or identity changed before metadata migration");
   if (existing?.payload.schemaVersion === 2) {
     const desired = parseMappingComment({
       id: existing.comment.id,
@@ -636,8 +640,7 @@ export async function upsertProjectMappingComment(
   const validated = parseMappingComment({ id: existing?.comment.id || "candidate", project_id: projectId, content });
   if (!validated || "error" in validated) throw new Error("Invalid project mapping payload before write");
   let comment: TodoistCommentRecord;
-  if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined
-    || observed.syncedTitle !== undefined || observed.syncedDescription !== undefined) && observed.projectCommentId) {
+  if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined) && observed.projectCommentId) {
     comment = await updateLegacyMetadataMappingComment(client, mapping, projectId, existing, content,
       { observed: { ...observed, projectId }, initialIndex: projectIndex });
   } else if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)) {
