@@ -505,7 +505,14 @@ function observedMappingMatches(observed: Mapping, existing: ParsedMappingCommen
       && observed.originalStart === current.originalStart && observed.activeEffectiveStart === current.activeEffectiveStart
       && observed.completedThroughOriginalStart === current.completedThroughOriginalStart
       && observed.calendarProgressVersion === current.calendarProgressVersion
-      && observed.updatedAt === current.updatedAt));
+      && observed.todoistPhaseBVersion === current.todoistPhaseBVersion
+      && observed.calendarId === current.calendarId
+      && observed.syncedDue === current.syncedDue
+      && observed.updatedAt === current.updatedAt
+      && observed.syncedTitle === current.syncedTitle
+      && observed.syncedDescription === current.syncedDescription
+      && JSON.stringify(stableMappingValue(observed.metadataBaseline)) === JSON.stringify(stableMappingValue(current.metadataBaseline))
+      && JSON.stringify(observed.syncBaseline) === JSON.stringify(current.syncBaseline)));
 }
 
 /** Rewrite only a verified existing project comment. Ordinary provider updates
