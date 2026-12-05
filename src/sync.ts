@@ -1326,11 +1326,16 @@ export class Synchronizer {
       const effectiveStart = eventEffectiveStart(readback);
       const nextMapping = { ...mapping, activeEffectiveStart: effectiveStart, syncedDue: effectiveStart,
         updatedAt: new Date().toISOString() };
-      await this.persistProviderMapping(nextMapping, todoist);
+      const persisted = await this.persistProviderMapping(nextMapping, todoist);
       if (isCalendarNativeSeries(mapping) && mapping.syncBaseline
         && (normalizedText(masterReadback.summary) !== normalizedText(task.content)
           || normalizedDescription(masterReadback.description) !== normalizedDescription(task.description))) {
-        await this.reconcileCalendarOwnedMetadata(delivery.profile, nextMapping, masterReadback, task, calendar, todoist);
+        // The occurrence write advanced the comment revision, but the
+        // pending metadata edits must still resolve against their prior
+        // shared baseline, not the freshly observed provider values.
+        const metadataMapping = { ...nextMapping, projectCommentId: persisted.projectCommentId,
+          mappingRevision: persisted.mappingRevision, updatedAt: persisted.updatedAt };
+        await this.reconcileCalendarOwnedMetadata(delivery.profile, metadataMapping, masterReadback, task, calendar, todoist);
       }
       await this.state.audit(delivery.profile, "todoist_recurring_occurrence_rescheduled", {
         taskId: task.id, masterEventId, eventId: current.id, originalStart,
