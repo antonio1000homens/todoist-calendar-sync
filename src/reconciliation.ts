@@ -1569,6 +1569,9 @@ export class SnapshotReconciler {
       }
       const remaining = await inventory();
       if (!remaining || remaining.exact) return defer("project_mapping_claim_remains_after_cleanup");
+      const finalPair = await livePair();
+      if (!finalPair || finalPair.fingerprint !== first.fingerprint)
+        return defer("provider_authority_changed_after_comment_cleanup");
       return true;
     } finally { await this.releaseMappingRetirement(mapping, reservation); }
   }
