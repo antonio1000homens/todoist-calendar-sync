@@ -2550,7 +2550,8 @@ export class SnapshotReconciler {
         && hasCanonicalState(event, task) && mirroredMetadataMatches(mapping, event.summary, event.description)) {
         // Only migrate an already-converged, exact legacy pair. A divergent
         // snapshot must go through ordinary edit/authority handling.
-        await this.persistReconciliationBaseline(mapping, task, event, clients);
+        await new Synchronizer(this.state, undefined, async () => clients)
+          .migrateLegacyMappingMetadata(mapping, clients.todoist);
       }
       return "noop";
     }
