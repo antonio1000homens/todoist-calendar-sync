@@ -17,7 +17,7 @@ import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCa
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask } from "./cancelled-mapping-recovery-policy.js";
 import { logEvent } from "./observability.js";
-import { providerSyncBaseline } from "./provider-sync-baseline.js";
+import { hasLegacyRawMetadata, mirroredMetadataMatches, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { historicalOccurrenceCompletionIdentityFailure } from "./historical-occurrence-completion.js";
 import { COMPLETED_TASK_GRACE_MS, terminalCompletionDecision } from "./completed-history-policy.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, ProviderSyncBaseline, ReconciliationContinuation,
@@ -2545,7 +2545,15 @@ export class SnapshotReconciler {
     const todoistChanged = todoistChangedFields.length > 0;
     const calendarChanged = calendarChangedFields.length > 0;
 
-    if (!todoistChanged && !calendarChanged) return "noop";
+    if (!todoistChanged && !calendarChanged) {
+      if (hasLegacyRawMetadata(mapping) && task && event?.status === "confirmed"
+        && hasCanonicalState(event, task) && mirroredMetadataMatches(mapping, event.summary, event.description)) {
+        // Only migrate an already-converged, exact legacy pair. A divergent
+        // snapshot must go through ordinary edit/authority handling.
+        await this.persistReconciliationBaseline(mapping, task, event, clients);
+      }
+      return "noop";
+    }
 
     if (todoistChanged && calendarChanged) {
       if (!task && (!event || event.status === "cancelled")) {
