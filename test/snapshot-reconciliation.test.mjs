@@ -1983,3 +1983,117 @@ for(const scenario of ["young","young_conflict","young_reservation_conflict","yo
     assert.deepEqual(clients.metrics.todoistDeletes,[]);
   });
 }
+
+
+// #642: the project comment is the provider-owned mapping, even when the
+// legacy indexes have expired or its historical receipt time has drifted.
+function freshStandaloneRecoveryFixture({ inactiveComment = false, untagged = true,
+  denyCommit = false, reopenUnderFence = false, replaceCommentUnderFence = false,
+  competingClaim = false, failFirstDelete = false, missingDirect = false } = {}) {
+  const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
+  const updatedAt = new Date(Date.now() - 10 * 86400000).toISOString();
+  const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 13, updatedAt };
+  const t = task({ is_completed: true, completed_at: completedAt });
+  const e = event({ etag: "stable-calendar-etag", ...(untagged ? { extendedProperties: { shared: {} } } : {}) });
+  const comment = { id: "comment-1", project_id: HOME,
+    content: serializeMappingComment({ ...m, updatedAt: inactiveComment ? completedAt : updatedAt }, HOME),
+    is_deleted: inactiveComment };
+  const state = new FakeState(m);
+  let reserved = false;
+  const operations = [];
+  state.mutationAllowed = async () => true;
+  state.beginMappingRetirement = async (candidate, intent) => {
+    assert.equal(candidate.taskId, m.taskId);
+    assert.equal(intent.kind, "completed");
+    assert.equal(intent.freshTerminal, true);
+    reserved = true;
+    operations.push("reserve");
+    if (reopenUnderFence) t.is_completed = false;
+    if (replaceCommentUnderFence) comment.content = serializeMappingComment({ ...m, mappingRevision: 14 }, HOME);
+    return "token";
+  };
+  state.endMappingRetirement = async () => { reserved = false; operations.push("release"); };
+  state.retireVerifiedCompletedStandaloneMapping = async (candidate, at, baselineAt, token, fresh) => {
+    assert.equal(reserved, true);
+    assert.equal(token, "token");
+    assert.equal(fresh, true);
+    assert.equal(at, completedAt);
+    assert.equal(baselineAt, undefined);
+    operations.push("metadata-cas");
+    if (!denyCommit) {
+      state.mapping = undefined; state.completedPair = undefined;
+      state.completedProjections.clear();
+    }
+    return !denyCommit;
+  };
+  const pair = {
+    todoist: {
+      async getTask() { return structuredClone(t); },
+      async getComment() {
+        if (missingDirect) throw Object.assign(new Error("missing"), { status: 404 });
+        return structuredClone(comment);
+      },
+      async listProjectComments(project) {
+        if (project === HOME) return comment.is_deleted ? [] : [structuredClone(comment)];
+        if (competingClaim && project === WORK) return [{ ...comment, id: "foreign-comment", project_id: WORK,
+          content: serializeMappingComment({ ...m, profile: "work", projectId: WORK }, WORK) }];
+        return [];
+      },
+      async deleteComment(id) {
+        assert.equal(id, comment.id);
+        assert.equal(reserved, true);
+        assert.equal(operations.at(-1), "metadata-cas");
+        operations.push("delete-project-comment");
+        if (failFirstDelete) {
+          failFirstDelete = false;
+          throw new Error("simulated interruption after state commit");
+        }
+        comment.is_deleted = true;
+      },
+    },
+    calendar: { async getEvent() { return structuredClone(e); } },
+  };
+  const reconciler = makeReconciler({ state, store: new FakeStore(m), clients: { factory: async () => pair } });
+  return { m, t, e, comment, state, pair, operations, reconciler };
+}
+
+test("fresh completion retires a provider-native-only untagged standalone pair before deleting its project comment", async () => {
+  const f = freshStandaloneRecoveryFixture();
+  assert.equal(await f.reconciler.reconcileMapping("home", f.m, undefined, f.pair), "completed_retired");
+  assert.deepEqual(f.operations, ["reserve", "metadata-cas", "delete-project-comment", "release"]);
+  assert.equal(f.comment.is_deleted, true);
+});
+
+test("historical deleted comment receipt drift is not a completion identity mismatch", async () => {
+  const f = freshStandaloneRecoveryFixture({ inactiveComment: true });
+  assert.equal(await f.reconciler.retireFreshCompletedStandaloneCandidate("home", f.m, f.pair), true);
+  assert.deepEqual(f.operations, ["reserve", "metadata-cas", "release"]);
+});
+
+test("fresh completion cleanup preserves the only provider mapping when the state CAS fails", async () => {
+  const f = freshStandaloneRecoveryFixture({ denyCommit: true });
+  assert.equal(await f.reconciler.retireFreshCompletedStandaloneCandidate("home", f.m, f.pair), false);
+  assert.deepEqual(f.operations, ["reserve", "metadata-cas", "release"]);
+  assert.equal(f.comment.is_deleted, false);
+});
+
+test("interrupted provider-only cleanup is rediscovered and retries after metadata commit", async () => {
+  const f = freshStandaloneRecoveryFixture({ failFirstDelete: true });
+  await assert.rejects(f.reconciler.retireFreshCompletedStandaloneCandidate("home", f.m, f.pair),
+    /simulated interruption/);
+  assert.equal(f.state.mapping, undefined);
+  assert.equal(f.comment.is_deleted, false);
+  assert.equal(await f.reconciler.reconcileMapping("home", f.m, undefined, f.pair), "completed_retired");
+  assert.equal(f.comment.is_deleted, true);
+});
+
+test("fresh completion retirement refuses reopening, replacement and foreign ownership", async () => {
+  for (const options of [{ reopenUnderFence: true }, { replaceCommentUnderFence: true }, { competingClaim: true },
+    { missingDirect: true }]) {
+    const f = freshStandaloneRecoveryFixture(options);
+    assert.equal(await f.reconciler.retireFreshCompletedStandaloneCandidate("home", f.m, f.pair), false);
+    assert.equal(f.operations.includes("metadata-cas"), false);
+    assert.equal(f.operations.includes("delete-project-comment"), false);
+    assert.equal(f.comment.is_deleted, false);
+  }
+});
