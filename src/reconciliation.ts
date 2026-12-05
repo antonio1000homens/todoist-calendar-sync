@@ -1721,7 +1721,7 @@ export class SnapshotReconciler {
       ||mapping.recurrenceId||mapping.recurrenceOwner||mapping.originalStart||mapping.activeEffectiveStart
       ||mapping.calendarProgressVersion||mapping.completedThroughOriginalStart||mapping.calendarNativeRecurring
       ||mapping.todoistPhaseBVersion||mapping.syncBaseline||mapping.syncedTitle!==undefined
-      ||mapping.syncedDescription!==undefined||mapping.syncedDue!==undefined)return undefined;
+      ||mapping.syncedDescription!==undefined||mapping.metadataBaseline||mapping.syncedDue!==undefined)return undefined;
     const state=this.state as unknown as StateRepository;
     if(typeof state.recordOrphanRetirementCandidate!=="function"||typeof state.getOrphanRetirementCandidate!=="function"
       ||typeof state.retireConfirmedOrphanStandaloneMapping!=="function"||typeof state.beginMappingRetirement!=="function")return undefined;
