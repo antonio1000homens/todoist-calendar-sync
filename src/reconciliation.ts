@@ -1560,7 +1560,10 @@ export class SnapshotReconciler {
       if (!retired) return defer("conditional_retirement_finalization_rejected");
       if (!await sameAuthority()) return defer("provider_authority_changed_before_comment_cleanup");
       if (originalComment && !originalComment.is_deleted) {
-        await clients.todoist.deleteComment(commentId);
+        try { await clients.todoist.deleteComment(commentId); }
+        catch (error) {
+          if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
+        }
         const after = await readComment();
         if (after && (after.id !== commentId || !after.is_deleted)) return defer("comment_deletion_not_confirmed");
       }
@@ -1574,16 +1577,22 @@ export class SnapshotReconciler {
     profile: Profile, mapping: Mapping, completedAt: string, clients: ClientPair,
   ): Promise<boolean> {
     const expectedProjectId = profiles[profile].todoistProjectId;
+    const defer = (reason: string): false => {
+      logEvent("todoist_snapshot_reconcile_completed_retirement_precondition", {
+        profile, taskId: mapping.taskId, eventId: mapping.eventId, reason,
+      }, "reconciliation");
+      return false;
+    };
     if (mapping.profile !== profile || mapping.projectId !== expectedProjectId
       || mapping.recurrenceOwner || mapping.recurrenceId || mapping.seriesId || mapping.masterEventId
       || mapping.activeInstanceId || mapping.originalStart || mapping.activeEffectiveStart
-      || !mapping.projectCommentId) return false;
+      || !mapping.projectCommentId) return defer("invalid_standalone_mapping_identity");
     const state = this.state as unknown as StateRepository;
     const pairOwner = this.store?.readCompletedCalendarProjectionPair ? this.store : state;
     const retirementOwner = this.store?.retireVerifiedCompletedStandaloneMapping ? this.store : state;
     const readPair = pairOwner.readCompletedCalendarProjectionPair;
     const retire = retirementOwner.retireVerifiedCompletedStandaloneMapping;
-    if (typeof readPair !== "function" || typeof retire !== "function") return false;
+    if (typeof readPair !== "function" || typeof retire !== "function") return defer("retirement_storage_unavailable");
     const matchesMarker = (row: Record<string, unknown> | undefined) => !row || (
       row.profile === profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
       && typeof row.completedAt === "string" && Number.isFinite(Date.parse(row.completedAt))
@@ -1596,11 +1605,11 @@ export class SnapshotReconciler {
     );
     const pair = await readPair.call(pairOwner, profile, mapping.taskId, mapping.eventId);
     if (!matchesMarker(pair.event) || !matchesMarker(pair.task)
-      || !pair.event && !pair.task) return false;
+      || !pair.event && !pair.task) return defer("missing_or_conflicting_completion_markers");
     const baseline = await this.reconciliationBaseline(mapping);
     const baselineTime = baseline?.updatedAt ? Date.parse(baseline.updatedAt) : NaN;
     const completionTime = Date.parse(completedAt);
-    if (baseline && (!Number.isFinite(baselineTime) || baselineTime > completionTime)) return false;
+    if (baseline && (!Number.isFinite(baselineTime) || baselineTime > completionTime)) return defer("provider_baseline_invalid_or_newer_without_fresh_completion");
 
     // The mapping row retains the comment ID until the state transaction
     // commits, allowing a retry if Todoist accepted deletion first.
@@ -1616,7 +1625,7 @@ export class SnapshotReconciler {
         || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
         || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
           || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
-          || parsed.payload.updatedAt !== mapping.updatedAt) return false;
+          || parsed.payload.updatedAt !== mapping.updatedAt) return defer("project_comment_identity_or_version_mismatch");
     }
     let untaggedVersion: string | undefined;
     const verifyLivePair = async (allowNewUntagged = false) => {
@@ -1649,9 +1658,9 @@ export class SnapshotReconciler {
         && freshTask.project_id === expectedProjectId)
         && standaloneCalendarCompletionIdentity(freshEvent, mapping, Boolean(untaggedVersion)));
     };
-    if (!await verifyLivePair(true)) return false;
+    if (!await verifyLivePair(true)) return defer("live_pair_preflight_failed");
     const reservation = await this.reserveMappingRetirement(mapping, { kind: "completed", completedAt });
-    if (!reservation) return false;
+    if (!reservation) return defer("retirement_reservation_or_legacy_baseline_rejected");
     try {
       // Re-read every provider fact after acquiring the conditional state
       // fence. A replacement project comment is never deleted on retry.
@@ -1665,9 +1674,9 @@ export class SnapshotReconciler {
           || parsed.payload.profile !== profile || parsed.payload.projectId !== expectedProjectId
           || parsed.payload.taskId !== mapping.taskId || parsed.payload.eventId !== mapping.eventId
           || mapping.mappingRevision !== undefined && parsed.payload.mappingRevision !== mapping.mappingRevision
-        || parsed.payload.updatedAt !== mapping.updatedAt) return false;
+        || parsed.payload.updatedAt !== mapping.updatedAt) return defer("protected_comment_identity_or_version_mismatch");
       }
-      if (!await verifyLivePair()) return false;
+      if (!await verifyLivePair()) return defer("live_pair_changed_under_reservation");
       if (protectedComment && protectedComment.is_deleted !== true) {
         await clients.todoist.deleteComment(mapping.projectCommentId);
         try {
@@ -1682,8 +1691,9 @@ export class SnapshotReconciler {
         if (index.parsed.some(entry => entry.payload.taskId === mapping.taskId
           || entry.payload.eventId === mapping.eventId)) return false;
       }
-      if (!await verifyLivePair()) return false;
-      return await retire.call(retirementOwner, mapping, completedAt, baseline?.updatedAt, reservation.token);
+      if (!await verifyLivePair()) return defer("live_pair_changed_after_comment_cleanup");
+      const retired = await retire.call(retirementOwner, mapping, completedAt, baseline?.updatedAt, reservation.token);
+      return retired || defer("conditional_retirement_finalization_rejected");
     } finally { await this.releaseMappingRetirement(mapping, reservation); }
   }
 
