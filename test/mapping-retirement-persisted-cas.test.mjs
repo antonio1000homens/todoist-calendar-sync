@@ -230,3 +230,72 @@ for (const kind of ["completed", "orphan", "series"]) {
     assert.equal(releases.length, 3);
   });
 }
+
+
+test("fresh standalone recovery fences newer baseline and partial or absent mapping indexes", async t => {
+  const { seriesId, masterEventId, ...m } = mapping;
+  const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
+  const baseline = { updatedAt: new Date(Date.now() - 10 * 86400000).toISOString(),
+    baseline: { todoist: { content: "historical" }, calendar: { summary: "historical" } } };
+  const proof = { profile: m.profile, taskId: m.taskId, eventId: m.eventId, completedAt };
+  let persistedBaseline = baseline, reservation, currentRows, conflict = false;
+  const transactions = [];
+  t.mock.method(documentClient, "send", async command => {
+    const input = command.input;
+    if (command instanceof GetCommand) {
+      const i = keys.findIndex(key => key.pk === input.Key.pk && key.sk === input.Key.sk);
+      if (i >= 0) return { Item: currentRows[i] };
+      if (input.Key.pk.startsWith("BASELINE#")) return { Item: persistedBaseline };
+      if (input.Key.pk.startsWith("COMPLETED_")) return { Item: proof };
+      if (input.Key.pk.startsWith("MAPPING_RETIREMENT#")) return { Item: reservation };
+      return {};
+    }
+    if (command instanceof TransactWriteCommand) {
+      validateTransaction(input.TransactItems);
+      transactions.push(input.TransactItems);
+      const lock = input.TransactItems.find(item => item.Put?.Item.pk.startsWith("MAPPING_RETIREMENT#"));
+      if (lock) reservation = lock.Put.Item;
+      else if (conflict) throw Object.assign(new Error("conditional race"), {
+        name: "TransactionCanceledException", CancellationReasons: [{ Code: "ConditionalCheckFailed" }],
+      });
+      return {};
+    }
+    throw new Error(`Unexpected command ${command.constructor.name}`);
+  });
+  for (const partial of [true, false]) {
+    reservation = undefined;
+    currentRows = partial ? [{ ...m, updatedAt: rows[0].updatedAt }, undefined, undefined]
+      : [undefined, undefined, undefined];
+    assert.equal(await state.beginMappingRetirement(m, { kind: "completed", completedAt }), undefined,
+      "historical marker alone cannot override a newer baseline");
+    const token = await state.beginMappingRetirement(m, { kind: "completed", completedAt, freshTerminal: true });
+    assert.equal(typeof token, "string");
+    const checks = transactions.at(-1);
+    assert.equal(checks.find(x => x.ConditionCheck?.Key.pk.startsWith("BASELINE#"))
+      .ConditionCheck.ExpressionAttributeValues[":baselineVersion"], baseline.updatedAt);
+    const before = transactions.length;
+    persistedBaseline = { ...baseline, baseline: { changed: true } };
+    assert.equal(await state.retireVerifiedCompletedStandaloneMapping(m, completedAt, undefined, token, true), false,
+      "baseline contents changing without a new timestamp still invalidates the reservation");
+    assert.equal(transactions.length, before);
+    persistedBaseline = baseline;
+    assert.equal(await state.retireVerifiedCompletedStandaloneMapping(m, completedAt, undefined, token), false,
+      "the caller must explicitly confirm fresh terminal evidence");
+    conflict = true;
+    assert.equal(await state.retireVerifiedCompletedStandaloneMapping(m, completedAt, undefined, token, true), false);
+    conflict = false;
+    assert.equal(await state.retireVerifiedCompletedStandaloneMapping(m, completedAt, undefined, token, true), true);
+    const final = transactions.at(-1);
+    assert.ok(final.some(x => x.ConditionCheck?.Key.pk.startsWith("MAPPING_RETIREMENT#")),
+      "the fence remains through provider project-comment removal");
+    assert.ok(!final.some(x => x.Delete?.Key.pk.startsWith("MAPPING_RETIREMENT#")));
+    const mapDeletes = final.filter(x => x.Delete?.Key.sk === "MAP");
+    assert.equal(mapDeletes.length, 3);
+    assert.equal(mapDeletes.filter(x => x.Delete.ConditionExpression === "attribute_not_exists(pk)").length, partial ? 2 : 3);
+    const baselineDelete = final.find(x => x.Delete?.Key.pk.startsWith("BASELINE#")).Delete;
+    assert.match(baselineDelete.ConditionExpression, /#baseline = :baseline/);
+    assert.deepEqual(baselineDelete.ExpressionAttributeValues[":baseline"], baseline.baseline);
+  }
+  currentRows = [{ ...m, taskId: "another-owner", updatedAt: rows[0].updatedAt }, undefined, undefined];
+  assert.equal(await state.beginMappingRetirement(m, { kind: "completed", completedAt, freshTerminal: true }), undefined);
+});
