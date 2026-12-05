@@ -592,7 +592,12 @@ export class ReviewStore {
    */
   async resolveVerifiedDeletedCase(caseId: string, expected: VerifiedDeletionEvidence): Promise<boolean> {
     const items = await this.planVerifiedDeletion(caseId, expected, Date.now());
-    return items ? this.commitVerifiedDeletion(items) : false;
+    if (!items) return false;
+    if (items.length <= 95) return this.commitVerifiedDeletion(items);
+    // The case remains discoverable until a fresh complete inventory fits the
+    // final atomic transaction. Scrubbed references are durable progress; no
+    // cursor or stale receipt plan is carried between reconciliation runs.
+    return this.scrubVerifiedDeletionReceiptBatch(caseId, expected, items);
   }
 
   /** Plan terminal retirement for the selected persisted case. The caller
@@ -661,7 +666,7 @@ export class ReviewStore {
     this.lastVerifiedDeletionBlocker = undefined;
     const blocked = (reason: string): undefined => { this.lastVerifiedDeletionBlocker = reason; return undefined; };
     const cleanupProfiles: Profile[] = ["home", "antonio", "work"];
-    const current = await this.getCase(caseId);
+    const current = await this.getCase(caseId) as (ReviewCase & { receiptCleanupFingerprint?: string }) | undefined;
     if (!current || current.profile !== expected.profile || !["open", "dismissed"].includes(current.status)
       || current.operationId || current.result?.startsWith("resolved_deleted")) return blocked("case_status_revision_or_operation_changed");
     if (selected && (current.updatedAt !== selected.updatedAt || current.status !== selected.status
@@ -761,16 +766,25 @@ export class ReviewStore {
         ||!expected.eventIds.includes(row.eventId)||!row.updatedAt)return blocked("stale_mapping_identity_or_revision_changed");
       mappingDeleteKeys.add(keyId);
     }
+    const receiptCleanupFingerprint = reviewHash([caseId, expected.profile,
+      [...new Set(expected.taskIds)].sort(), [...new Set(expected.eventIds)].sort(),
+      [...seriesKeys].sort(), expected.masterId ?? null, expected.activeInstanceId ?? null,
+      expected.masterSeriesId ?? null, current.taskId ?? null, current.eventId ?? null,
+      current.decision ?? null]);
+    if (current.receiptCleanupFingerprint !== undefined && current.receiptCleanupFingerprint !== receiptCleanupFingerprint)
+      return blocked("receipt_cleanup_identity_changed");
     const now = new Date(preparedAt).toISOString();
     const resolution = "resolved_deleted: both provider objects verified absent; stale conflict retired";
     const items: ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"] = [
       { Update: { TableName: reviewTable(), Key: key(`REVIEW_CASE#${caseId}`),
-        UpdateExpression: "SET #status = :resolved, #result = :result, #title = :title, #reason = :reason, updatedAt = :now, expiresAt = :expiry REMOVE decision, taskId, eventId, sourceAuditKey, lookupPk, lookupSk, conflictKey, reconciliationGeneration, progressCheckpoint, coalescedInto",
-        ConditionExpression: "#status = :old AND updatedAt = :version AND attribute_not_exists(operationId)",
+        UpdateExpression: "SET #status = :resolved, #result = :result, #title = :title, #reason = :reason, updatedAt = :now, expiresAt = :expiry REMOVE decision, taskId, eventId, sourceAuditKey, lookupPk, lookupSk, conflictKey, reconciliationGeneration, progressCheckpoint, coalescedInto, receiptCleanupFingerprint",
+        ConditionExpression: "#status = :old AND updatedAt = :version AND attribute_not_exists(operationId)"
+          + (current.receiptCleanupFingerprint === undefined ? " AND attribute_not_exists(receiptCleanupFingerprint)" : " AND receiptCleanupFingerprint = :receiptCleanupFingerprint"),
         ExpressionAttributeNames: { "#status": "status", "#result": "result", "#title": "title", "#reason": "reason" },
         ExpressionAttributeValues: { ":resolved": "resolved", ":result": resolution, ":title": "Verified deletion", ":reason": "verified_deletion",
           ":now": now, ":old": current.status, ":version": current.updatedAt,
-          ":expiry": Math.floor(preparedAt / 1000) + 30 * 86400 },
+          ":expiry": Math.floor(preparedAt / 1000) + 30 * 86400,
+          ...(current.receiptCleanupFingerprint === undefined ? {} : {":receiptCleanupFingerprint":current.receiptCleanupFingerprint}) },
       } },
     ];
     if (manual) items.push({ Update: { TableName: reviewTable(), Key: key(`MANUAL#${caseId}`),
@@ -948,6 +962,7 @@ export class ReviewStore {
     // Enumerate them strongly and scrub only exact verified-deleted IDs while
     // retaining receipt identity, expiry, idempotency data, and unrelated refs.
     let receiptCursor:Record<string,unknown>|undefined,receiptPages=0,receiptRows=0;
+    const receiptItems: VerifiedDeletionTransaction = [];
     const targetTaskIds=new Set(expected.taskIds),targetEventIds=new Set(expected.eventIds),targetSeriesIds=new Set(seriesKeys);
     do{
       const page=await this.db.send(new ScanCommand({TableName:reviewTable(),ConsistentRead:true,Limit:1000,
@@ -980,7 +995,9 @@ export class ReviewStore {
           ":expiresAt":row.expiresAt,":taskCount":Array.isArray(tasks)?tasks.length:0,":eventCount":Array.isArray(events)?events.length:0,
           ":newTasks":nextRefs.taskIds??[],":newEvents":nextRefs.eventIds??[]};
         const conditions=["#profile = :profile","#kind = :kind","completedAt = :completedAt","expiresAt = :expiresAt",
-          "size(#refs.#tasks) = :taskCount","size(#refs.#events) = :eventCount"];
+          "size(#refs.#tasks) = :taskCount","size(#refs.#events) = :eventCount",
+          "#refs = :observedRefs"];
+        values[":observedRefs"] = refs;
         const expressions=["#refs.#tasks = :newTasks","#refs.#events = :newEvents"];
         for(const[id,index]of (tasks as string[]).map((id,index)=>[id,index] as const))if(targetTaskIds.has(id)){
           const token=`:receiptTask${index}`;conditions.push(`contains(#refs.#tasks, ${token})`);values[token]=id;
@@ -995,10 +1012,12 @@ export class ReviewStore {
             const token=`:receiptSeries${index}`;conditions.push(`contains(#refs.#series, ${token})`);values[token]=id;
           }
         }
-        items.push({Update:{TableName:reviewTable(),Key:{pk:row.pk,sk:"COMPLETED"},
+        // Keep memory and transaction planning bounded, but still validate
+        // every page including foreign or malformed claims beyond this batch.
+        if (receiptItems.length < 96) receiptItems.push({Update:{TableName:reviewTable(),Key:{pk:row.pk,sk:"COMPLETED"},
           UpdateExpression:`SET ${expressions.join(", ")}`,
           ConditionExpression:conditions.join(" AND "),ExpressionAttributeNames:names,ExpressionAttributeValues:values}});
-        if(items.length>95)return blocked("transaction_item_limit_exceeded");
+        if(selected && items.length+receiptItems.length>95)return blocked("transaction_item_limit_exceeded");
       }
       receiptCursor=page.LastEvaluatedKey as Record<string,unknown>|undefined;
     }while(receiptCursor);
@@ -1180,8 +1199,81 @@ export class ReviewStore {
         ExpressionAttributeValues: { ":no": false },
       } });
     }
-    if (items.length > 95) return blocked("transaction_item_limit_exceeded");
-    return items;
+    if (items.length > 95 || selected && items.length+receiptItems.length>95)
+      return blocked("transaction_item_limit_exceeded");
+    if (!selected && items.length+receiptItems.length>95) {
+      // A batch must use the same case identity and all terminal transaction
+      // preconditions. Pass its fingerprint without placing it in a write
+      // expression until the actual receipt-only transaction is constructed.
+      return [...items, ...receiptItems];
+    }
+    return [...items, ...receiptItems];
+  }
+
+  private async scrubVerifiedDeletionReceiptBatch(caseId:string, expected:VerifiedDeletionEvidence,
+    items:VerifiedDeletionTransaction):Promise<boolean> {
+    const blocked=(reason:string):false=>{this.lastVerifiedDeletionBlocker=reason;return false;};
+    const receipts=items.filter(op=>op.Update?.Key.pk?.startsWith("DELIVERY#") && op.Update.Key.sk==="COMPLETED");
+    const rest=items.filter(op=>!receipts.includes(op));
+    const root=rest.find(op=>op.Update?.Key.pk===`REVIEW_CASE#${caseId}`)?.Update;
+    if(!root || !receipts.length)return blocked("transaction_item_limit_exceeded");
+    const current=await this.getCase(caseId) as (ReviewCase & {receiptCleanupFingerprint?:string})|undefined;
+    if(!current || current.updatedAt!==root.ExpressionAttributeValues?.[":version"]
+      || current.status!==root.ExpressionAttributeValues?.[":old"] || current.operationId)
+      return blocked("case_revision_or_status_changed_retry_required");
+    const seriesKeys=[...new Set(expected.seriesKeys||[...expected.taskIds,...expected.eventIds])];
+    const fingerprint=reviewHash([caseId, expected.profile, [...new Set(expected.taskIds)].sort(),
+      [...new Set(expected.eventIds)].sort(), [...seriesKeys].sort(), expected.masterId??null,
+      expected.activeInstanceId??null, expected.masterSeriesId??null, current.taskId??null,
+      current.eventId??null,current.decision??null]);
+    if(current.receiptCleanupFingerprint!==undefined && current.receiptCleanupFingerprint!==fingerprint)
+      return blocked("receipt_cleanup_identity_changed");
+    // Use all final-state guards without applying any terminal mutations.
+    // The one intentionally unconditional delete is a case-scoped recheck
+    // pointer; verify its absence or exact ownership instead.
+    const guards:VerifiedDeletionTransaction=[];
+    for(const item of rest){
+      if(item.Update===root){
+        guards.push({Update:{TableName:root.TableName,Key:root.Key,
+          UpdateExpression:"SET receiptCleanupFingerprint = :fingerprint",
+          ConditionExpression:root.ConditionExpression,
+          ExpressionAttributeNames:{"#status":"status"},
+          ExpressionAttributeValues:{":old":root.ExpressionAttributeValues![":old"],
+            ":version":root.ExpressionAttributeValues![":version"],":fingerprint":fingerprint,
+            ...(root.ExpressionAttributeValues![":receiptCleanupFingerprint"]===undefined?{}:
+              {":receiptCleanupFingerprint":root.ExpressionAttributeValues![":receiptCleanupFingerprint"]})}}});
+        continue;
+      }
+      if(item.ConditionCheck){guards.push(item);continue;}
+      const op=item.Update||item.Delete;
+      if(!op)return blocked("receipt_cleanup_guard_unavailable");
+      if(!op.ConditionExpression){
+        if(!item.Delete || !op.Key.pk?.startsWith("DELETION_REVIEW#")||op.Key.sk!==`CASE#${caseId}`)
+          return blocked("receipt_cleanup_guard_unavailable");
+        guards.push({ConditionCheck:{TableName:op.TableName,Key:op.Key,
+          ConditionExpression:"attribute_not_exists(pk) OR caseId = :caseId",
+          ExpressionAttributeValues:{":caseId":caseId}}});
+      }else guards.push({ConditionCheck:{TableName:op.TableName,Key:op.Key,
+        ConditionExpression:op.ConditionExpression,ExpressionAttributeNames:op.ExpressionAttributeNames,
+        ExpressionAttributeValues:op.ExpressionAttributeValues}});
+    }
+    // The manual decision must not appear between preflight and batching.
+    if(!rest.some(op=>(op.Update?.Key||op.Delete?.Key||op.ConditionCheck?.Key)?.pk===`MANUAL#${caseId}`))
+      guards.push({ConditionCheck:{TableName:reviewTable(),Key:key(`MANUAL#${caseId}`),
+        ConditionExpression:"attribute_not_exists(pk)"}});
+    if(process.env.ERASURE_PROTOCOL_VERSION==="1")guards.push({ConditionCheck:{
+      TableName:reviewTable(),Key:{pk:`ERASURE#${expected.profile}`,sk:"FENCE"},
+      ConditionExpression:"attribute_not_exists(pk)"}});
+    const capacity=Math.min(50,95-guards.length);
+    if(capacity<=0)return blocked("receipt_cleanup_guard_capacity_exhausted");
+    const unique=new Set<string>();
+    for(const op of [...guards,...receipts.slice(0,capacity)]){
+      const k=op.Update?.Key||op.ConditionCheck?.Key;
+      if(!k||unique.has(`${k.pk}|${k.sk}`))return blocked("receipt_cleanup_duplicate_transaction_key");
+      unique.add(`${k.pk}|${k.sk}`);
+    }
+    if(!await this.commitVerifiedDeletion([...guards,...receipts.slice(0,capacity)]))return false;
+    return blocked("delivery_receipt_cleanup_in_progress");
   }
 
   private async commitVerifiedDeletion(items: VerifiedDeletionTransaction): Promise<boolean> {
@@ -1201,6 +1293,7 @@ export class ReviewStore {
           :pk.startsWith("SYNC_CONTROL#")?"repair_or_exclusion_guard_changed"
           :pk.startsWith("ERASURE#")?"fence_or_scoped_admission_changed"
           :pk.startsWith("HISTORICAL_CLEANUP#")?"historical_cleanup_checkpoint_changed"
+          :pk.startsWith("DELIVERY#")?"delivery_receipt_identity_changed"
           :pk.startsWith("TASK")||pk.startsWith("EVENT")?"live_mapping_or_owner_appeared"
           :"conditional_state_changed";
         this.lastVerifiedDeletionBlocker = `${category}_retry_required`;
@@ -1221,7 +1314,9 @@ export class ReviewStore {
         ConditionExpression: "#status = :open AND updatedAt = :version AND attribute_not_exists(operationId)",
         ExpressionAttributeNames: { "#status": "status", "#result": "result" },
         ExpressionAttributeValues: { ":open": "open", ":version": expectedUpdatedAt,
-          ":message": `deletion_cleanup_deferred: ${blocker}; automatic_retry=not_scheduled; next_action=${blocker.endsWith("_retry_required")?"retry_after_fresh_recheck":"inspect_exact_blocking_state"}`,
+          ":message": blocker==="delivery_receipt_cleanup_in_progress"
+            ? "deletion_cleanup_deferred: delivery_receipt_cleanup_in_progress; next_action=fresh_reconciliation_recheck"
+            : `deletion_cleanup_deferred: ${blocker}; automatic_retry=not_scheduled; next_action=${blocker.endsWith("_retry_required")?"retry_after_fresh_recheck":"inspect_exact_blocking_state"}`,
           ":now": new Date().toISOString() },
       }));
     } catch (error) {
