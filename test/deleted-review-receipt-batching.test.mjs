@@ -12,14 +12,15 @@ const receipt=(i,profile="home")=>({
   identityRefs:{taskIds:["task-dead","task-live"],eventIds:["event-dead","event-live"],
     seriesIds:["event-dead","series-live"],extra:"keep"},
 });
-function fixture(count=121){
+function fixture(count=121,manual){
   let current={id:caseId,profile:"home",status:"open",title:"Conflict",reason:"todoist_unmapped_conflict",
     taskId:"task-dead",eventId:"event-dead",createdAt:"2026-10-25T00:00:00Z",updatedAt:"2026-10-25T00:01:00Z"};
   const rows=Array.from({length:count},(_,i)=>receipt(i));
   let race=false,scans=0;
   const transactions=[];
   const store=new ReviewStore({send:async command=>{
-    if(command instanceof GetCommand)return {Item:command.input.Key.pk===rootPk?structuredClone(current):undefined};
+    if(command instanceof GetCommand)return {Item:command.input.Key.pk===rootPk?structuredClone(current):
+      command.input.Key.pk==="MANUAL#"+caseId?structuredClone(manual):undefined};
     if(command instanceof QueryCommand)return {Items:[]};
     if(command instanceof ScanCommand){
       scans++;
@@ -122,4 +123,20 @@ test("#629 changed case identity and newly arrived receipt claims are rechecked 
   for(let i=0;i<8&&f.current.status!=="resolved";i++)await f.store.resolveVerifiedDeletedCase(caseId,expected);
   assert.equal(f.current.status,"resolved");
   assert.ok(f.rows.every(r=>!r.identityRefs.eventIds.includes("event-dead")));
+});
+
+
+test("#629 partial receipt transaction does not pass unused manual update aliases to DynamoDB",async()=>{
+  const f=fixture(121,{status:"pending",profile:"home",decisionId:caseId,createdAt:"2026-10-25T00:00:00Z"});
+  assert.equal(await f.store.resolveVerifiedDeletedCase(caseId,expected),false);
+  const guard=f.transactions.at(-1).find(x=>x.ConditionCheck?.Key.pk==="MANUAL#"+caseId)?.ConditionCheck;
+  assert.ok(guard);
+  assert.deepEqual(Object.keys(guard.ExpressionAttributeValues).sort(),[":createdAt",":id",":old",":profile"]);
+  assert.deepEqual(guard.ExpressionAttributeNames,{"#status":"status"});
+  for(const op of f.transactions.at(-1)){
+    const check=op.ConditionCheck;if(!check)continue;
+    const tokens=new Set(check.ConditionExpression.match(/[#:]\w+/g)||[]);
+    for(const k of Object.keys(check.ExpressionAttributeNames||{}))assert.ok(tokens.has(k),k);
+    for(const k of Object.keys(check.ExpressionAttributeValues||{}))assert.ok(tokens.has(k),k);
+  }
 });
