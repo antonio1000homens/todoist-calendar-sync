@@ -480,6 +480,35 @@ function semanticallyEqualMappingPayload(left: ProjectMappingCommentPayload, rig
   return JSON.stringify(stableMappingValue(left)) === JSON.stringify(stableMappingValue(right));
 }
 
+/** Version/identity-fenced rewrite shared by both project-comment writers.
+ * Todoist has no conditional comment update; verify immediately before the
+ * update under the worker's existing serialization, without create fallback. */
+export async function updateLegacyMetadataMappingComment(
+  client: ProjectCommentClient, mapping: Mapping, projectId: string,
+  existing: ParsedMappingComment, content: string,
+): Promise<TodoistCommentRecord> {
+  const stableSeries = mapping.seriesId || mapping.masterEventId;
+  // A legacy metadata rewrite must not turn a missing/changed comment into a
+  // new one through an upsert fallback. Revalidate the exact active claim.
+  const fresh = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
+  const related = fresh.parsed.filter(entry => entry.payload.profile === mapping.profile
+    && entry.payload.projectId === projectId && (entry.payload.taskId === mapping.taskId
+      || entry.payload.taskId === existing.payload.taskId
+      || Boolean(stableSeries && (entry.payload.seriesId === stableSeries || entry.payload.masterEventId === stableSeries))));
+  if (related.length !== 1 || related[0].comment.id !== existing.comment.id
+    || related[0].comment.content !== existing.comment.content
+    || fresh.malformed.some(entry => [mapping.taskId, mapping.eventId, stableSeries]
+      .some(id => id && entry.comment.content?.includes(id))))
+    throw new Error("Legacy project mapping changed or is ambiguous before metadata migration");
+  const direct = await client.getComment(existing.comment.id);
+  if (direct.id !== existing.comment.id || direct.project_id !== projectId || direct.task_id
+    || direct.is_deleted || direct.content !== existing.comment.content)
+    throw new Error("Legacy project mapping changed before metadata migration");
+  const comment = await client.updateComment(existing.comment.id, content);
+  if (comment.id !== existing.comment.id) throw new Error("Metadata migration replaced project mapping identity");
+  return comment;
+}
+
 export async function upsertProjectMappingComment(
   client: ProjectCommentClient,
   mapping: Mapping,
@@ -520,24 +549,7 @@ export async function upsertProjectMappingComment(
   if (!validated || "error" in validated) throw new Error("Invalid project mapping payload before write");
   let comment: TodoistCommentRecord;
   if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)) {
-    // A legacy metadata rewrite must not turn a missing/changed comment into a
-    // new one through an upsert fallback. Revalidate the exact active claim.
-    const fresh = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
-    const related = fresh.parsed.filter(entry => entry.payload.profile === mapping.profile
-      && entry.payload.projectId === projectId && (entry.payload.taskId === mapping.taskId
-        || entry.payload.taskId === existing.payload.taskId
-        || Boolean(stableSeries && (entry.payload.seriesId === stableSeries || entry.payload.masterEventId === stableSeries))));
-    if (related.length !== 1 || related[0].comment.id !== existing.comment.id
-      || related[0].comment.content !== existing.comment.content
-      || fresh.malformed.some(entry => [mapping.taskId, mapping.eventId, stableSeries]
-        .some(id => id && entry.comment.content?.includes(id))))
-      throw new Error("Legacy project mapping changed or is ambiguous before metadata migration");
-    const direct = await client.getComment(existing.comment.id);
-    if (direct.id !== existing.comment.id || direct.project_id !== projectId || direct.task_id
-      || direct.is_deleted || direct.content !== existing.comment.content)
-      throw new Error("Legacy project mapping changed before metadata migration");
-    comment = await client.updateComment(existing.comment.id, content);
-    if (comment.id !== existing.comment.id) throw new Error("Metadata migration replaced project mapping identity");
+    comment = await updateLegacyMetadataMappingComment(client, mapping, projectId, existing, content);
   } else {
     comment = await client.upsertProjectComment(projectId, content, existing?.comment.id);
   }
