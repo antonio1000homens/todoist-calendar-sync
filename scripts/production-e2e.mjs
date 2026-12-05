@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
+import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
 import { StateRepository } from "../dist/repository.js";
@@ -257,7 +258,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         && event.extendedProperties.shared.syncEventId === eventId
         && event.extendedProperties.shared.syncTaskId === taskId
         && mapping?.profile === profile && mapping.eventId === eventId
-        && mapping.calendarId === config.calendarId && mapping.syncedTitle === title
+        && mapping.calendarId === config.calendarId && mirroredMetadataBaseline(mapping)?.title === mirroredMetadataHash("title",title) && mapping.syncedTitle === undefined && mapping.syncedDescription === undefined
         && typeof mapping.syncedDue === "string",
     );
     log("provider_correlation_verified", { profile });
@@ -714,7 +715,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
               && task.due?.string === descriptionTask.due.string
               && sameProviderInstant(task.due?.datetime || task.due?.date, descriptionDue),
             mapping_description: mapping?.taskId === recurringTaskId
-              && mapping?.masterEventId === recurringEventId && mapping?.syncedDescription === newSeriesDescription,
+              && mapping?.masterEventId === recurringEventId && mirroredMetadataBaseline(mapping || {})?.description === mirroredMetadataHash("description",newSeriesDescription) && mapping?.syncedDescription === undefined,
           };
           return Object.values(descriptionChecks).every(Boolean);
         },
@@ -744,7 +745,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       },
       ({ task, mapping }) => task.content === calendarSeriesTitle && task.due?.is_recurring
         && sameProviderInstant(task.due?.datetime || task.due?.date, completedDue)
-        && mapping?.syncedTitle === calendarSeriesTitle,
+        && mirroredMetadataBaseline(mapping || {})?.title === mirroredMetadataHash("title",calendarSeriesTitle) && mapping?.syncedTitle === undefined,
     );
     const writtenSeriesTask = await todoist.updateTaskMetadata(recurringTaskId, {
       content: todoistSeriesTitle,
@@ -782,7 +783,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
             task_due_preserved: sameProviderInstant(task.due?.datetime || task.due?.date, completedDue),
             master_title: master.summary === todoistSeriesTitle,
             master_recurrence: Boolean(master.recurrence?.length),
-            mapping_title: mapping?.syncedTitle === todoistSeriesTitle,
+            mapping_title: mirroredMetadataBaseline(mapping || {})?.title === mirroredMetadataHash("title",todoistSeriesTitle) && mapping?.syncedTitle === undefined,
           };
           return todoistSeriesPropagationState.task_title && todoistSeriesPropagationState.task_recurring
             && todoistSeriesPropagationState.task_due_preserved && todoistSeriesPropagationState.master_title

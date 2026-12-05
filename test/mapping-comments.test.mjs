@@ -18,7 +18,10 @@ import {
   serializeDeletionTombstoneComment,
   serializeMappingComment,
   upsertProjectMappingComment,
+  migrateLegacyMetadataComment,
+  MetadataMigrationDeferred,
 } from "../dist/mapping-comments.js";
+import { mirroredMetadataBaseline, mirroredMetadataHash, mirroredMetadataMatches } from "../dist/provider-sync-baseline.js";
 import { Todoist } from "../dist/providers.js";
 import { Synchronizer } from "../dist/sync.js";
 
@@ -67,8 +70,9 @@ test("provider-native v2 mapping preserves calendar identity and the last-synced
   assert.equal(parsed.payload.schemaVersion,2);
   assert.equal(parsed.payload.calendarId,"calendar-home");
   assert.equal(parsed.payload.baselineVersion,1);
-  assert.equal(parsed.payload.syncedTitle,"Title");
-  assert.equal(parsed.payload.syncedDescription,"Description");
+  assert.equal(parsed.payload.syncedTitle,undefined);
+  assert.equal(parsed.payload.syncedDescription,undefined);
+  assert.deepEqual(parsed.payload.metadataBaseline,mirroredMetadataBaseline({syncedTitle:"Title",syncedDescription:"Description"}));
   assert.equal(parsed.payload.syncedDue,"2026-12-01T10:00:00Z");
   assert.equal(parsed.payload.calendarNativeRecurring,undefined,
     "legacy calendar-native flags are ignored; native shape is derived from provider IDs");
@@ -79,7 +83,7 @@ test("provider-native v2 mapping preserves calendar identity and the last-synced
   const expectedMapping = mapping({calendarId:"calendar-home",
     todoistPhaseBVersion:1,calendarProgressVersion:1,
     completedThroughOriginalStart:"2026-11-25T09:00:00Z",
-    projectCommentId:"v2",syncedTitle:"Title",syncedDescription:"Description",syncedDue:"2026-12-01T10:00:00Z"});
+    projectCommentId:"v2",metadataBaseline:mirroredMetadataBaseline({syncedTitle:"Title",syncedDescription:"Description"}),syncedDue:"2026-12-01T10:00:00Z"});
   delete expectedMapping.recurrenceOwner;
   assert.deepEqual(mappingFromProjectMappingComment(parsed),expectedMapping);
   const emptyBaseline=parseMappingComment({id:"empty-baseline",content:serializeMappingComment(mapping({
@@ -535,4 +539,142 @@ test("Todoist project mapping miss never requests task comments", async (t) => {
   };
   assert.equal(await new Todoist(token).findComment("task-1","event-1"),undefined);
   assert.equal(requests.length,1);
+});
+
+
+test("raw metadata is never serialized, while legacy v1/v2 comments remain readable", () => {
+  const title="Synthetic title — Ω", description="First line\nsecond line  \n\n第三行";
+  const raw=mapping({syncedTitle:title,syncedDescription:description,syncedDue:"2026-12-01"});
+  for(const schemaVersion of [1,2]){
+    const legacy={id:"legacy",project_id:"project-home",content:
+      `todoist-calendar-sync:mapping:v${schemaVersion}\n${JSON.stringify({...raw,schemaVersion})}`};
+    const parsed=parseMappingComment(legacy);
+    assert.ok(parsed&&!('error' in parsed));
+    assert.equal(parsed.payload.syncedDescription,description);
+    const encoded=serializeMappingComment(mappingFromProjectMappingComment(parsed),"project-home");
+    assert.ok(!encoded.includes(title)&&!encoded.includes("First line")&&!encoded.includes("第三行"));
+    const hashed=parseMappingComment({id:"legacy",content:encoded});
+    assert.ok(hashed&&!('error' in hashed));
+    assert.equal(hashed.payload.syncedTitle,undefined);
+    assert.equal(hashed.payload.syncedDescription,undefined);
+    assert.ok(mirroredMetadataMatches(mappingFromProjectMappingComment(hashed),title,description));
+    assert.notEqual(hashed.payload.metadataBaseline.description,mirroredMetadataHash("description",description.replace(/\n/g," ")));
+    assert.equal(hashed.payload.mappingRevision,raw.mappingRevision);
+  }
+});
+
+test("legacy metadata-only rewrite uses exact comment readback, never upsert fallback; second pass is a no-op",async()=>{
+  const raw=mapping({syncedTitle:"Synthetic old title",syncedDescription:"Synthetic notes"});
+  const original={id:"legacy",project_id:"project-home",content:
+    `todoist-calendar-sync:mapping:v2\n${JSON.stringify({...raw,schemaVersion:2})}`};
+  let stored=structuredClone(original),writes=0,changed=false;
+  const client={
+    async listProjectComments(){return [structuredClone(stored)];},
+    async getComment(){return {...stored,...(changed?{content:stored.content+" "}:{})};},
+    async upsertProjectComment(){throw Error("unexpected fallback");},
+    async updateComment(id,content){assert.equal(id,stored.id);writes++;stored={...stored,content};return stored;},
+    async deleteComment(){throw Error("unexpected deletion");},
+  };
+  const old=mappingFromProjectMappingComment(parseMappingComment(original));
+  changed=true;
+  await assert.rejects(upsertProjectMappingComment(client,old,"project-home"),/changed before metadata migration/);
+  assert.equal(writes,0);
+  changed=false;
+  const migrated=await upsertProjectMappingComment(client,old,"project-home");
+  assert.equal(migrated.mappingRevision,4);
+  assert.equal(migrated.projectCommentId,"legacy");
+  assert.equal(migrated.syncedDescription,undefined);
+  assert.ok(mirroredMetadataMatches(migrated,raw.syncedTitle,raw.syncedDescription));
+  const repeated=await upsertProjectMappingComment(client,migrated,"project-home");
+  assert.equal(repeated.mappingRevision,4);
+  assert.equal(writes,1);
+});
+
+
+function legacyMigrationFixture(overrides={}) {
+  const raw=mapping({syncedTitle:"Synthetic title",syncedDescription:"Synthetic\nnotes",syncedDue:"2026-12-01",...overrides});
+  const make=(id,payload)=>({id,project_id:"project-home",content:
+    `todoist-calendar-sync:mapping:v2\n${JSON.stringify({...payload,schemaVersion:2})}`});
+  const original=make("legacy",raw);
+  const observed=mappingFromProjectMappingComment(parseMappingComment(original));
+  const records=new Map([[original.id,original]]);
+  let writes=0,reads=0,afterWrite,inventoryHook;
+  const deleted=[];
+  const client={
+    async listProjectComments(){reads++;inventoryHook?.(reads);return [...records.values()].map(x=>structuredClone(x));},
+    async getComment(id){const value=records.get(id);if(!value)throw Object.assign(Error("missing"),{status:404});return structuredClone(value);},
+    async upsertProjectComment(){throw Error("unexpected fallback");},
+    async updateComment(id,content){writes++;records.set(id,{...records.get(id),content});afterWrite?.();return {id};},
+    async deleteComment(id){deleted.push(id);records.delete(id);},
+  };
+  return {raw,observed,records,client,make,deleted,get writes(){return writes;},
+    onInventory(fn){inventoryHook=fn;},onWrite(fn){afterWrite=fn;}};
+}
+
+test("format-only migration preserves prior provider fingerprints and observation timestamp",async()=>{
+  const h="a".repeat(64), k="b".repeat(64);
+  const syncBaseline={version:2,todoist:{content:h,description:k,due:h},calendar:{status:h,summary:k,description:h,start:k},updatedAt:"2026-09-01T00:00:00Z"};
+  const f=legacyMigrationFixture({syncBaseline});
+  const result=await migrateLegacyMetadataComment(f.client,f.observed);
+  assert.deepEqual(result.syncBaseline,syncBaseline);
+  assert.equal(result.updatedAt,f.observed.updatedAt);
+  assert.equal(result.mappingRevision,f.observed.mappingRevision+1);
+  assert.equal(result.completedThroughOriginalStart,f.observed.completedThroughOriginalStart);
+  assert.ok(mirroredMetadataMatches(result,f.raw.syncedTitle,f.raw.syncedDescription));
+  assert.equal(f.writes,1);
+  assert.deepEqual(f.deleted,[]);
+});
+
+test("migration rejects competing claims across all event identity fields and stale observed revisions",async()=>{
+  for(const field of ["eventId","masterEventId","activeInstanceId","seriesId"]){
+    const f=legacyMigrationFixture();
+    f.onInventory(n=>{if(n===2)f.records.set("foreign",f.make("foreign",{
+      ...mapping(),taskId:"foreign-task",eventId:"foreign-event",seriesId:undefined,masterEventId:undefined,activeInstanceId:undefined,
+      [field]:f.raw[field],
+    }));});
+    await assert.rejects(migrateLegacyMetadataComment(f.client,f.observed),MetadataMigrationDeferred);
+    assert.equal(f.writes,0);
+  }
+  const stale=legacyMigrationFixture();
+  stale.records.set("legacy",stale.make("legacy",{...stale.raw,mappingRevision:4}));
+  await assert.rejects(migrateLegacyMetadataComment(stale.client,stale.observed),MetadataMigrationDeferred);
+  await assert.rejects(upsertProjectMappingComment(stale.client,stale.observed,"project-home"),MetadataMigrationDeferred);
+  assert.equal(stale.writes,0);
+});
+
+test("ordinary legacy update can retire an observed older duplicate but pure migration cannot",async()=>{
+  const f=legacyMigrationFixture();
+  f.records.set("older",f.make("older",{...f.raw,eventId:"old-event",mappingRevision:2}));
+  await assert.rejects(migrateLegacyMetadataComment(f.client,f.observed),MetadataMigrationDeferred);
+  assert.equal(f.writes,0);
+  const updated=await upsertProjectMappingComment(f.client,{...f.observed,syncedTitle:"New title"},"project-home");
+  assert.equal(updated.projectCommentId,"legacy");
+  assert.equal(f.writes,1);
+  assert.deepEqual(f.deleted,["older"]);
+  assert.ok(mirroredMetadataMatches(updated,"New title",f.raw.syncedDescription));
+});
+
+test("migration detects a concurrent overwrite at exact readback and never reports success",async()=>{
+  const f=legacyMigrationFixture();
+  f.onWrite(()=>f.records.set("legacy",f.make("legacy",{...f.raw,mappingRevision:5})));
+  await assert.rejects(migrateLegacyMetadataComment(f.client,f.observed),/failed exact provider readback/);
+  assert.deepEqual(f.deleted,[]);
+});
+
+test("optional migration honours mutation and repair controls and defers pre-write ambiguity",async()=>{
+  const f=legacyMigrationFixture();
+  let allowed=false,blocked=false;
+  const audits=[];
+  const state={async mutationAllowed(){return allowed;},async syncBlocked(_p,ids){assert.equal(ids.taskId,f.observed.taskId);return blocked;},
+    async audit(_p,action){audits.push(action);}};
+  const sync=new Synchronizer(state,undefined,async()=>({todoist:f.client,calendar:{}}));
+  assert.equal(await sync.migrateLegacyMappingMetadata(f.observed,f.client),undefined);
+  allowed=true;blocked=true;
+  assert.equal(await sync.migrateLegacyMappingMetadata(f.observed,f.client),undefined);
+  assert.equal(f.writes,0);
+  blocked=false;
+  f.records.set("legacy",f.make("legacy",{...f.raw,mappingRevision:4}));
+  assert.equal(await sync.migrateLegacyMappingMetadata(f.observed,f.client),undefined);
+  assert.deepEqual(audits,["project_mapping_metadata_migration_deferred"]);
+  assert.equal(f.writes,0);
 });

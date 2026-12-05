@@ -252,9 +252,11 @@ export interface Mapping {
   calendarProgressVersion?: 1;
   /** Monotonic immutable `originalStart` of the latest logically completed Calendar-owned occurrence. */
   completedThroughOriginalStart?: string;
-  /** Last successfully mirrored metadata. Used to distinguish user edits from sync echoes. */
+  /** Legacy raw baseline, read for compatibility; never persisted in new project comments. */
   syncedTitle?: string;
   syncedDescription?: string;
+  /** Fingerprints of the last mirrored title and description (master metadata for a series). */
+  metadataBaseline?: MirroredMetadataBaseline;
   syncedDue?: string;
   /** Last mutually observed provider state, stored beside the provider correlation. */
   syncBaseline?: ProviderSyncBaseline;
@@ -263,6 +265,15 @@ export interface Mapping {
   /** Versioned marker for a verified Todoist-owned native Phase B Calendar master. */
   todoistPhaseBVersion?: 1;
   updatedAt: string;
+}
+
+/** A shared-field baseline is distinct from the two provider snapshots:
+ * an outstanding occurrence can advance while a metadata edit is pending.
+ * The description fingerprint preserves significant line breaks. */
+export interface MirroredMetadataBaseline {
+  version: 1;
+  title?: string;
+  description?: string;
 }
 
 export interface ProviderSyncBaseline {
@@ -304,9 +315,11 @@ export interface RecurrenceLink {
   calendarProgressVersion?: 1;
   /** Monotonic immutable `originalStart` of the latest logically completed Calendar-owned occurrence. */
   completedThroughOriginalStart?: string;
-  /** Last successfully mirrored metadata. Used to distinguish user edits from sync echoes. */
+  /** Legacy raw baseline, read for compatibility; never persisted in new project comments. */
   syncedTitle?: string;
   syncedDescription?: string;
+  /** Fingerprints of the last mirrored title and description (master metadata for a series). */
+  metadataBaseline?: MirroredMetadataBaseline;
   /** True when the Calendar-owned mirror is one native recurring Todoist task. */
   calendarNativeRecurring?: boolean;
   taskId: string;

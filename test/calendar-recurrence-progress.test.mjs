@@ -101,7 +101,7 @@ class FakeState {
     this.storeMapping(mapping);
     this.links = this.links.filter(item => !(item.profile === link.profile && item.seriesId === link.seriesId));
     this.links.push({ ...structuredClone(link), syncedTitle: mapping.syncedTitle,
-      syncedDescription: mapping.syncedDescription, updatedAt: mapping.updatedAt });
+      syncedDescription: mapping.syncedDescription, metadataBaseline: mapping.metadataBaseline, updatedAt: mapping.updatedAt });
     return true;
   }
   async advanceCalendarSeriesMapping({ previous, mapping, link }) {
@@ -166,7 +166,7 @@ function fakeClients(state, instances, link, masterDelta, recurrenceString, proj
       calendarProgressVersion: mapping.calendarProgressVersion,
       completedThroughOriginalStart: mapping.completedThroughOriginalStart,
       calendarNativeRecurring: mapping.calendarNativeRecurring,
-      syncedTitle: mapping.syncedTitle, syncedDescription: mapping.syncedDescription,
+      syncedTitle: mapping.syncedTitle, syncedDescription: mapping.syncedDescription, metadataBaseline: mapping.metadataBaseline,
       taskId: mapping.taskId, eventId: mapping.eventId, updatedAt: mapping.updatedAt,
     };
     state.putRecurrenceLink(link);

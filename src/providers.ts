@@ -1,7 +1,7 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileForTodoistProject, profiles, todoistProjectForToken } from "./config.js";
-import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
+import { buildProjectMappingIndex, findProjectMappingComment, mappingFromProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, updateLegacyMetadataMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
 import { CalendarCorrelationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import type { CalendarEvent, GoogleCredentials, Mapping, Profile, TodoistTask } from "./types.js";
@@ -1801,7 +1801,7 @@ export class Todoist {
    * Compatibility surface used by existing synchronizer paths. Despite the
    * historical name this writes only project comments.
    */
-  async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string): Promise<{ id: string }> {
+  async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string, observedMapping?: Mapping): Promise<{ id: string }> {
     const projectId = todoistProjectForToken(this.token);
     const profile = profileForTodoistProject(projectId);
     if (!projectId || !profile) throw new Error("Todoist mapping project is not configured for this token");
@@ -1825,6 +1825,11 @@ export class Todoist {
       }
       existing = oldCandidates[0];
     }
+    if (observedMapping?.projectCommentId && observedMapping.mappingRevision !== undefined
+      && (observedMapping.syncedTitle !== undefined || observedMapping.syncedDescription !== undefined)
+      && (!existing || existing.comment.id !== observedMapping.projectCommentId
+        || existing.payload.mappingRevision !== observedMapping.mappingRevision))
+      throw new Error("Observed project mapping revision or identity changed before metadata migration");
     const revision = Math.max(0, existing?.payload.mappingRevision || 0) + 1;
     const baseMapping: Mapping = {
       ...(mappingDetails || {}),
@@ -1840,9 +1845,13 @@ export class Todoist {
     const serialized = serializeMappingComment(mapping, projectId, calendarUrl, revision);
     // A failed migration must not fall back to creating a second mapping
     // comment; that would leave conflicting old/new task identities.
-    const projectComment = migrateFromEventId && existing?.payload.eventId === migrateFromEventId
-      ? await this.updateComment(existing.comment.id, serialized)
-      : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
+    const projectComment = existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)
+      ? await updateLegacyMetadataMappingComment(this, mapping, projectId, existing, serialized,
+        { observed: observedMapping ? { ...observedMapping, projectId } : mappingDetails?.projectCommentId
+          ? { ...mappingDetails, projectId } : mappingDetails ? { ...mappingDetails, projectId } : mappingFromProjectMappingComment(existing), initialIndex: index })
+      : migrateFromEventId && existing?.payload.eventId === migrateFromEventId
+        ? await this.updateComment(existing.comment.id, serialized)
+        : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
     return { id: projectComment.id };
   }
 

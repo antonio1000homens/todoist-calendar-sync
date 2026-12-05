@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mirroredMetadataBaseline } from "../dist/provider-sync-baseline.js";
 import { calendarEventHasElapsed, ignorableElapsedStandaloneCalendarEvent, canRecreateCalendarProjection, calendarDeltaIsStaleAgainstTodoist, compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasConflictingCalendarCandidate, hasCanonicalState, matchingTask, Synchronizer, toCalendarEvent, toTodoistTask, todoistCalendarLifecycle } from "../dist/sync.js";
 import { Todoist, todoistTaskPayload } from "../dist/providers.js";
 import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
@@ -255,8 +256,8 @@ test("mapping persistence writes provider correlation and a minimal shared-field
   const serialized=comments[0].content;
   assert.match(serialized,/"schemaVersion":2/);
   assert.match(serialized,/"baselineVersion":1/);
-  assert.match(serialized,/"syncedTitle":"Exact title"/);
-  assert.match(serialized,/"syncedDescription":"Exact details"/);
+  assert.doesNotMatch(serialized,/Exact title|Exact details|"syncedTitle"|"syncedDescription"/);
+  assert.deepEqual(JSON.parse(serialized.split("\n")[1]).metadataBaseline,mirroredMetadataBaseline({syncedTitle:"Exact title",syncedDescription:"Exact details"}));
   assert.match(serialized,/"syncedDue":"2099-05-08T09:00:00Z"/);
   assert.equal(JSON.parse(serialized.split("\n")[1]).calendarId,profiles.home.calendarId);
 });
@@ -1417,4 +1418,24 @@ test("completed Calendar item boundary permits replay after later cooldown witho
   });
   assert.equal(cursor,"old");
   assert.equal(writes,1);
+});
+
+
+test("hash-only standalone baseline preserves delayed Calendar delta protection",()=>{
+  const baseline={metadataBaseline:mirroredMetadataBaseline({syncedTitle:"Original",syncedDescription:"first\nsecond"}),syncedDue:"2026-11-30T10:00:00Z"};
+  const event={summary:"Original",description:"first\nsecond",start:{dateTime:baseline.syncedDue}};
+  const task={content:"Original",description:"first second",due:{datetime:baseline.syncedDue}};
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,event,task),true);
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,{...event,description:"Calendar edit"},task),false);
+});
+
+
+test("title-only legacy hash baseline retains stale delta protection for empty descriptions",()=>{
+  const legacy={syncedTitle:"Original",syncedDue:"2026-11-30T10:00:00Z"};
+  const hashed={metadataBaseline:mirroredMetadataBaseline(legacy),syncedDue:legacy.syncedDue};
+  const event={summary:"Original",start:{dateTime:legacy.syncedDue}};
+  const task={content:"New Todoist title",description:"New notes",due:{datetime:legacy.syncedDue}};
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(legacy,event,task),true);
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(hashed,event,task),true);
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(hashed,{...event,description:"Calendar edit"},task),false);
 });

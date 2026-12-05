@@ -17,7 +17,7 @@ import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCa
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask } from "./cancelled-mapping-recovery-policy.js";
 import { logEvent } from "./observability.js";
-import { providerSyncBaseline } from "./provider-sync-baseline.js";
+import { hasLegacyRawMetadata, mirroredMetadataMatches, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { historicalOccurrenceCompletionIdentityFailure } from "./historical-occurrence-completion.js";
 import { COMPLETED_TASK_GRACE_MS, terminalCompletionDecision } from "./completed-history-policy.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, ProviderSyncBaseline, ReconciliationContinuation,
@@ -1721,7 +1721,7 @@ export class SnapshotReconciler {
       ||mapping.recurrenceId||mapping.recurrenceOwner||mapping.originalStart||mapping.activeEffectiveStart
       ||mapping.calendarProgressVersion||mapping.completedThroughOriginalStart||mapping.calendarNativeRecurring
       ||mapping.todoistPhaseBVersion||mapping.syncBaseline||mapping.syncedTitle!==undefined
-      ||mapping.syncedDescription!==undefined||mapping.syncedDue!==undefined)return undefined;
+      ||mapping.syncedDescription!==undefined||mapping.metadataBaseline||mapping.syncedDue!==undefined)return undefined;
     const state=this.state as unknown as StateRepository;
     if(typeof state.recordOrphanRetirementCandidate!=="function"||typeof state.getOrphanRetirementCandidate!=="function"
       ||typeof state.retireConfirmedOrphanStandaloneMapping!=="function"||typeof state.beginMappingRetirement!=="function")return undefined;
@@ -2545,7 +2545,16 @@ export class SnapshotReconciler {
     const todoistChanged = todoistChangedFields.length > 0;
     const calendarChanged = calendarChangedFields.length > 0;
 
-    if (!todoistChanged && !calendarChanged) return "noop";
+    if (!todoistChanged && !calendarChanged) {
+      if (hasLegacyRawMetadata(mapping) && task && event?.status === "confirmed"
+        && hasCanonicalState(event, task) && mirroredMetadataMatches(mapping, event.summary, event.description)) {
+        // Only migrate an already-converged, exact legacy pair. A divergent
+        // snapshot must go through ordinary edit/authority handling.
+        await new Synchronizer(this.state, undefined, async () => clients)
+          .migrateLegacyMappingMetadata(mapping, clients.todoist);
+      }
+      return "noop";
+    }
 
     if (todoistChanged && calendarChanged) {
       if (!task && (!event || event.status === "cancelled")) {

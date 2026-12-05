@@ -24,7 +24,7 @@ import {
   resolveCalendarTimeZone,
 } from "./calendar-owned-todoist-recurrence.js";
 import { normalizedDescription, normalizedText } from "./security.js";
-import { providerRecurrenceChanges, providerSyncBaseline } from "./provider-sync-baseline.js";
+import { hasLegacyRawMetadata, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
@@ -912,12 +912,15 @@ export async function reconcileUnmappedCalendar(
           activeEffectiveStart: active.start?.dateTime || active.start?.date || originalStart(active),
           calendarProgressVersion: 1, updatedAt: new Date().toISOString(),
         };
-        if (existingMapping.syncedTitle !== baseline.syncedTitle
-          || existingMapping.syncedDescription !== baseline.syncedDescription
+        if (!mirroredMetadataMatches(existingMapping, metadata.summary, metadata.description)
           || existingMapping.eventId !== master.id || existingMapping.seriesId !== seriesId
           || existingMapping.masterEventId !== master.id || existingMapping.activeInstanceId !== active.id
           || existingMapping.calendarProgressVersion !== 1 || requiresProviderWrite) {
+          if (await controlsBlockRecovery([master.id, active.id], currentTask.id)) return;
+          if (!await canMutate(master.id, currentTask.id)) return;
           await mappingSync.persistProviderMapping(baseline, pair.todoist);
+        } else if (hasLegacyRawMetadata(existingMapping)) {
+          await mappingSync.migrateLegacyMappingMetadata(existingMapping, pair.todoist);
         }
         summary.skipped += 1;
         return;
