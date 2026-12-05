@@ -1,3 +1,4 @@
+import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GoogleCalendar } from "../dist/providers.js";
@@ -77,6 +78,7 @@ function mappingFromLink(link) {
     activeEffectiveStart: link.activeEffectiveStart,
     ...(link.syncedTitle !== undefined ? { syncedTitle: link.syncedTitle } : {}),
     ...(link.syncedDescription !== undefined ? { syncedDescription: link.syncedDescription } : {}),
+    ...(link.metadataBaseline ? { metadataBaseline: link.metadataBaseline } : {}),
     ...(link.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 } : {}),
     ...(link.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 } : {}),
     ...(link.completedThroughOriginalStart ? { completedThroughOriginalStart: link.completedThroughOriginalStart } : {}),
@@ -146,7 +148,7 @@ class FakeState {
     this.storeMapping(mapping);
     this.links = this.links.filter(item => !(item.profile === link.profile && item.seriesId === link.seriesId));
     this.links.push({ ...structuredClone(link), syncedTitle: mapping.syncedTitle,
-      syncedDescription: mapping.syncedDescription, updatedAt: mapping.updatedAt });
+      syncedDescription: mapping.syncedDescription, metadataBaseline: mapping.metadataBaseline, updatedAt: mapping.updatedAt });
     return true;
   }
   async advanceCalendarSeriesMapping({ previous, mapping, link }) {
@@ -1593,7 +1595,7 @@ test("a stale active exception cannot overwrite newer Calendar series metadata",
   assert.equal(clients.todoistRecurringUpdates.length, 1);
   assert.equal(clients.todoistRecurringUpdates[0].stored.due.date, "2026-09-09");
   assert.equal(clients.todoistRecurringUpdates[0].stored.content, seriesTitle);
-  assert.equal(state.mappingsByTask.get(task.id).syncedTitle, seriesTitle);
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.title, mirroredMetadataHash("title", seriesTitle));
 });
 
 test("a Calendar exception delivery preserves a newer Todoist rename for its webhook", async () => {
@@ -1618,7 +1620,7 @@ test("a Calendar exception delivery preserves a newer Todoist rename for its web
     receivedAt: "2026-09-06T10:00:01Z", headers: {}, body: "" });
 
   assert.equal(clients.todoistRecurringUpdates[0].stored.content, todoistTitle);
-  assert.equal(state.mappingsByTask.get(task.id).syncedTitle, baselineTitle,
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.title, mirroredMetadataHash("title", baselineTitle),
     "keep the old baseline until the Todoist webhook updates the Calendar master");
 
   await sync.process({ id: "todoist-title-edit", kind: "todoist", profile: PROFILE, mode: "aws",
@@ -1629,7 +1631,7 @@ test("a Calendar exception delivery preserves a newer Todoist rename for its web
 
   assert.equal(clients.events.get(MASTER).summary, todoistTitle);
   assert.equal(clients.tasks.get(task.id).content, todoistTitle);
-  assert.equal(state.mappingsByTask.get(task.id).syncedTitle, todoistTitle);
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.title, mirroredMetadataHash("title", todoistTitle));
 });
 
 test("deleting a Todoist-native Calendar master deletes its task and a stale completion cannot recreate it", async () => {
@@ -1895,8 +1897,8 @@ test("genuine Todoist title and description edits PATCH only the Calendar master
   assert.deepEqual(clients.events.get(MASTER).recurrence, ["RRULE:FREQ=WEEKLY;BYDAY=WE"]);
   assert.equal(tasks.get(task.id).due.date, "2026-11-04");
   assert.equal(state.audits.some((entry) => entry.action === "calendar_owned_todoist_date_edit_requires_review"), false);
-  assert.equal(state.mappingsByTask.get(task.id).syncedTitle, "Renamed from Todoist");
-  assert.equal(state.mappingsByTask.get(task.id).syncedDescription, "Updated from Todoist");
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.title, mirroredMetadataHash("title", "Renamed from Todoist"));
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.description, mirroredMetadataHash("description", "Updated from Todoist"));
 });
 
 test("an explicit annual Todoist cadence edit creates a Calendar-owned future successor and preserves history", async (t) => {
@@ -2077,8 +2079,8 @@ test("an explicit annual Todoist cadence edit creates a Calendar-owned future su
   assert.deepEqual(clients.events.get(newMaster.id).recurrence, recurrenceBeforeMetadata);
   assert.equal(clients.events.get(newMaster.id).summary, metadataTask.content);
   assert.equal(clients.events.get(newMaster.id).description, metadataTask.description);
-  assert.equal(state.mappingsByTask.get(task.id).syncedTitle, metadataTask.content);
-  assert.equal(state.mappingsByTask.get(task.id).syncedDescription, metadataTask.description);
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.title, mirroredMetadataHash("title", metadataTask.content));
+  assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.description, mirroredMetadataHash("description", metadataTask.description));
   assert.deepEqual(state.mappingsByTask.get(task.id).syncBaseline,
     providerSyncBaseline(metadataTask, fixtureInstances.find((event) => event.id === "future-annual-2027"),
       clients.events.get(newMaster.id)), "metadata baseline is committed only after Calendar readback");
