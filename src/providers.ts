@@ -1825,6 +1825,11 @@ export class Todoist {
       }
       existing = oldCandidates[0];
     }
+    if (observedMapping?.projectCommentId && observedMapping.mappingRevision !== undefined
+      && (observedMapping.syncedTitle !== undefined || observedMapping.syncedDescription !== undefined)
+      && (!existing || existing.comment.id !== observedMapping.projectCommentId
+        || existing.payload.mappingRevision !== observedMapping.mappingRevision))
+      throw new Error("Observed project mapping revision or identity changed before metadata migration");
     const revision = Math.max(0, existing?.payload.mappingRevision || 0) + 1;
     const baseMapping: Mapping = {
       ...(mappingDetails || {}),
