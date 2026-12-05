@@ -1428,3 +1428,14 @@ test("hash-only standalone baseline preserves delayed Calendar delta protection"
   assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,event,task),true);
   assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,{...event,description:"Calendar edit"},task),false);
 });
+
+
+test("title-only legacy hash baseline retains stale delta protection for empty descriptions",()=>{
+  const legacy={syncedTitle:"Original",syncedDue:"2026-11-30T10:00:00Z"};
+  const hashed={metadataBaseline:mirroredMetadataBaseline(legacy),syncedDue:legacy.syncedDue};
+  const event={summary:"Original",start:{dateTime:legacy.syncedDue}};
+  const task={content:"New Todoist title",description:"New notes",due:{datetime:legacy.syncedDue}};
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(legacy,event,task),true);
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(hashed,event,task),true);
+  assert.equal(calendarDeltaIsStaleAgainstTodoist(hashed,{...event,description:"Calendar edit"},task),false);
+});
