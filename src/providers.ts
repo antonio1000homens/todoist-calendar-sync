@@ -1801,7 +1801,7 @@ export class Todoist {
    * Compatibility surface used by existing synchronizer paths. Despite the
    * historical name this writes only project comments.
    */
-  async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string): Promise<{ id: string }> {
+  async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string, observedMapping?: Mapping): Promise<{ id: string }> {
     const projectId = todoistProjectForToken(this.token);
     const profile = profileForTodoistProject(projectId);
     if (!projectId || !profile) throw new Error("Todoist mapping project is not configured for this token");
@@ -1840,10 +1840,10 @@ export class Todoist {
     const serialized = serializeMappingComment(mapping, projectId, calendarUrl, revision);
     // A failed migration must not fall back to creating a second mapping
     // comment; that would leave conflicting old/new task identities.
-    const projectComment = existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined
-      || mappingDetails?.syncedTitle !== undefined || mappingDetails?.syncedDescription !== undefined)
+    const projectComment = existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)
       ? await updateLegacyMetadataMappingComment(this, mapping, projectId, existing, serialized,
-        { observed: mappingDetails ? { ...mappingDetails, projectId } : mappingFromProjectMappingComment(existing), initialIndex: index })
+        { observed: observedMapping ? { ...observedMapping, projectId } : mappingDetails?.projectCommentId
+          ? { ...mappingDetails, projectId } : mappingDetails ? { ...mappingDetails, projectId } : mappingFromProjectMappingComment(existing), initialIndex: index })
       : migrateFromEventId && existing?.payload.eventId === migrateFromEventId
         ? await this.updateComment(existing.comment.id, serialized)
         : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
