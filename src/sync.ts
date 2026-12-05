@@ -22,7 +22,7 @@ import {
   todoistRecurrenceToRrule,
 } from "./todoist-recurrence.js";
 import { protectUnmappedCompletedHistory } from "./completed-history-policy.js";
-import { providerRecurrenceChanges, providerSyncBaseline, sameTodoistOccurrenceCadence, todoistMatchesCalendarCadence } from "./provider-sync-baseline.js";
+import { hasLegacyRawMetadata, mirroredMetadataBaseline, mirroredMetadataHash, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline, sameTodoistOccurrenceCadence, todoistMatchesCalendarCadence } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFingerprint } from "./cancelled-mapping-recovery-policy.js";
@@ -842,14 +842,20 @@ export function sameCalendarDeltaTaskEvidence(before: TodoistTask, current: Todo
  * last confirmed mirror. The Todoist webhook will write that newer state to
  * Calendar; if it is lost, snapshot reconciliation can still repair the pair. */
 export function calendarDeltaIsStaleAgainstTodoist(mapping: Mapping | undefined, event: CalendarEvent, task: TodoistTask): boolean {
-  if (!mapping || mapping.syncedTitle === undefined || mapping.syncedDue === undefined
+  if (!mapping || mapping.syncedDue === undefined
     || event.recurrence?.length || event.recurringEventId || task.due?.is_recurring) return false;
-  const calendarStillAtBaseline = normalizedText(event.summary) === normalizedText(mapping.syncedTitle)
-    && normalizedDescription(event.description) === normalizedDescription(mapping.syncedDescription)
+  const baseline = mirroredMetadataBaseline(mapping);
+  // Older title-only comments implicitly treated a missing description as empty.
+  if (!baseline?.title) return false;
+  const description = baseline.description ?? (mapping.syncedTitle !== undefined
+    ? mirroredMetadataHash("description", "") : undefined);
+  if (!description) return false;
+  const calendarStillAtBaseline = mirroredMetadataHash("title", event.summary) === baseline.title
+    && mirroredMetadataHash("description", event.description) === description
     && (event.start?.dateTime || event.start?.date) === mapping.syncedDue;
   if (!calendarStillAtBaseline) return false;
-  return normalizedText(task.content) !== normalizedText(mapping.syncedTitle)
-    || normalizedDescription(task.description) !== normalizedDescription(mapping.syncedDescription)
+  return mirroredMetadataHash("title", task.content) !== baseline.title
+    || mirroredMetadataHash("description", task.description) !== description
     || !startsMatch(event, task);
 }
 
@@ -912,7 +918,7 @@ export function canRecreateCalendarProjection(lifecycle: TodoistCalendarLifecycl
  * latest edit; equal or unavailable timestamps use Calendar as the stable tie-break.
  */
 export function calendarOwnedMetadataResolution(
-  baseline: Pick<Mapping, "syncedTitle" | "syncedDescription">,
+  baseline: Pick<Mapping, "syncedTitle" | "syncedDescription" | "metadataBaseline">,
   master: CalendarEvent,
   task: TodoistTask,
 ): {
@@ -924,11 +930,12 @@ export function calendarOwnedMetadataResolution(
   let todoistChanged = false;
   const calendarUpdatedAt = Date.parse(master.updated || "");
   const todoistUpdatedAt = Date.parse(task.updated_at || "");
-  function field(initial: string | undefined, calendarValue: string, todoistValue: string): string {
+  const metadata = mirroredMetadataBaseline(baseline);
+  function field(kind: "title" | "description", initial: string | undefined, calendarValue: string, todoistValue: string): string {
     if (calendarValue === todoistValue) return calendarValue;
     if (initial === undefined) { todoistChanged = true; return calendarValue; }
-    if (calendarValue === initial) { calendarChanged = true; return todoistValue; }
-    if (todoistValue === initial) { todoistChanged = true; return calendarValue; }
+    if (mirroredMetadataHash(kind, calendarValue) === initial) { calendarChanged = true; return todoistValue; }
+    if (mirroredMetadataHash(kind, todoistValue) === initial) { todoistChanged = true; return calendarValue; }
     if (Number.isFinite(calendarUpdatedAt) && Number.isFinite(todoistUpdatedAt)
       && calendarUpdatedAt !== todoistUpdatedAt && todoistUpdatedAt > calendarUpdatedAt) {
       calendarChanged = true;
@@ -938,8 +945,8 @@ export function calendarOwnedMetadataResolution(
     return calendarValue;
   }
   return {
-    summary: field(baseline.syncedTitle, normalizedText(master.summary), normalizedText(task.content)),
-    description: field(baseline.syncedDescription, normalizedDescription(master.description), normalizedDescription(task.description)),
+    summary: field("title", metadata?.title, normalizedText(master.summary), normalizedText(task.content)),
+    description: field("description", metadata?.description, normalizedDescription(master.description), normalizedDescription(task.description)),
     calendarChanged, todoistChanged, conflicts,
   };
 }
@@ -961,6 +968,7 @@ function recurrenceLink(mapping: Mapping): RecurrenceLink {
     originalStart: mapping.originalStart, activeEffectiveStart: mapping.activeEffectiveStart,
     ...(mapping.syncedTitle !== undefined ? { syncedTitle: mapping.syncedTitle } : {}),
     ...(mapping.syncedDescription !== undefined ? { syncedDescription: mapping.syncedDescription } : {}),
+    ...(mapping.metadataBaseline ? { metadataBaseline: mapping.metadataBaseline } : {}),
     ...(owner === "calendar" && mapping.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
     ...(owner === "calendar" && mapping.completedThroughOriginalStart
       ? { completedThroughOriginalStart: mapping.completedThroughOriginalStart } : {}),
@@ -1572,7 +1580,7 @@ export class Synchronizer {
       calendarProgressVersion: value.calendarProgressVersion,
       completedThroughOriginalStart: value.completedThroughOriginalStart,
       todoistPhaseBVersion: value.todoistPhaseBVersion,
-      syncedTitle: value.syncedTitle, syncedDescription: value.syncedDescription, syncedDue: value.syncedDue,
+      metadataBaseline: mirroredMetadataBaseline(value), syncedDue: value.syncedDue,
       syncBaseline: value.syncBaseline ? {
         version: value.syncBaseline.version, todoist: value.syncBaseline.todoist, calendar: value.syncBaseline.calendar,
       } : undefined,
@@ -1990,7 +1998,7 @@ export class Synchronizer {
     // series snapshot again before updating its revision; the profile writer
     // lease serializes competing webhook and scheduled mutations.
     if (resolution.calendarChanged || resolution.todoistChanged
-      || mapping.syncedTitle !== resolution.summary || mapping.syncedDescription !== resolution.description) {
+      || hasLegacyRawMetadata(mapping) || !mirroredMetadataMatches(mapping, resolution.summary, resolution.description)) {
       const link = mapping.seriesId ? await this.providerSeriesMapping(profile, mapping.seriesId, todoist, master.id) : undefined;
       if (!link || link.seriesId === link.taskId || link.taskId !== task.id
         || link.eventId !== mapping.eventId || link.masterEventId !== master.id
@@ -2012,7 +2020,7 @@ export class Synchronizer {
       }
     }
     return { blocked: false, changed: resolution.calendarChanged || resolution.todoistChanged
-      || mapping.syncedTitle !== resolution.summary || mapping.syncedDescription !== resolution.description,
+      || hasLegacyRawMetadata(mapping) || !mirroredMetadataMatches(mapping, resolution.summary, resolution.description),
       task: nextTask, mapping: nextMapping };
   }
 
@@ -2128,12 +2136,13 @@ export class Synchronizer {
     const masterDescription = normalizedDescription(master.description);
     const taskSummary = normalizedText(task.content);
     const taskDescription = normalizedDescription(task.description);
-    const baselineSummary = mapping.syncedTitle;
-    const baselineDescription = mapping.syncedDescription;
-    const taskTitleChanged = baselineSummary !== undefined && taskSummary !== baselineSummary;
-    const masterTitleChanged = baselineSummary !== undefined && masterSummary !== baselineSummary;
-    const taskDescriptionChanged = baselineDescription !== undefined && taskDescription !== baselineDescription;
-    const masterDescriptionChanged = baselineDescription !== undefined && masterDescription !== baselineDescription;
+    const metadata = mirroredMetadataBaseline(mapping);
+    const baselineSummary = metadata?.title;
+    const baselineDescription = metadata?.description;
+    const taskTitleChanged = baselineSummary !== undefined && mirroredMetadataHash("title", taskSummary) !== baselineSummary;
+    const masterTitleChanged = baselineSummary !== undefined && mirroredMetadataHash("title", masterSummary) !== baselineSummary;
+    const taskDescriptionChanged = baselineDescription !== undefined && mirroredMetadataHash("description", taskDescription) !== baselineDescription;
+    const masterDescriptionChanged = baselineDescription !== undefined && mirroredMetadataHash("description", masterDescription) !== baselineDescription;
     const titleUnverifiable = baselineSummary === undefined && taskSummary !== masterSummary;
     const descriptionUnverifiable = baselineDescription === undefined && taskDescription !== masterDescription;
     if ((taskTitleChanged && masterTitleChanged) || (taskDescriptionChanged && masterDescriptionChanged)
@@ -2148,9 +2157,11 @@ export class Synchronizer {
     }
     const seriesSummary = taskTitleChanged ? taskSummary : masterSummary;
     const seriesDescription = taskDescriptionChanged ? taskDescription : masterDescription;
-    const nextSyncedTitle = taskTitleChanged && !masterTitleChanged ? mapping.syncedTitle : seriesSummary;
-    const nextSyncedDescription = taskDescriptionChanged && !masterDescriptionChanged
-      ? mapping.syncedDescription : seriesDescription;
+    const nextMetadataBaseline = { version: 1 as const,
+      title: taskTitleChanged && !masterTitleChanged ? baselineSummary : mirroredMetadataHash("title", seriesSummary),
+      description: taskDescriptionChanged && !masterDescriptionChanged
+        ? baselineDescription : mirroredMetadataHash("description", seriesDescription),
+    };
     const metadataMatches = normalizedText(task.content) === seriesSummary
       && normalizedDescription(task.description) === seriesDescription;
     let nextTask = task;
@@ -2183,8 +2194,9 @@ export class Synchronizer {
       originalStart,
       activeEffectiveStart: eventEffectiveStart(current),
       calendarProgressVersion: 1,
-      syncedTitle: nextSyncedTitle,
-      syncedDescription: nextSyncedDescription,
+      syncedTitle: undefined,
+      syncedDescription: undefined,
+      metadataBaseline: nextMetadataBaseline,
       ...(eventEffectiveStart(current) ? { syncedDue: eventEffectiveStart(current) } : {}),
       updatedAt: new Date().toISOString(),
     };
@@ -3312,8 +3324,8 @@ export class Synchronizer {
       if (exactLocalPair && mapping?.syncBaseline
         && JSON.stringify(mapping.syncBaseline.todoist) === JSON.stringify(baseline.todoist)
         && JSON.stringify(mapping.syncBaseline.calendar) === JSON.stringify(baseline.calendar)
-        && mapping.syncedTitle === normalizedText(event.summary)
-        && mapping.syncedDescription === normalizedDescription(event.description)
+        && !hasLegacyRawMetadata(mapping)
+        && mirroredMetadataMatches(mapping, event.summary, event.description)
         && mapping.syncedDue === (event.start?.dateTime || event.start?.date)) {
         return this.state.audit(delivery.profile, "calendar_noop_canonical_state", { eventId: event.id, taskId: task.id });
       }
@@ -3471,10 +3483,11 @@ export class Synchronizer {
     // Without a baseline, the historical master is admissible only when the
     // task still agrees with that field (or already agrees with the successor).
     const content = normalizedText(current.summary), description = normalizedDescription(current.description);
-    const safeField = (before: string | undefined, historical: string, actual: string, desired: string) =>
-      actual === desired || actual === (before ?? historical);
-    if (!safeField(stale.syncedTitle, normalizedText(old.summary), normalizedText(liveTask.content), content)
-      || !safeField(stale.syncedDescription, normalizedDescription(old.description), normalizedDescription(liveTask.description), description))
+    const metadata = mirroredMetadataBaseline(stale);
+    const safeField = (kind: "title" | "description", before: string | undefined, historical: string, actual: string, desired: string) =>
+      actual === desired || mirroredMetadataHash(kind, actual) === (before ?? mirroredMetadataHash(kind, historical));
+    if (!safeField("title", metadata?.title, normalizedText(old.summary), normalizedText(liveTask.content), content)
+      || !safeField("description", metadata?.description, normalizedDescription(old.description), normalizedDescription(liveTask.description), description))
       return decline("concurrent_metadata_edit");
 
     const [aliases, oldFuture, exceptions, owner, claims] = await Promise.all([
@@ -3495,7 +3508,7 @@ export class Synchronizer {
       && m.projectCommentId === stale.projectCommentId && m.mappingRevision === stale.mappingRevision
       && m.updatedAt === stale.updatedAt && m.activeInstanceId === stale.activeInstanceId
       && m.originalStart === stale.originalStart && m.activeEffectiveStart === stale.activeEffectiveStart
-      && m.syncedTitle === stale.syncedTitle && m.syncedDescription === stale.syncedDescription
+      && JSON.stringify(mirroredMetadataBaseline(m)) === JSON.stringify(mirroredMetadataBaseline(stale))
       && m.syncedDue === stale.syncedDue);
     if (!sameMapping(owner) || claims.some(m => !sameMapping(m))
       || aliases.some(e => e.status !== "cancelled" && !ids.includes(e.id)
@@ -5209,6 +5222,7 @@ export class Synchronizer {
         ...(completedThroughOriginalStart ? { completedThroughOriginalStart } : {}),
         ...(mapping.syncedTitle !== undefined ? { syncedTitle: mapping.syncedTitle } : {}),
         ...(mapping.syncedDescription !== undefined ? { syncedDescription: mapping.syncedDescription } : {}),
+        ...(mapping.metadataBaseline ? { metadataBaseline: mapping.metadataBaseline } : {}),
         updatedAt: new Date().toISOString(),
       };
       const expectedLink = mapping.seriesId
