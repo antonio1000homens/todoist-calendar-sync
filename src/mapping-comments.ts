@@ -1,4 +1,5 @@
-import type { Mapping, Profile, ProviderSyncBaseline } from "./types.js";
+import type { Mapping, MirroredMetadataBaseline, Profile, ProviderSyncBaseline } from "./types.js";
+import { mirroredMetadataBaseline } from "./provider-sync-baseline.js";
 
 export const MAPPING_COMMENT_MARKER = "todoist-calendar-sync:mapping:v2";
 export const LEGACY_MAPPING_COMMENT_MARKER_V1 = "todoist-calendar-sync:mapping:v1";
@@ -40,6 +41,7 @@ export interface ProjectMappingCommentPayload {
   todoistPhaseBVersion?: 1;
   syncedTitle?: string;
   syncedDescription?: string;
+  metadataBaseline?: MirroredMetadataBaseline;
   syncedDue?: string;
   syncBaseline?: ProviderSyncBaseline;
   baselineVersion?: 1;
@@ -87,6 +89,7 @@ export function mappingFromProjectMappingComment(parsed: ParsedMappingComment): 
     ...(payload.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(payload.syncedTitle !== undefined ? { syncedTitle: payload.syncedTitle } : {}),
     ...(payload.syncedDescription !== undefined ? { syncedDescription: payload.syncedDescription } : {}),
+    ...(payload.metadataBaseline ? { metadataBaseline: payload.metadataBaseline } : {}),
     ...(payload.syncedDue !== undefined ? { syncedDue: payload.syncedDue } : {}),
     ...(payload.syncBaseline ? { syncBaseline: payload.syncBaseline } : {}),
     updatedAt: payload.updatedAt,
@@ -132,6 +135,15 @@ function validDueBaseline(value: unknown): value is string {
   return /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
 }
 
+function validMetadataBaseline(value: unknown): value is MirroredMetadataBaseline {
+  if (!value || typeof value !== "object") return false;
+  const baseline = value as Partial<MirroredMetadataBaseline>;
+  const hash = (item: unknown) => typeof item === "string" && /^[a-f0-9]{64}$/.test(item);
+  return baseline.version === 1 && (baseline.title === undefined || hash(baseline.title))
+    && (baseline.description === undefined || hash(baseline.description))
+    && Boolean(baseline.title || baseline.description);
+}
+
 function validSyncBaseline(value: unknown): value is ProviderSyncBaseline {
   if (!value || typeof value !== "object") return false;
   const baseline = value as Partial<ProviderSyncBaseline>;
@@ -164,6 +176,7 @@ export function serializeMappingComment(
   calendarUrl?: string,
   revision = Math.max(1, mapping.mappingRevision || 1),
 ): string {
+  const metadataBaseline = mirroredMetadataBaseline(mapping);
   const payload: ProjectMappingCommentPayload = {
     schemaVersion: 2,
     profile: mapping.profile,
@@ -180,11 +193,26 @@ export function serializeMappingComment(
     ...(mapping.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
     ...(mapping.completedThroughOriginalStart ? { completedThroughOriginalStart: mapping.completedThroughOriginalStart } : {}),
     ...(mapping.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
-    ...(mapping.syncedTitle !== undefined ? { syncedTitle: mapping.syncedTitle } : {}),
-    ...(mapping.syncedDescription !== undefined ? { syncedDescription: mapping.syncedDescription } : {}),
+    ...(metadataBaseline ? { metadataBaseline } : {}),
     ...(mapping.syncedDue !== undefined ? { syncedDue: mapping.syncedDue } : {}),
-    ...(mapping.syncBaseline ? { syncBaseline: mapping.syncBaseline } : {}),
-    ...(mapping.syncedTitle !== undefined || mapping.syncedDescription !== undefined || mapping.syncedDue !== undefined ? { baselineVersion: 1 as const } : {}),
+    ...(mapping.syncBaseline ? { syncBaseline: {
+      version: mapping.syncBaseline.version,
+      todoist: {
+        content: mapping.syncBaseline.todoist.content,
+        description: mapping.syncBaseline.todoist.description,
+        due: mapping.syncBaseline.todoist.due,
+        ...(mapping.syncBaseline.todoist.recurrence !== undefined ? { recurrence: mapping.syncBaseline.todoist.recurrence } : {}),
+      },
+      calendar: {
+        status: mapping.syncBaseline.calendar.status,
+        summary: mapping.syncBaseline.calendar.summary,
+        description: mapping.syncBaseline.calendar.description,
+        start: mapping.syncBaseline.calendar.start,
+        ...(mapping.syncBaseline.calendar.recurrence !== undefined ? { recurrence: mapping.syncBaseline.calendar.recurrence } : {}),
+      },
+      updatedAt: mapping.syncBaseline.updatedAt,
+    } } : {}),
+    ...(mapping.syncedDue !== undefined ? { baselineVersion: 1 as const } : {}),
     mappingRevision: revision,
     updatedAt: mapping.updatedAt || new Date().toISOString(),
   };
@@ -304,6 +332,7 @@ export function parseMappingComment(comment: TodoistCommentRecord): ParsedMappin
     }
     if (value.syncedTitle !== undefined && typeof value.syncedTitle !== "string") throw new Error("invalid syncedTitle");
     if (value.syncedDescription !== undefined && typeof value.syncedDescription !== "string") throw new Error("invalid syncedDescription");
+    if (value.metadataBaseline !== undefined && !validMetadataBaseline(value.metadataBaseline)) throw new Error("invalid metadataBaseline");
     if (value.syncedDue !== undefined && !validDueBaseline(value.syncedDue)) throw new Error("invalid syncedDue");
     if (value.baselineVersion !== undefined && value.baselineVersion !== 1) throw new Error("invalid baselineVersion");
     if (value.syncBaseline !== undefined && !validSyncBaseline(value.syncBaseline)) throw new Error("invalid syncBaseline");
@@ -379,6 +408,14 @@ export function recoverMappingFromProjectComment(mapping: Mapping, parsed: Parse
   const seriesId = mapping.seriesId || payload.seriesId;
   const masterEventId = mapping.masterEventId || payload.masterEventId;
   const calendarSeries = Boolean(seriesId && seriesId !== mapping.taskId);
+  const currentMetadata = mirroredMetadataBaseline(mapping);
+  const priorMetadata = mirroredMetadataBaseline(payload);
+  const mergedMetadata = currentMetadata || priorMetadata ? { version: 1 as const,
+    ...(priorMetadata?.title !== undefined ? { title: priorMetadata.title } : {}),
+    ...(priorMetadata?.description !== undefined ? { description: priorMetadata.description } : {}),
+    ...(currentMetadata?.title !== undefined ? { title: currentMetadata.title } : {}),
+    ...(currentMetadata?.description !== undefined ? { description: currentMetadata.description } : {}),
+  } : undefined;
   const completedThroughOriginalStart = calendarSeries
     ? laterLogicalStart(mapping.completedThroughOriginalStart, payload.completedThroughOriginalStart)
     : undefined;
@@ -394,10 +431,7 @@ export function recoverMappingFromProjectComment(mapping: Mapping, parsed: Parse
       : {}),
     ...(completedThroughOriginalStart ? { completedThroughOriginalStart } : {}),
     ...(mapping.calendarId || payload.calendarId ? { calendarId: mapping.calendarId || payload.calendarId } : {}),
-    ...(mapping.syncedTitle !== undefined || payload.syncedTitle !== undefined
-      ? { syncedTitle: mapping.syncedTitle ?? payload.syncedTitle } : {}),
-    ...(mapping.syncedDescription !== undefined || payload.syncedDescription !== undefined
-      ? { syncedDescription: mapping.syncedDescription ?? payload.syncedDescription } : {}),
+    ...(mergedMetadata ? { metadataBaseline: mergedMetadata } : {}),
     ...(mapping.syncedDue !== undefined || payload.syncedDue !== undefined
       ? { syncedDue: mapping.syncedDue ?? payload.syncedDue } : {}),
   };
