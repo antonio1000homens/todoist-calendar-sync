@@ -1785,7 +1785,7 @@ test("active-only absence with two different historical completion timestamps st
   assert.deepEqual(clients.metrics.todoistUpdates, []);
 });
 
-for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicate-comment", "calendar-version-changed"]) {
+for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicate-comment", "calendar-version-changed", "calendar-version-changed-after-delete"]) {
   test(`completed provider-native mapping with absent legacy tags: ${variant}`, async () => {
     const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
     const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 11 };
@@ -1807,6 +1807,10 @@ for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicat
       pair.todoist.listProjectComments = async projectId => projectId !== HOME || projectComment.is_deleted ? [] : [
         structuredClone(projectComment), ...(variant === "duplicate-comment"
           ? [{ ...projectComment, id: "different-comment" }] : [])];
+      if (variant === "calendar-version-changed-after-delete") {
+        const deleteComment = pair.todoist.deleteComment;
+        pair.todoist.deleteComment = async id => { await deleteComment(id); e.etag = "v2"; };
+      }
       return pair;
     };
     const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
@@ -1816,7 +1820,7 @@ for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicat
     else assert.ok(result.counts.blocked >= 1);
     assert.deepEqual(clients.metrics.calendarDeletes, []);
     assert.deepEqual(clients.metrics.todoistDeletes, []);
-    assert.deepEqual(clients.metrics.commentDeletes, shouldRetire ? [m.projectCommentId] : []);
+    assert.deepEqual(clients.metrics.commentDeletes, shouldRetire || variant === "calendar-version-changed-after-delete" ? [m.projectCommentId] : []);
   });
 }
 
