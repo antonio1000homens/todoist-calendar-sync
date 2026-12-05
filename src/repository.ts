@@ -3254,7 +3254,7 @@ export class StateRepository {
     if (reservationToken && !retirementSnapshot) return false;
     // Only a reservation created from fresh positive completion can override
     // timestamp ordering. An active-only 404 still uses conservative proof.
-    if (freshTerminal && retirementSnapshot?.freshTerminalBaseline === undefined) return false;
+    if (freshTerminal !== (retirementSnapshot?.freshTerminalBaseline !== undefined)) return false;
     if (baselineUpdatedAt !== undefined && (!Number.isFinite(Date.parse(baselineUpdatedAt))
       || !freshTerminal && Date.parse(baselineUpdatedAt) > Date.parse(completedAt))) return false;
     const baselineKey = key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`, "RECONCILE");
