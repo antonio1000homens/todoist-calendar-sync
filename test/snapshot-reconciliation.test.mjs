@@ -171,6 +171,35 @@ class FakeState {
   async audit(profile, action, detail) { this.audits.push({ profile, action, detail }); }
 }
 
+// Opt in to the production fresh-terminal path with a state double that
+// actually grants a reservation only for exact, non-reopened proof.
+function enableFreshStandaloneFence(state, onReserve) {
+  state.mutationAllowed = async () => true;
+  let held = false;
+  state.beginMappingRetirement = async (mapping, intent) => {
+    assert.equal(intent.kind, "completed");
+    assert.equal(intent.freshTerminal, true);
+    const rows = [state.completedPair?.event, state.completedPair?.task].filter(Boolean);
+    if (held || !rows.length || rows.some(row => row.profile !== mapping.profile
+      || row.taskId !== mapping.taskId || row.eventId !== mapping.eventId || row.reopenedAt)) return undefined;
+    held = true;
+    onReserve?.();
+    return "fresh-test-lease";
+  };
+  state.endMappingRetirement = async (taskId, token) => {
+    assert.equal(token, "fresh-test-lease");
+    assert.equal(held, true);
+    held = false;
+  };
+  const retire = state.retireVerifiedCompletedStandaloneMapping.bind(state);
+  state.retireVerifiedCompletedStandaloneMapping = async (mapping, completedAt, baselineUpdatedAt, token, fresh) => {
+    assert.equal(held, true);
+    assert.equal(token, "fresh-test-lease");
+    assert.equal(fresh, true);
+    return retire(mapping, completedAt, baselineUpdatedAt);
+  };
+}
+
 class FakeStore {
   constructor(mapping, savedBaseline) {
     this.mappings = mapping ? [mapping] : [];
@@ -381,9 +410,10 @@ test("a fresh exact completed standalone pair retires its mapping after seven fu
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
   const completed = task({ is_completed: true, completed_at: completedAt });
-  const e = event();
+  const e = event({ etag: "stable-event-version" });
   const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
   const state = new FakeState(m);
+  enableFreshStandaloneFence(state);
   const store = new FakeStore(m, baseline(task(), e));
   const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
     calendarEvents: new Map([[e.id, e]]), projectComment: comment });
@@ -393,7 +423,7 @@ test("a fresh exact completed standalone pair retires its mapping after seven fu
   assert.equal(result.counts.completed_retired, 1);
   assert.equal(state.mapping, undefined);
   assert.equal(state.retirement.completedAt, completedAt);
-  assert.equal(state.retirement.baselineUpdatedAt, store.baselines.get(`home:${m.taskId}`).updatedAt);
+  assert.equal(state.retirement.baselineUpdatedAt, undefined, "fresh terminal evidence supersedes legacy baseline chronology");
   assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"]);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
@@ -403,9 +433,10 @@ test("retirement reservation loss prevents project-comment deletion", async () =
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
   const completed = task({ is_completed: true, completed_at: completedAt });
-  const e = event();
+  const e = event({ etag: "stable-event-version" });
   const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
   const state = new FakeState(m);
+  enableFreshStandaloneFence(state);
   state.beginMappingRetirement = async () => undefined;
   const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
     calendarEvents: new Map([[e.id, e]]), projectComment: comment });
@@ -420,9 +451,10 @@ test("a conflicting surviving completion marker prevents comment and mapping ret
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
   const completed = task({ is_completed: true, completed_at: completedAt });
-  const e = event();
+  const e = event({ etag: "stable-event-version" });
   const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
   const state = new FakeState(m);
+  enableFreshStandaloneFence(state);
   state.completedPair = { event: { profile: "home", taskId: "different-task", eventId: m.eventId, completedAt } };
   const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
     calendarEvents: new Map([[e.id, e]]), projectComment: comment });
@@ -434,13 +466,14 @@ test("a conflicting surviving completion marker prevents comment and mapping ret
   assert.deepEqual(clients.metrics.commentDeletes, []);
 });
 
-test("retirement resumes after project-comment deletion when the state transaction first loses a race", async () => {
+test("retirement preserves the project comment when state CAS loses a race, then retries", async () => {
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
   const completed = task({ is_completed: true, completed_at: completedAt });
-  const e = event();
+  const e = event({ etag: "stable-event-version" });
   const comment = { id: "comment-1", project_id: HOME, content: serializeMappingComment(m, HOME) };
   const state = new FakeState(m);
+  enableFreshStandaloneFence(state);
   state.retirementResult = false;
   const store = new FakeStore(m, baseline(task(), e));
   const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
@@ -448,14 +481,15 @@ test("retirement resumes after project-comment deletion when the state transacti
 
   const first = await makeReconciler({ state, store, clients }).reconcile("home");
   assert.equal(first.counts.blocked, 1);
-  assert.equal(state.mapping.taskId, m.taskId, "the mapping keeps the exact deleted-comment ID for retry");
-  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"]);
+  assert.equal(state.mapping.taskId, m.taskId, "the original mapping remains discoverable");
+  assert.equal(Boolean(comment.is_deleted), false);
+  assert.deepEqual(clients.metrics.commentDeletes, [], "a failed CAS must not delete the project comment");
 
   state.retirementResult = true;
   const second = await makeReconciler({ state, store, clients }).reconcile("home");
   assert.equal(second.counts.completed_retired, 1);
   assert.equal(state.mapping, undefined);
-  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"], "retry recognizes the already deleted exact comment");
+  assert.deepEqual(clients.metrics.commentDeletes, ["comment-1"], "successful retry deletes the exact project comment once");
 });
 
 test("retire a completed one-off mapping from one verified historical Calendar occurrence", async () => {
@@ -1591,8 +1625,9 @@ test("verified completed standalone retirement ignores legacy receipt-time drift
   const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
   const completed = task({ is_completed: true, completed_at: completedAt });
-  const e = event();
+  const e = event({ etag: "stable-event-version" });
   const state = new FakeState(m);
+  enableFreshStandaloneFence(state);
   const proof = { profile: "home", taskId: m.taskId, eventId: m.eventId, completedAt };
   state.completedPair = {
     event: { ...proof, completedAt: new Date(Date.parse(completedAt) + 618).toISOString() },
@@ -1763,27 +1798,25 @@ for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicat
     const completed = task({ is_completed: true, completed_at: completedAt });
     const e = event({ etag: "v1", extendedProperties: { shared: variant === "foreign-tag" ? { taskId: "foreign-task" } : {} } });
     const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+    enableFreshStandaloneFence(state, () => { if (variant === "calendar-version-changed") e.etag = "v2"; });
     const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[m.taskId, completed]]),
       calendarEvents: new Map([[e.id, e]]), projectComment });
     const factory = clients.factory;
     clients.factory = async profile => {
       const pair = await factory(profile);
-      pair.todoist.listProjectComments = async () => projectComment.is_deleted ? [] : [
+      pair.todoist.listProjectComments = async projectId => projectId !== HOME || projectComment.is_deleted ? [] : [
         structuredClone(projectComment), ...(variant === "duplicate-comment"
           ? [{ ...projectComment, id: "different-comment" }] : [])];
-      if (variant === "calendar-version-changed") {
-        const deleteComment = pair.todoist.deleteComment;
-        pair.todoist.deleteComment = async id => { await deleteComment(id); e.etag = "v2"; };
-      }
       return pair;
     };
     const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
-    assert.equal(result.counts.completed_retired, variant === "missing-tags" ? 1 : 0);
-    if (variant === "missing-tags") assert.equal(result.counts.blocked, 0);
+    const shouldRetire = ["missing-tags", "missing-proof"].includes(variant);
+    assert.equal(result.counts.completed_retired, shouldRetire ? 1 : 0);
+    if (shouldRetire) assert.equal(result.counts.blocked, 0);
     else assert.ok(result.counts.blocked >= 1);
     assert.deepEqual(clients.metrics.calendarDeletes, []);
     assert.deepEqual(clients.metrics.todoistDeletes, []);
-    if (!["missing-tags", "calendar-version-changed"].includes(variant)) assert.deepEqual(clients.metrics.commentDeletes, []);
+    assert.deepEqual(clients.metrics.commentDeletes, shouldRetire ? [m.projectCommentId] : []);
   });
 }
 
