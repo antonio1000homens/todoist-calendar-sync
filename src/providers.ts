@@ -1,7 +1,7 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileForTodoistProject, profiles, todoistProjectForToken } from "./config.js";
-import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
+import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, updateLegacyMetadataMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
 import { CalendarCorrelationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import type { CalendarEvent, GoogleCredentials, Mapping, Profile, TodoistTask } from "./types.js";
@@ -1840,9 +1840,11 @@ export class Todoist {
     const serialized = serializeMappingComment(mapping, projectId, calendarUrl, revision);
     // A failed migration must not fall back to creating a second mapping
     // comment; that would leave conflicting old/new task identities.
-    const projectComment = migrateFromEventId && existing?.payload.eventId === migrateFromEventId
-      ? await this.updateComment(existing.comment.id, serialized)
-      : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
+    const projectComment = existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)
+      ? await updateLegacyMetadataMappingComment(this, mapping, projectId, existing, serialized)
+      : migrateFromEventId && existing?.payload.eventId === migrateFromEventId
+        ? await this.updateComment(existing.comment.id, serialized)
+        : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
     return { id: projectComment.id };
   }
 
