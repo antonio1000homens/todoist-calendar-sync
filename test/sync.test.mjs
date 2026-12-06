@@ -803,7 +803,13 @@ test("translates common interval, weekday and timed recurrence phrases", () => {
   assert.equal(todoistRecurrenceToRrule({ id: "c", content: "C", due: { datetime: "2026-09-01T09:00:00+01:00", timezone: "Europe/London", string: "every day at 9am", is_recurring: true } }), "RRULE:FREQ=DAILY");
   assert.equal(todoistRecurrenceToRrule({ id: "d", content: "D", due: { datetime: "2026-09-19T09:30:00+01:00", timezone: "Europe/London", string: "every week 09:30", is_recurring: true } }), "RRULE:FREQ=WEEKLY");
   assert.equal(todoistRecurrenceToRrule({ id: "e", content: "E", due: { datetime: "2026-09-19T09:30:00+01:00", timezone: "Europe/London", string: "every saturday 09:30", is_recurring: true } }), "RRULE:FREQ=WEEKLY;BYDAY=SA");
+  assert.equal(todoistRecurrenceToRrule({ id: "e-sunday", content: "E Sunday", due: { date: "2026-09-06", string: "every Sunday", is_recurring: true } }), "RRULE:FREQ=WEEKLY;BYDAY=SU",
+    "the previously rejected ordinary weekly Sunday schedule has an exact RRULE mapping");
   assert.equal(todoistRecurrenceToRrule({ id: "f", content: "F", due: { datetime: "2026-09-19T09:30:00+01:00", timezone: "Europe/London", string: "every 2 weeks 09:30", is_recurring: true } }), "RRULE:FREQ=WEEKLY;INTERVAL=2");
+  assert.equal(todoistRecurrenceToRrule({ id: "g", content: "G", due: { date: "2026-09-06", string: "every 2 weeks on Sunday", is_recurring: true } }), "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=SU");
+  assert.equal(todoistRecurrenceToRrule({ id: "h", content: "H", due: { date: "2026-09-06", string: "every other Sunday", is_recurring: true } }), undefined,
+    "ambiguous shorthand remains gated until provider readback proves the normalized interval");
+  assert.equal(todoistRecurrenceToRrule({ id: "i", content: "I", due: { date: "2026-09-06", string: "every 2 weeks Sunday", is_recurring: true } }), "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=SU");
 });
 
 test("translates an anchored annual month-day Todoist recurrence", () => {

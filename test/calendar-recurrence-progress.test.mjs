@@ -1236,6 +1236,30 @@ test("native outstanding reconciliation recovers the exact Calendar-first partia
   assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
 });
 
+test("annual native due readback recovers a missed completion without rewriting the Calendar series", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-06T12:00:00Z") });
+  const previous = { ...instance("annual-2026", "2026-01-10T09:00:00Z", "2026-01-10T10:00:00Z"), etag: "annual-2026-v1" };
+  const next = { ...instance("annual-2027", "2027-01-10T09:00:00Z", "2027-01-10T10:00:00Z"), etag: "annual-2027-v1" };
+  const f = nativeOutstandingFixture({ todoistOrigin: true, scenario: {
+    previous, next,
+    masterStart: { dateTime: "2026-01-10T09:00:00Z", timeZone: "Europe/London" },
+    masterEnd: { dateTime: "2026-01-10T10:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTHDAY=10;BYMONTH=1"],
+    dueString: "every 10 January at 9am",
+  } });
+  const beforeRule = structuredClone(f.master.recurrence);
+  const result = await f.sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 1);
+  assert.equal(f.readMapping().activeInstanceId, next.id);
+  assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, next.id);
+  assert.deepEqual(f.master.recurrence, beforeRule);
+  assert.equal(f.clients.tasks.size, 1);
+  assert.equal(f.state.completedProjections.length, 0, "a missed webhook must not fabricate completion history");
+  assert.equal(f.clients.calendarUpserts.length, 0);
+  assert.equal(f.clients.todoistUpserts.length, 0);
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+});
+
 test("native outstanding reconciliation rejects contradictory identity, legacy mirrors and master races before writing", async () => {
   for (const options of [
     { sharedOverride: { syncSchemaVersion: "1" } },
@@ -1382,7 +1406,7 @@ test("mapped outstanding selector preserves overdue native due but rejects unpro
 });
 
 
-test("historical completed one-off cannot reclaim a moved occurrence linked to a live native recurring task", async t => {
+test("Portuguese class regression: completed nonrecurring legacy mirror cannot reclaim a live recurring occurrence", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T10:20:29Z") });
   const state = new FakeState();
   const projectId = profiles[PROFILE].todoistProjectId;
