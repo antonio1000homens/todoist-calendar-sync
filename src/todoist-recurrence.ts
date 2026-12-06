@@ -48,8 +48,9 @@ export function todoistRecurrenceToRrule(task: TodoistTask, anchor?: { start: st
   const projection = parseTodoistStartBoundary(rawKey);
   if (projection.invalid) return undefined;
   const key = projection.expression;
-  // Todoist's "every other Monday" idiom remains Phase B gated until its
-  // completion progression has been verified from provider readback.
+  // Keep Todoist's ambiguous "every other weekday" idiom behind the provider
+  // readback gate. Some API responses normalize this exact schedule instead
+  // as "every 2 weeks on <weekday>", which has an explicit interval to verify.
   if (/^every other (?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)$/i.test(key)) return undefined;
   const anchorDate = recurrenceCivilAnchor(start, anchor?.timeZone || task.due?.timezone)?.date;
   if (anchorDate && Number(anchorDate.slice(-2)) > 28
