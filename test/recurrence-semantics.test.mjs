@@ -43,6 +43,12 @@ test("alternate Friday phase comes from DTSTART, not today's week number", () =>
   assert.equal(compareOccurrenceSemantics(a.semantic, shifted.semantic).equivalent, false);
 });
 
+test("interval weekday parser rejects long malformed lists without regex backtracking", () => {
+  const malformed = `every 9 week a,${"aand ".repeat(2_000)}`;
+  const result = classifyTodoistRule(malformed, verified("2027-01-03"));
+  assert.notEqual(result.disposition, "native_exact");
+});
+
 test("quarterly alias is a month interval, never a ninety-day approximation", () => {
   const q = classifyTodoistRule("quarterly", verified("2027-01-31"));
   const r = classifyCalendarRule("RRULE:FREQ=MONTHLY;INTERVAL=3", verified("2027-01-31"));
