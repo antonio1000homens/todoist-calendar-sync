@@ -322,6 +322,7 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
   const monthDay = every.match(/^(\d{1,2})(?:st|nd|rd|th)?$/);
   const alternate = every.match(/^other\s+([a-z]+)$/);
   const quantity = every.match(/^(\d+)\s+(day|week|month|year)s?$/);
+  const intervalWeekdays = every.match(/^(\d+)\s+weeks?\s+(?:on\s+)?([a-z]+(?:\s*(?:,|and)\s*[a-z]+)*)$/);
   const annual = parseAnnualCadence(every);
   const ordinalWeekday = every.match(/^(1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth|last)\s+([a-z]+)(?:\s+of\s+(?:the\s+)?month)?$/);
   if (["day", "daily"].includes(every)) frequency = "DAILY";
@@ -361,6 +362,14 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
     frequency = "MONTHLY"; byDay = [`${position}${weekday}`];
   } else if (alternate && dayNames[alternate[1]]) {
     frequency = "WEEKLY"; interval = 2; byDay = [dayNames[alternate[1]]];
+  } else if (intervalWeekdays) {
+    interval = Number(intervalWeekdays[1]);
+    const tokens = intervalWeekdays[2].replace(/\s+and\s+/g, ",").split(/\s*,\s*/);
+    const parsedDays = tokens.map((token) => dayNames[token]);
+    if (!Number.isSafeInteger(interval) || interval < 1 || interval > 1000
+      || parsedDays.some((day) => !day)) return decline("invalid_component");
+    frequency = "WEEKLY";
+    byDay = [...new Set(parsedDays)].sort((a, b) => days.indexOf(a as typeof days[number]) - days.indexOf(b as typeof days[number]));
   } else if (quantity) {
     interval = Number(quantity[1]);
     if (!Number.isSafeInteger(interval) || interval < 1 || interval > 1000)
