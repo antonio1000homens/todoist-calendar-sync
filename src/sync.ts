@@ -48,6 +48,24 @@ import {
 import type { CalendarEvent, CompletedCalendarProjection, Delivery, Mapping, Profile, RecurrenceLink,
   RecurrenceReconciliationOutcome, RecurrenceReconciliationSummary, TodoistTask, TodoistWebhookPayload } from "./types.js";
 
+function boundedWeeklyCadenceMaster(master: CalendarEvent): CalendarEvent | undefined {
+  if (master.recurrence?.length !== 1 || !master.recurrence[0].startsWith("RRULE:")) return undefined;
+  const fields = new Map<string, string>();
+  for (const part of master.recurrence[0].slice(6).split(";")) {
+    const match = /^([A-Z]+)=([^;=]+)$/.exec(part);
+    if (!match || fields.has(match[1]) || !["FREQ", "BYDAY", "INTERVAL", "WKST", "UNTIL"].includes(match[1])) return undefined;
+    fields.set(match[1], match[2]);
+  }
+  const until = fields.get("UNTIL");
+  if (fields.get("FREQ") !== "WEEKLY" || !until || !/^\d{8}$/.test(until)
+    || !/^(SU|MO|TU|WE|TH|FR|SA)$/.test(fields.get("BYDAY") || "")
+    || (fields.get("INTERVAL") || "1") !== "1" || (fields.get("WKST") || "MO") !== "MO") return undefined;
+  const date = `${until.slice(0, 4)}-${until.slice(4, 6)}-${until.slice(6, 8)}`;
+  if (!Number.isFinite(Date.parse(`${date}T00:00:00Z`))
+    || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) return undefined;
+  return { ...master, recurrence: [master.recurrence[0].replace(/;UNTIL=\d{8}/, "")] };
+}
+
 /**
  * Canonical matching deliberately excludes a recurring Todoist task when
  * considering a Calendar-owned active occurrence. That exclusion must not
@@ -2433,6 +2451,42 @@ export class Synchronizer {
         throw new ReconciliationItemError(error, { stage: "recurrence", eventId: masterEventId });
       }
     }
+    // A Calendar split can leave the sole project comment on its historical
+    // predecessor while Google carries the exact task identity on a bounded
+    // continuation master. Revisit only provider-linked bounded weekly
+    // masters; repairStaleWeeklySplit still requires reciprocal split lineage,
+    // unique claims, current task due, and ETag/revision checks before writing.
+    if (typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
+      const checked = new Set(masterIds);
+      for (const mapping of recurrenceMappings) {
+        const linked = await calendar.listLinkedEventsByTodoistTaskId(mapping.taskId);
+        const linkedMasterIds = [...new Set(linked.filter(event => event.status !== "cancelled"
+          && (event.extendedProperties?.shared?.taskId === mapping.taskId
+            || event.extendedProperties?.shared?.syncTaskId === mapping.taskId))
+          .map(event => event.recurringEventId || event.id))].sort();
+        for (const linkedMasterId of linkedMasterIds) {
+          if (checked.has(linkedMasterId) || linkedMasterId === mapping.masterEventId) continue;
+          checked.add(linkedMasterId);
+          let continuation: CalendarEvent;
+          try { continuation = await calendar.getEvent(linkedMasterId); }
+          catch (error) {
+            if (calendarEventGoneOnDirectRead(error)) continue;
+            throw error;
+          }
+          if (continuation.status !== "confirmed" || !boundedWeeklyCadenceMaster(continuation)) continue;
+          const receivedAt = new Date().toISOString();
+          const delivery: Delivery = {
+            id: `snapshot-reconcile:${profile}:calendar-continuation:${linkedMasterId}:${receivedAt}`,
+            kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
+            body: JSON.stringify({ kind: "calendar", event: continuation }),
+          };
+          try { recordOutcome(await this.applyCalendarSeries(delivery, continuation, todoist)); }
+          catch (error) {
+            throw new ReconciliationItemError(error, { stage: "recurrence", eventId: linkedMasterId, taskId: mapping.taskId });
+          }
+        }
+      }
+    }
     // Recover recurring pairs when the project comment was lost but Calendar
     // still carries the exact Todoist task ID. This is deliberately a lookup
     // by provider ID, never by title or date. The live Calendar master tells
@@ -3451,7 +3505,7 @@ export class Synchronizer {
     const day = 86_400_000;
     const start = date(current.start?.date), oldStart = date(old.start?.date);
     const original = date(occurrence.originalStartTime?.date), effective = date(occurrence.start?.date);
-    const weekly = (event: CalendarEvent, capped: boolean) => {
+    const weekly = (event: CalendarEvent, requireBound: boolean) => {
       if (event.recurrence?.length !== 1 || !event.recurrence[0].startsWith("RRULE:")) return undefined;
       const fields = new Map<string, string>();
       for (const part of event.recurrence[0].slice(6).split(";")) {
@@ -3462,10 +3516,15 @@ export class Synchronizer {
       const weekday = fields.get("BYDAY"), until = fields.get("UNTIL");
       if (fields.get("FREQ") !== "WEEKLY" || !weekday || !/^(SU|MO|TU|WE|TH|FR|SA)$/.test(weekday)
         || (fields.get("INTERVAL") || "1") !== "1" || (fields.get("WKST") || "MO") !== "MO"
-        || (capped ? !until || !/^\d{8}$/.test(until) : until !== undefined)) return undefined;
+        || (requireBound ? !until || !/^\d{8}$/.test(until) : until !== undefined)) return undefined;
       return { weekday, until };
     };
-    const historicalRule = weekly(old, true), successorRule = weekly(current, false);
+    // Both halves may be capped. The successor UNTIL is Calendar authority and
+    // is deliberately not translated into Todoist's unbounded native rule.
+    const historicalRule = weekly(old, true), successorRule = weekly(current, true);
+    const successorUntil = successorRule?.until
+      ? date(`${successorRule.until.slice(0, 4)}-${successorRule.until.slice(4, 6)}-${successorRule.until.slice(6, 8)}`)
+      : undefined;
     if (old.id !== oldId || current.id !== master.id || occurrence.id !== active.id
       || old.status !== "confirmed" || current.status !== "confirmed" || occurrence.status !== "confirmed"
       || old.recurringEventId || current.recurringEventId || occurrence.recurringEventId !== current.id
@@ -3480,6 +3539,7 @@ export class Synchronizer {
       || (original - start) % (7 * day) !== 0
       || ["SU","MO","TU","WE","TH","FR","SA"][new Date(start).getUTCDay()] !== successorRule.weekday
       || historicalRule.until !== new Date(start - day).toISOString().slice(0, 10).replace(/-/g, "")
+      || successorUntil === undefined || successorUntil < start || original > successorUntil
       || liveTask.id !== task.id || liveTask.project_id !== projectId || liveTask.is_completed
       || liveTask.is_deleted || liveTask.completed_at || !liveTask.due?.is_recurring
       || !sameCalendarDeltaTaskEvidence(task, liveTask)
@@ -3796,6 +3856,16 @@ export class Synchronizer {
       ? await verifiedCalendarOwnedRecurrence(master, instances, calendarTimeZone,
         calendar.listExplicitSeriesExceptions?.bind(calendar))
       : undefined;
+    // A bounded weekly successor can participate in a verified split only as
+    // cadence evidence. Keep the original bounded master for lineage, ETag,
+    // history, and UNTIL checks; never pass this unbounded clone to projection
+    // or recurrence-equivalence decisions elsewhere in reconciliation.
+    const splitCadenceMaster = !calendarRecurrence && calendarTimeZone
+      ? boundedWeeklyCadenceMaster(master) : undefined;
+    const splitCadenceRecurrence = splitCadenceMaster && calendarTimeZone
+      ? await verifiedCalendarOwnedRecurrence(splitCadenceMaster, instances, calendarTimeZone,
+        calendar.listExplicitSeriesExceptions?.bind(calendar))
+      : undefined;
     if (!calendarRecurrence) {
       await this.state.audit(delivery.profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id, reason: finiteWeekly
@@ -3921,6 +3991,13 @@ export class Synchronizer {
     // An exact provider identity must never silently become a different task,
     // even when it belongs to another project/profile or is now a one-off.
     const conflictingIds = [...new Set(candidates.filter((id) => id !== task?.id).concat(sharedTaskIds.filter((id) => id !== task?.id)))];
+    if (task?.due?.is_recurring && !calendarRecurrence && splitCadenceRecurrence && active
+      && !conflictingIds.length && startsMatch(active, task)) {
+      const stale = await this.providerMappingByTask(delivery.profile, task.id, todoist);
+      if (stale?.masterEventId && stale.masterEventId !== master.id
+        && await this.repairStaleWeeklySplit(delivery, stale, master, active, task,
+          splitCadenceRecurrence, calendarTimeZone, calendar, todoist)) return "repaired";
+    }
     const exactCalendarRuleEdit = Boolean(task?.due?.is_recurring && task.due.string && calendarRecurrence
       && existing?.taskId === task.id && existing.masterEventId === master.id
       && (existing.seriesId === seriesId
