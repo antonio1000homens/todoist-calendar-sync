@@ -3,7 +3,7 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
-import { Todoist } from "../dist/providers.js";
+import { Todoist, GoogleCalendar } from "../dist/providers.js";
 
 const HOME = profiles.home.todoistProjectId;
 const WORK = profiles.work.todoistProjectId;
@@ -2133,4 +2133,37 @@ test("fresh completion retirement refuses reopening, replacement and foreign own
     assert.equal(f.operations.includes("delete-project-comment"), false);
     assert.equal(f.comment.is_deleted, false);
   }
+});
+
+test("multi-day timed conversion is blocked and later independent mapping continues", async () => {
+  const m = mapping();
+  const original = task({ due: { date: "2026-12-18" } });
+  const changed = task({ due: { date: "2026-12-18T19:50:00" } });
+  const e = event({ start: { date: "2026-12-18" }, end: { date: "2026-12-26" }, etag: '"one"' });
+  const m2 = { ...m, taskId: "task-2", eventId: "event-2", commentId: "comment-2" };
+  const t2 = task({ id: "task-2" });
+  const e2 = event({ id: "event-2", extendedProperties: { shared: { taskId: "task-2" } } });
+  const state = new FakeState(m);
+  const store = new FakeStore(m, baseline(original, e));
+  store.mappings.push(m2);
+  const clients = fakeClients({ listedTasks: [changed, t2], taskById: new Map([[changed.id, changed], [t2.id, t2]]),
+    calendarEvents: new Map([[e.id, e], [e2.id, e2]]) });
+  const factory = clients.factory;
+  let patches = 0;
+  clients.factory = async profile => {
+    const pair = await factory(profile);
+    const adapter = new GoogleCalendar({}, "synthetic-calendar");
+    adapter.getEvent = pair.calendar.getEvent;
+    adapter.request = async () => { patches++; throw new Error("unexpected provider PATCH"); };
+    pair.calendar.upsertEvent = adapter.upsertEvent.bind(adapter);
+    return pair;
+  };
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+  assert.equal(result.counts.blocked, 1);
+  assert.equal(result.counts.baseline, 1);
+  assert.equal(patches, 0);
+  assert.equal(clients.metrics.todoistUpdates.length, 0);
+  assert.equal(clients.metrics.calendarDeletes.length, 0);
+  assert.equal(clients.metrics.todoistDeletes.length, 0);
+  assert.ok(state.audits.some(a => a.action === "todoist_snapshot_reconcile_calendar_duration_conflict"));
 });
