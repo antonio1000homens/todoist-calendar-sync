@@ -2,7 +2,7 @@ import { createHash, createSign, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileForTodoistProject, profiles, todoistProjectForToken } from "./config.js";
 import { buildProjectMappingIndex, findProjectMappingComment, mappingFromProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, updateLegacyMetadataMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
-import { CalendarCorrelationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
+import { CalendarCorrelationConflictError, CalendarDurationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import type { CalendarEvent, GoogleCredentials, Mapping, Profile, TodoistTask } from "./types.js";
 
@@ -931,6 +931,27 @@ export class GoogleCalendar {
     const body: Record<string, unknown> = { extendedProperties };
     for (const field of ["summary", "description", "start", "end", "recurrence"] as const) {
       if (event[field] !== undefined) body[field] = event[field];
+    }
+    // Google PATCH merges nested objects: omitting the old date/dateTime
+    // leaves both representations in place after an all-day/timed conversion.
+    // Explicitly clear only the obsolete field when the representation changes.
+    // A multi-day all-day span is Calendar-owned duration (#117). Do not let
+    // an inferred timed projection collapse it to a short default appointment.
+    if (current.start?.date && !current.start.dateTime && current.end?.date
+      && event.start?.dateTime && !event.start.date && event.end?.dateTime && !event.end.date) {
+      const oldDuration = Date.parse(current.end.date) - Date.parse(current.start.date);
+      const newDuration = Date.parse(event.end.dateTime) - Date.parse(event.start.dateTime);
+      if (oldDuration > 86_400_000 && (!Number.isFinite(newDuration) || newDuration < oldDuration))
+        throw new CalendarDurationConflictError();
+    }
+    for (const boundary of ["start", "end"] as const) {
+      const before = current[boundary];
+      const after = event[boundary];
+      if (!before || !after) continue;
+      if (before.date && !before.dateTime && after.dateTime && !after.date)
+        body[boundary] = { ...after, date: null };
+      else if (before.dateTime && !before.date && after.date && !after.dateTime)
+        body[boundary] = { ...after, dateTime: null };
     }
     return this.request<CalendarEvent>(
       `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(eventId)}`,

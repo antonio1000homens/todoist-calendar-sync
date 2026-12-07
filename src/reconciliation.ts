@@ -11,7 +11,7 @@ import { AmbiguousCalendarLinkError, GoogleCalendar, Todoist } from "./providers
 import { StateRepository } from "./repository.js";
 import { reviewCaseEvidenceIds } from "./deleted-review-identities.js";
 import { isMutationBudgetExhausted } from "./mutation-budget.js";
-import { ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
+import { CalendarDurationConflictError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
 import { normalizedText } from "./security.js";
 import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasCanonicalState, startsMatch, Synchronizer, toCalendarEvent, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
@@ -674,6 +674,14 @@ export class SnapshotReconciler {
   }
 
   private async handleCandidateError(profile:Profile,error:unknown,context:ReconciliationFailureContext):Promise<ReconcileOutcome> {
+    if (error instanceof CalendarDurationConflictError && context.stage === "mapped") {
+      // The adapter rejected the projected change before any Calendar PATCH.
+      // Preserve both resources and expose an actionable, item-scoped block.
+      await this.state.audit(profile, "todoist_snapshot_reconcile_calendar_duration_conflict", {
+        taskId: context.taskId, eventId: context.eventId, reason: "multi_day_all_day_to_timed_duration_loss",
+      });
+      return "blocked";
+    }
     if (!(error instanceof VerifiedDeletionCleanupError)) return this.rethrowCandidateError(profile,error,context);
     const detail=reconciliationFailureDetails(new ReconciliationItemError(error,context));
     logEvent("todoist_snapshot_reconcile_cleanup_blocked",{profile,...detail},"reconciliation");
