@@ -742,7 +742,7 @@ test("exact Todoist 404 prevents an unmapped stale list snapshot from creating a
 
   const result = await makeReconciler({ state, store, clients }).reconcile("home");
 
-  assert.equal(result.counts.noop, 1);
+  assert.equal(result.counts.noop, 1, JSON.stringify(result.counts));
   assert.equal(clients.metrics.calendarUpdates.length, 0);
   assert.equal(clients.metrics.todoistUpdates.length, 0);
   assert.equal(state.audits.some(audit => audit.action === "todoist_snapshot_reconcile_inactive_task_ignored"
@@ -1877,6 +1877,43 @@ for (const scenario of ["safe", "scoped_project_only", "identity_conflict", "tra
     assert.deepEqual(clients.metrics.todoistDeletes,[]);
   });
 }
+
+test("active future occurrence alias matching the canonical recurring mapping is a no-op", async () => {
+  const masterId = "recurring-master";
+  const activeInstanceId = `${masterId}_20991212`;
+  const taskId = "recurring-task";
+  const seriesId = "recurring-series";
+  const canonical = {
+    ...mapping(), profile: "home", projectId: HOME, taskId, eventId: masterId,
+    projectCommentId: "master-comment", mappingRevision: 7, seriesId,
+    masterEventId: masterId, activeInstanceId,
+  };
+  const active = {
+    ...canonical, eventId: activeInstanceId, projectCommentId: "active-comment",
+  };
+  const projectComment = {
+    id: active.projectCommentId, project_id: HOME, content: serializeMappingComment(active, HOME),
+  };
+  const recurringTask = task({ id: taskId,
+    due: { date: "2099-12-12", string: "every year", is_recurring: true } });
+  const state = new FakeState(canonical);
+  state.purgeObsoleteLegacyOccurrenceAlias = async () => {
+    throw new Error("the active occurrence must not enter obsolete-alias cleanup");
+  };
+  const store = new FakeStore();
+  const clients = fakeClients({ listedTasks: [recurringTask], taskById: new Map([[taskId, recurringTask]]),
+    calendarEvents: new Map(), projectComment });
+
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+
+  assert.equal(result.counts.noop, 1, JSON.stringify(result.counts));
+  assert.equal(result.counts.blocked, 0);
+  assert.deepEqual(clients.metrics.todoistUpdates, []);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+  assert.ok(state.audits.some(entry => entry.action === "todoist_snapshot_active_occurrence_alias_noop"));
+});
 
 for(const scenario of ["safe","reopened","recurring","young","foreign_claim","calendar_410","calendar_live","state_conflict","changed_comment"]){
   test("missing Calendar completed comment: "+scenario,async()=>{
