@@ -20,10 +20,10 @@ const audit=(id,detail={taskId:"task-dead",eventId:"event-dead"})=>({
   detail,
 });
 
-function fixture({child=sibling("incident-closed"),other,invalidPointer=false,race=false}={}){
+function fixture({parent=primary,child=sibling("incident-closed"),other,invalidPointer=false,race=false}={}){
   const auditPk=child?.sourceAuditKey;
   const records=new Map([
-    ["REVIEW_CASE#"+parentId,primary],
+    ["REVIEW_CASE#"+parentId,parent],
     ...(child?[["REVIEW_CASE#"+child.id,child]]:[]),
     ...(auditPk?[ [auditPk,audit(child.id)] ]:[]),
     ...(other?[["REVIEW_CASE#"+other.id,other],
@@ -74,6 +74,25 @@ test("#278 terminal deleted parent also retires exact coalesced child receipt, a
   const keys=ops.map(o=>o.Update?.Key||o.Delete?.Key||o.ConditionCheck?.Key||o.Put?.Item)
     .filter(Boolean).map(k=>k.pk+"|"+k.sk);
   assert.equal(new Set(keys).size,keys.length,"DynamoDB transaction cannot target a key more than once");
+});
+
+test("dismissed cases written with an empty operationId can complete verified cleanup",async()=>{
+  const f=fixture({
+    parent:{...primary,status:"dismissed",operationId:""},
+    child:sibling("incident-dismissed",{operationId:""}),
+  });
+  assert.equal(await f.store.resolveVerifiedDeletedCase(parentId,{
+    profile,taskIds:["task-dead"],eventIds:["event-dead"],
+  }),true);
+  const ops=f.tx();
+  const root=ops.find(o=>o.Update?.Key.pk==="REVIEW_CASE#"+parentId)?.Update;
+  const child=ops.find(o=>o.Update?.Key.pk==="REVIEW_CASE#incident-dismissed")?.Update;
+  assert.ok(root);
+  assert.ok(child);
+  for(const update of [root,child]){
+    assert.match(update.ConditionExpression,/\(attribute_not_exists\(operationId\) OR operationId = :empty\)/);
+    assert.equal(update.ExpressionAttributeValues[":empty"],"");
+  }
 });
 
 test("#278 active/foreign/unrelated coalesced incidents and audit evidence survive terminal parent",async()=>{

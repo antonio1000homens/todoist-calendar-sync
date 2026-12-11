@@ -787,11 +787,11 @@ export class ReviewStore {
     const items: ConstructorParameters<typeof TransactWriteCommand>[0]["TransactItems"] = [
       { Update: { TableName: reviewTable(), Key: key(`REVIEW_CASE#${caseId}`),
         UpdateExpression: "SET #status = :resolved, #result = :result, #title = :title, #reason = :reason, updatedAt = :now, expiresAt = :expiry REMOVE decision, taskId, eventId, sourceAuditKey, lookupPk, lookupSk, conflictKey, reconciliationGeneration, progressCheckpoint, coalescedInto, receiptCleanupFingerprint",
-        ConditionExpression: "#status = :old AND updatedAt = :version AND attribute_not_exists(operationId)"
+        ConditionExpression: "#status = :old AND updatedAt = :version AND (attribute_not_exists(operationId) OR operationId = :empty)"
           + (current.receiptCleanupFingerprint === undefined ? " AND attribute_not_exists(receiptCleanupFingerprint)" : " AND receiptCleanupFingerprint = :receiptCleanupFingerprint"),
         ExpressionAttributeNames: { "#status": "status", "#result": "result", "#title": "title", "#reason": "reason" },
         ExpressionAttributeValues: { ":resolved": "resolved", ":result": resolution, ":title": "Verified deletion", ":reason": "verified_deletion",
-          ":now": now, ":old": current.status, ":version": current.updatedAt,
+          ":now": now, ":old": current.status, ":version": current.updatedAt, ":empty": "",
           ":expiry": Math.floor(preparedAt / 1000) + 30 * 86400,
           ...(current.receiptCleanupFingerprint === undefined ? {} : {":receiptCleanupFingerprint":current.receiptCleanupFingerprint}) },
       } },
@@ -944,12 +944,12 @@ export class ReviewStore {
         // coalescing cancels all.
         items.push({Update:{TableName:reviewTable(),Key:key(`REVIEW_CASE#${id}`),
           UpdateExpression:"SET #status = :resolved, #result = :result, #title = :title, #reason = :reason, updatedAt = :now, expiresAt = :expiry REMOVE sourceAuditKey, lookupPk, lookupSk, conflictKey, coalescedInto, taskId, eventId, decision, reconciliationGeneration, progressCheckpoint",
-          ConditionExpression:"#status = :dismissed AND updatedAt = :version AND coalescedInto = :keeper AND sourceAuditKey = :audit AND conflictKey = :conflict AND attribute_not_exists(operationId)",
+          ConditionExpression:"#status = :dismissed AND updatedAt = :version AND coalescedInto = :keeper AND sourceAuditKey = :audit AND conflictKey = :conflict AND (attribute_not_exists(operationId) OR operationId = :empty)",
           ExpressionAttributeNames:{"#status":"status","#result":"result","#title":"title","#reason":"reason"},
           ExpressionAttributeValues:{":resolved":"resolved",":result":resolution,":title":"Verified deletion",
             ":reason":"verified_deletion",":dismissed":"dismissed",":version":child.updatedAt,
             ":keeper":caseId,":audit":child.sourceAuditKey,":conflict":current.conflictKey,
-            ":now":now,":expiry":Math.floor(preparedAt/1000)+30*86400},
+            ":now":now,":expiry":Math.floor(preparedAt/1000)+30*86400,":empty":""},
         }});
         items.push({Delete:{TableName:reviewTable(),
           Key:{pk:conflictPk,sk:`INCIDENT#${id}`},
@@ -1242,7 +1242,8 @@ export class ReviewStore {
           ConditionExpression:root.ConditionExpression,
           ExpressionAttributeNames:{"#status":"status"},
           ExpressionAttributeValues:{":old":root.ExpressionAttributeValues![":old"],
-            ":version":root.ExpressionAttributeValues![":version"],":fingerprint":fingerprint,
+            ":version":root.ExpressionAttributeValues![":version"],
+            ":empty":root.ExpressionAttributeValues![":empty"],":fingerprint":fingerprint,
             ...(root.ExpressionAttributeValues![":receiptCleanupFingerprint"]===undefined?{}:
               {":receiptCleanupFingerprint":root.ExpressionAttributeValues![":receiptCleanupFingerprint"]})}}});
         continue;
