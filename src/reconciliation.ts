@@ -2143,6 +2143,22 @@ export class SnapshotReconciler {
     const suffix=aliasId.startsWith(masterId+"_")?aliasId.slice(masterId.length+1):"";
     if (!/^\d{8}(?:T\d{6}Z)?$/.test(suffix)) return block("not_exact_occurrence_alias");
     const day=suffix.slice(0,8), date=`${day.slice(0,4)}-${day.slice(4,6)}-${day.slice(6,8)}`;
+    if (!Number.isFinite(Date.parse(date))) return block("invalid_occurrence_date");
+    // A project breadcrumb can legitimately point at the current occurrence
+    // while DynamoDB retains the canonical recurring master. That is not an
+    // obsolete alias to retire: require both records to agree on the active
+    // instance and series before treating the future occurrence as healthy.
+    const activeOccurrence=aliases[0];
+    if (persisted.masterEventId===masterId && persisted.activeInstanceId===aliasId
+      && persisted.seriesId && activeOccurrence.masterEventId===masterId
+      && activeOccurrence.activeInstanceId===aliasId
+      && activeOccurrence.seriesId===persisted.seriesId
+      && activeOccurrence.taskId===first.taskId && activeOccurrence.profile===profile
+      && activeOccurrence.projectId===profiles[profile].todoistProjectId) {
+      await this.state.audit(profile,"todoist_snapshot_active_occurrence_alias_noop",{
+        taskId:first.taskId,eventId:aliasId,masterEventId:masterId,seriesId:persisted.seriesId});
+      return "noop";
+    }
     if (!Number.isFinite(Date.parse(date)) || Date.parse(date+"T23:59:59Z")>=Date.now())
       return block("occurrence_not_historical");
     if (await this.state.explicitlyExcluded?.(profile,{taskId:first.taskId,eventId:aliasId})
