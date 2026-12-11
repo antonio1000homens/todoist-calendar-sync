@@ -12,9 +12,10 @@ const receipt=(i,profile="home")=>({
   identityRefs:{taskIds:["task-dead","task-live"],eventIds:["event-dead","event-live"],
     seriesIds:["event-dead","series-live"],extra:"keep"},
 });
-function fixture(count=121,manual){
+function fixture(count=121,manual,caseOverrides={}){
   let current={id:caseId,profile:"home",status:"open",title:"Conflict",reason:"todoist_unmapped_conflict",
-    taskId:"task-dead",eventId:"event-dead",createdAt:"2026-10-25T00:00:00Z",updatedAt:"2026-10-25T00:01:00Z"};
+    taskId:"task-dead",eventId:"event-dead",createdAt:"2026-10-25T00:00:00Z",updatedAt:"2026-10-25T00:01:00Z",
+    ...caseOverrides};
   const rows=Array.from({length:count},(_,i)=>receipt(i));
   let race=false,scans=0;
   const transactions=[];
@@ -102,6 +103,15 @@ test("#629 a failed conditional batch changes neither receipt nor case and resum
   f.race(false);
   for(let i=0;i<8&&f.current.status!=="resolved";i++)await f.store.resolveVerifiedDeletedCase(caseId,expected);
   assert.equal(f.current.status,"resolved");
+});
+
+test("dismissed receipt batches retain the empty-operationId guard value",async()=>{
+  const f=fixture(121,undefined,{status:"dismissed",operationId:""});
+  assert.equal(await f.store.resolveVerifiedDeletedCase(caseId,expected),false);
+  const root=f.transactions[0].find(op=>op.Update?.Key.pk===rootPk)?.Update;
+  assert.ok(root);
+  assert.match(root.ConditionExpression,/\(attribute_not_exists\(operationId\) OR operationId = :empty\)/);
+  assert.equal(root.ExpressionAttributeValues[":empty"],"");
 });
 
 test("#629 a competing foreign receipt beyond the batch capacity prevents every write",async()=>{
