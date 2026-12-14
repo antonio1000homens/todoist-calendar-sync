@@ -22,6 +22,20 @@ const deployRoleBootstrap = await readText("../infrastructure/bootstrap-deployme
 const legacyCutoverAuditSource = await readText("../scripts/legacy-erasure-cutover-audit.mjs");
 const deployScript = await readText("../deploy.sh");
 const productionWorkflow = await readText("../.github/workflows/deploy.yml");
+const productionE2e = await readText("../scripts/production-e2e.mjs");
+
+test("live Calendar acceptance falls back from missed push delivery to the deployed reconciliation worker", () => {
+  assert.match(productionE2e, /Math\.min\(timeoutMs, 60_000\)/);
+  assert.match(productionE2e, /calendar_push_projection_not_observed_requesting_reconciliation/);
+  assert.match(productionE2e, /reconcileAfterProviderEdit\(profile, timeoutMs, "production-e2e-calendar-projection"\)/);
+  assert.match(productionE2e, /calendar_reconciliation_projection_observed/);
+  assert.match(productionE2e, /calendar_recurrence_push_projection_not_observed_requesting_reconciliation/);
+  assert.match(productionE2e, /reconcileAfterProviderEdit\(profile, timeoutMs, "production-e2e-calendar-recurrence-projection"\)/);
+  assert.match(productionE2e, /calendar_recurrence_reconciliation_projection_observed/);
+  assert.match(productionE2e, /calendar_deletion_push_projection_not_observed_requesting_reconciliation/);
+  assert.match(productionE2e, /reconcileAfterProviderEdit\(profile, timeoutMs, "production-e2e-calendar-deletion-projection"\)/);
+  assert.match(productionE2e, /calendar_deletion_reconciliation_projection_observed/);
+});
 
 test("completed-history EventBridge rule is conditionally managed after SAM transform", () => {
   assert.match(template, /CompletedHistoryCleanupApply:[\s\S]*?Default:\s*"false"/);

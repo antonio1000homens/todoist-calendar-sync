@@ -254,12 +254,33 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!eventId) throw new Error("Google Calendar did not return an event ID");
     log("calendar_event_created", { profile });
 
-    const mirroredTask = await poll(
-      `${profile} Todoist projection creation`,
-      timeoutMs,
-      () => todoist.listTasks(config.todoistProjectId),
-      (tasks) => tasks.filter((task) => task.content === title).length === 1,
-    ).then((tasks) => tasks.find((task) => task.content === title));
+    let projectionTasks;
+    try {
+      // Google push notifications are a latency optimization, not the only
+      // route to convergence. Give the deployed webhook path a bounded chance
+      // to admit this live Calendar fixture before asking the same worker to
+      // discover it through ordinary reconciliation.
+      projectionTasks = await poll(
+        `${profile} Todoist projection creation`,
+        Math.min(timeoutMs, 60_000),
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === title).length === 1,
+      );
+      log("calendar_push_projection_observed", { profile });
+    } catch (error) {
+      if (!(error instanceof AcceptanceTimeoutError)
+        || error.stage !== `${profile} Todoist projection creation`) throw error;
+      log("calendar_push_projection_not_observed_requesting_reconciliation", { profile });
+      await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-projection");
+      projectionTasks = await poll(
+        `${profile} Todoist projection after reconciliation`,
+        timeoutMs,
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === title).length === 1,
+      );
+      log("calendar_reconciliation_projection_observed", { profile });
+    }
+    const mirroredTask = projectionTasks.find((task) => task.content === title);
     taskId = mirroredTask?.id;
     if (!taskId) throw new Error("Todoist projection did not expose a task ID");
     log("todoist_projection_created", { profile });
@@ -314,22 +335,38 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       await calendar.deleteEvent(eventId);
       log("calendar_event_deleted", { profile });
 
-      await poll(
-        `${profile} Todoist cleanup propagation`,
-        timeoutMs,
-        async () => {
-          try {
-            const task = await todoist.getTask(taskId);
-            // Todoist can keep a deleted-item tombstone readable by ID. Treat
-            // that terminal provider state as absence just like a 404.
-            return Boolean(task.is_deleted);
-          } catch (error) {
-            if (providerNotFound(error)) return true;
-            throw error;
-          }
-        },
-        Boolean,
-      );
+      const todoistDeletionObserved = async () => {
+        try {
+          const task = await todoist.getTask(taskId);
+          // Todoist can keep a deleted-item tombstone readable by ID. Treat
+          // that terminal provider state as absence just like a 404.
+          return Boolean(task.is_deleted);
+        } catch (error) {
+          if (providerNotFound(error)) return true;
+          throw error;
+        }
+      };
+      try {
+        await poll(
+          `${profile} Todoist cleanup propagation`,
+          Math.min(timeoutMs, 60_000),
+          todoistDeletionObserved,
+          Boolean,
+        );
+        log("calendar_deletion_push_projection_observed", { profile });
+      } catch (error) {
+        if (!(error instanceof AcceptanceTimeoutError)
+          || error.stage !== `${profile} Todoist cleanup propagation`) throw error;
+        log("calendar_deletion_push_projection_not_observed_requesting_reconciliation", { profile });
+        await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-deletion-projection");
+        await poll(
+          `${profile} Todoist cleanup after reconciliation`,
+          timeoutMs,
+          todoistDeletionObserved,
+          Boolean,
+        );
+        log("calendar_deletion_reconciliation_projection_observed", { profile });
+      }
 
       await poll(
         `${profile} provider correlation cleanup`,
@@ -496,12 +533,29 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!recurringEventId) throw new Error("Google Calendar did not return a recurring master ID");
     log("calendar_recurrence_created", { profile });
 
-    const recurringTask = await poll(
-      `${profile} recurring Todoist projection creation`,
-      timeoutMs,
-      () => todoist.listTasks(config.todoistProjectId),
-      (tasks) => tasks.filter((task) => task.content === recurringTitle && task.due?.is_recurring).length === 1,
-    ).then((tasks) => tasks.find((task) => task.content === recurringTitle && task.due?.is_recurring));
+    let recurringTasks;
+    try {
+      recurringTasks = await poll(
+        profile + " recurring Todoist projection creation",
+        Math.min(timeoutMs, 60_000),
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === recurringTitle && task.due?.is_recurring).length === 1,
+      );
+      log("calendar_recurrence_push_projection_observed", { profile });
+    } catch (error) {
+      if (!(error instanceof AcceptanceTimeoutError)
+        || error.stage !== profile + " recurring Todoist projection creation") throw error;
+      log("calendar_recurrence_push_projection_not_observed_requesting_reconciliation", { profile });
+      await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-recurrence-projection");
+      recurringTasks = await poll(
+        profile + " recurring Todoist projection after reconciliation",
+        timeoutMs,
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === recurringTitle && task.due?.is_recurring).length === 1,
+      );
+      log("calendar_recurrence_reconciliation_projection_observed", { profile });
+    }
+    const recurringTask = recurringTasks.find((task) => task.content === recurringTitle && task.due?.is_recurring);
     recurringTaskId = recurringTask?.id;
     let completedDue = recurringTask?.due?.datetime || recurringTask?.due?.date;
     if (!recurringTaskId || !completedDue) throw new Error("Recurring Todoist projection did not expose its ID and due");
@@ -1081,10 +1135,14 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
 
     const reconciliationState = new StateRepository();
     let reconciliationRequest;
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+    const reconciliationRequestDeadline = Date.now()
+      + Math.max(timeoutMs, (RECONCILIATION_STALL_LEASE_MS + 60_000) * 2);
+    let reconciliationRequestAttempt = 0;
+    while (Date.now() < reconciliationRequestDeadline) {
+      reconciliationRequestAttempt += 1;
       const currentReconciliation = await poll(
         `${profile} existing reconciliation finishes or becomes recoverable`,
-        Math.max(timeoutMs, RECONCILIATION_STALL_LEASE_MS + 60_000),
+        Math.max(1, reconciliationRequestDeadline - Date.now()),
         () => reconciliationState.getReconciliationState(profile),
         run => reconciliationCanBeRecovered(run),
       );
@@ -1103,8 +1161,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         );
       } catch (error) {
         if (error?.message !== `Unable to request reconciliation for ${profile} because state changed repeatedly`
-          || attempt === 9) throw error;
-        log("reconciliation_request_state_changed_retry", { profile, attempt: attempt + 1 });
+          || Date.now() >= reconciliationRequestDeadline) throw error;
+        log("reconciliation_request_state_changed_retry", { profile, attempt: reconciliationRequestAttempt });
         await sleep(500);
         continue;
       }
@@ -1115,14 +1173,21 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           errorName: reconciliationRequest.enqueueErrorName || "unknown",
           ...(reconciliationRequest.enqueueErrorStatus
             ? { status: reconciliationRequest.enqueueErrorStatus } : {}),
-          attempt: attempt + 1,
+          attempt: reconciliationRequestAttempt,
         });
-        if (attempt === 9) throw new Error("Post-completion reconciliation queue admission failed");
+        if (Date.now() >= reconciliationRequestDeadline) {
+          throw new Error("Post-completion reconciliation queue admission failed");
+        }
         await sleep(500);
+      } else {
+        log("post_completion_reconciliation_coalesced", {
+          profile, attempt: reconciliationRequestAttempt,
+          status: currentReconciliation?.status || "unknown",
+        });
       }
     }
     if (!reconciliationRequest?.queued) {
-      throw new Error("Post-completion reconciliation kept coalescing without an independently queued pass");
+      throw new AcceptanceTimeoutError("independently queued post-completion reconciliation");
     }
     const reconciliationRun = await waitForReconciliationCompletion({
       state: reconciliationState,

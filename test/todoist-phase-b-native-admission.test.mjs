@@ -87,10 +87,12 @@ test("existing mapping, provider alias, recovery, edits, stale replay and task s
   const versionMismatch={...base,eventName:"item:updated",providerReadback:task(undefined,undefined,{updated_at:"2026-11-08T09:19:30Z"})};
   assert.equal(admitNewTodoistPhaseBNative(versionMismatch).admitted,false);
 });
-test("refuse overdue, unverified timed, completion-relative, unsupported finite and month-end drift",()=>{
+test("refuse overdue, timezone-mismatched timed, completion-relative, unsupported finite and month-end drift",()=>{
   for(const source of [
     task("2026-01-02"),
-    task("2027-01-02T09:00:00"),
+    task("2027-01-02T09:00:00", "every 2, 15, 27", {
+      due: { date: "2027-01-02T09:00:00", timezone: "UTC", string: "every 2, 15, 27", is_recurring: true },
+    }),
     task("2027-01-02","every! 2 days"),
     task("2027-01-02","every 2,15,27 until 31 Dec"),
     task("2027-01-29","every 29, 30, 31"),
@@ -123,6 +125,18 @@ test("Todoist due.date timed values are parsed as instants, even when due.dateti
   const floating={...timed,due:{...timed.due,date:"2027-03-26T09:00:00"}};
   assert.equal(todoistPhaseBCandidate(floating,{start:anchor.start,
     source:"verified_original_schedule"}).reason,"invalid_or_unverified_due");
+});
+
+test("verified account timezone admits a floating timed due when Todoist omits its per-task timezone",()=>{
+  const floating = task("2027-03-26", "every Friday at 9am", {
+    due: { date: "2027-03-26T09:00:00", string: "every Friday at 9am", is_recurring: true },
+  });
+  const plan = admitNewTodoistPhaseBNative(evidence(floating));
+  assert.equal(plan.admitted, true, JSON.stringify(plan));
+  assert.equal(plan.rule, "RRULE:FREQ=WEEKLY;BYDAY=FR");
+  const mismatched = structuredClone(floating);
+  mismatched.due.timezone = "UTC";
+  assert.equal(admitNewTodoistPhaseBNative(evidence(mismatched)).admitted, false);
 });
 
 test("timed weekly creation requires timezone agreement and verifies occurrences across DST", () => {
@@ -162,6 +176,15 @@ test("timed weekly creation requires timezone agreement and verifies occurrences
   assert.deepEqual(verifyInitialPhaseBCalendarWrite(plan, source, { master, instances,
     explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }),
   { accepted: true, reason: "calendar_provider_readback_verified" });
+  const floatingAnchorReadback = structuredClone(master);
+  floatingAnchorReadback.extendedProperties.shared.todoistAnchorEnd = "2027-03-26T09:30:00";
+  assert.deepEqual(verifyInitialPhaseBCalendarWrite(plan, source, { master: floatingAnchorReadback, instances,
+    explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }),
+  { accepted: true, reason: "calendar_provider_readback_verified" });
+  floatingAnchorReadback.extendedProperties.shared.todoistAnchorEnd = "2027-03-26T10:30:00";
+  assert.equal(verifyInitialPhaseBCalendarWrite(plan, source, { master: floatingAnchorReadback, instances,
+    explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }).reason,
+  "master_identity_or_anchor_drift");
   assert.equal(admitNewTodoistPhaseBNative({ ...evidence(source), calendarTimeZone: "UTC" }).admitted, false);
 });
 
