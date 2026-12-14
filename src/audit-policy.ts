@@ -24,6 +24,9 @@ const SIGNIFICANT_EXACT_ACTIONS = new Set([
 
 const ROUTINE_EXACT_ACTIONS = new Set([
   "todoist_snapshot_reconcile_baseline_established",
+  // Completion subscriptions are disabled. Any stale completion delivery that
+  // still reaches the worker is a local no-op, not a reconciliation incident.
+  "todoist_completion_local_only",
   // Unsupported recurrence is an intentional non-mutating result. Retaining
   // it as a conflict would recreate the permanent review loop the provider
   // native engine is meant to remove; the source and any existing mirror are
