@@ -34,6 +34,28 @@ test("alternate Friday and normalized quarterly aliases use anchored exact rules
     assert.equal(quarter.rule,"RRULE:FREQ=MONTHLY;INTERVAL=3");
   }
 });
+test("common all-day recurrence families are admitted only with exact normalized semantics", () => {
+  const cases = [
+    ["2027-01-02", "every day", "RRULE:FREQ=DAILY"],
+    ["2027-01-04", "every weekday", "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"],
+    ["2027-01-04", "every 2 weeks on Monday and Wednesday", "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"],
+    ["2027-01-15", "every 15th", "RRULE:FREQ=MONTHLY;BYMONTHDAY=15"],
+    ["2027-01-05", "every first Tuesday", "RRULE:FREQ=MONTHLY;BYDAY=1TU"],
+    ["2027-06-11", "every June 11", "RRULE:FREQ=YEARLY;BYMONTHDAY=11;BYMONTH=6"],
+    ["2027-06-11", "every year", "RRULE:FREQ=YEARLY"],
+  ];
+  for (const [due, phrase, expected] of cases) {
+    const admitted = admitNewTodoistPhaseBNative(evidence(task(due, phrase)));
+    assert.equal(admitted.admitted, true, `${phrase}: ${JSON.stringify(admitted)}`);
+    assert.equal(admitted.rule, expected, phrase);
+  }
+});
+test("finite all-day recurrence is admitted with an inclusive bounded native rule", () => {
+  const source = task("2027-01-01", "every Friday until 2027-01-15");
+  const admitted = admitNewTodoistPhaseBNative(evidence(source));
+  assert.equal(admitted.admitted, true, JSON.stringify(admitted));
+  assert.equal(admitted.rule, "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270115");
+});
 test("supported recurrence repair uses the fresh current due as its new anchor",()=>{
   const source=task("2027-06-11","every June 11",{updated_at:"2026-11-26T10:42:42Z"});
   const repair=evidence(source,structuredClone(source));
@@ -65,12 +87,12 @@ test("existing mapping, provider alias, recovery, edits, stale replay and task s
   const versionMismatch={...base,eventName:"item:updated",providerReadback:task(undefined,undefined,{updated_at:"2026-11-08T09:19:30Z"})};
   assert.equal(admitNewTodoistPhaseBNative(versionMismatch).admitted,false);
 });
-test("refuse overdue, timed, completion-relative, unsupported finite and month-end drift",()=>{
+test("refuse overdue, unverified timed, completion-relative, unsupported finite and month-end drift",()=>{
   for(const source of [
     task("2026-01-02"),
     task("2027-01-02T09:00:00"),
     task("2027-01-02","every! 2 days"),
-    task("2027-01-02","every 2,15,27 until 31 Dec 2027"),
+    task("2027-01-02","every 2,15,27 until 31 Dec"),
     task("2027-01-29","every 29, 30, 31"),
     task("2027-01-31","every quarter"),
     task("2027-01-31","every 3 months"),
@@ -103,6 +125,41 @@ test("Todoist due.date timed values are parsed as instants, even when due.dateti
     source:"verified_original_schedule"}).reason,"invalid_or_unverified_due");
 });
 
+test("timed weekly creation requires timezone agreement and verifies occurrences across DST", () => {
+  const source = task("2027-03-26", "every Friday", {
+    updated_at: "2026-11-08T09:19:00Z",
+    due: { date: "2027-03-26T09:00:00Z", datetime: "2027-03-26T09:00:00Z",
+      timezone: "Europe/London", string: "every Friday", is_recurring: true },
+  });
+  const plan = admitNewTodoistPhaseBNative(evidence(source));
+  assert.equal(plan.admitted, true, JSON.stringify(plan));
+  assert.equal(plan.rule, "RRULE:FREQ=WEEKLY;BYDAY=FR");
+  assert.equal(plan.anchor.timeZone, "Europe/London");
+  assert.equal(plan.readbackWindowStart, "2027-03-25T00:00:00Z");
+  assert.equal(plan.readbackWindowEnd, "2027-04-11T00:00:00Z");
+  const master = {
+    id: "timed-master", etag: "timed-etag", status: "confirmed",
+    start: { dateTime: "2027-03-26T09:00:00Z", timeZone: "Europe/London" },
+    end: { dateTime: "2027-03-26T09:30:00Z", timeZone: "Europe/London" },
+    recurrence: [plan.rule],
+    extendedProperties: { shared: { taskId: source.id, todoistRecurrence: source.due.string.toLowerCase(),
+      todoistAnchorStart: source.due.datetime, todoistAnchorAllDay: "false",
+      todoistAnchorEnd: "2027-03-26T09:30:00Z", todoistAnchorTimeZone: "Europe/London",
+      todoistPhaseBVersion: "1" } },
+  };
+  const instances = ["2027-03-26T09:00:00Z", "2027-04-02T08:00:00Z", "2027-04-09T08:00:00Z"]
+    .map((dateTime, index) => {
+      const end = new Date(Date.parse(dateTime) + 30 * 60_000).toISOString();
+      const start = { dateTime, timeZone: "Europe/London" };
+      return { id: `timed-${index}`, recurringEventId: master.id, status: "confirmed",
+        originalStartTime: start, start, end: { dateTime: end, timeZone: "Europe/London" } };
+    });
+  assert.deepEqual(verifyInitialPhaseBCalendarWrite(plan, source, { master, instances,
+    explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }),
+  { accepted: true, reason: "calendar_provider_readback_verified" });
+  assert.equal(admitNewTodoistPhaseBNative({ ...evidence(source), calendarTimeZone: "UTC" }).admitted, false);
+});
+
 test("strict Phase B Calendar provider admission requires exact master and instances",()=>{
   const source=task();
   const plan=admitNewTodoistPhaseBNative(evidence(source));
@@ -114,7 +171,7 @@ test("strict Phase B Calendar provider admission requires exact master and insta
     extendedProperties:{shared:{
       taskId:source.id,
       todoistRecurrence:source.due.string,
-      todoistAnchorStart:"2027-01-02",todoistAnchorEnd:"2027-01-03",todoistPhaseBVersion:"1",
+      todoistAnchorStart:"2027-01-02",todoistAnchorEnd:"2027-01-03",todoistAnchorAllDay:"true",todoistPhaseBVersion:"1",
     }},
   };
   const instances=["2027-01-02","2027-01-15","2027-01-27"].map((date,i)=>({
@@ -150,7 +207,8 @@ test("Phase B master create uses its deterministic Calendar identity and never c
   const taskId="task-290", eventId="ab".repeat(16);
   const event={id:eventId,status:"confirmed",start:{date:"2027-01-02"},end:{date:"2027-01-03"},
     recurrence:["RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27"],extendedProperties:{shared:{
-      taskId,todoistRecurrence:"every month on the 2nd, 15th, and 27th",todoistAnchorStart:"2027-01-02",todoistPhaseBVersion:"1",
+      taskId,todoistRecurrence:"every month on the 2nd, 15th, and 27th",todoistAnchorStart:"2027-01-02",
+      todoistAnchorAllDay:"true",todoistPhaseBVersion:"1",
     }}};
   const calls=[];
   const previous=globalThis.fetch;
@@ -183,4 +241,33 @@ test("Phase B master create uses its deterministic Calendar identity and never c
     assert.equal(retry.event.id,eventId);
     assert.equal(calls.filter(call=>call.url.endsWith("/events")&&call.init.method==="POST").length,2);
   } finally { globalThis.fetch=previous; }
+});
+
+test("Google Calendar creates an anchored timed native recurrence with the verified IANA zone", async () => {
+  const event = { id: "cd".repeat(16), status: "confirmed",
+    start: { dateTime: "2027-03-26T09:00:00Z", timeZone: "Europe/London" },
+    end: { dateTime: "2027-03-26T09:30:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR"],
+    extendedProperties: { shared: { taskId: "timed-task", todoistRecurrence: "every friday",
+      todoistAnchorStart: "2027-03-26T09:00:00Z", todoistAnchorEnd: "2027-03-26T09:30:00Z",
+      todoistAnchorAllDay: "false", todoistAnchorTimeZone: "Europe/London", todoistPhaseBVersion: "1" } } };
+  let submitted;
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    if (String(input) === "https://oauth2.googleapis.com/token")
+      return new Response(JSON.stringify({ access_token: "test-token" }), { status: 200 });
+    submitted = JSON.parse(init.body);
+    return new Response(JSON.stringify({ ...event, etag: "timed-master-etag" }), { status: 200 });
+  };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "client", client_secret: "secret", refresh_token: "refresh" }, "calendar");
+    const result = await calendar.createTodoistPhaseBNativeMasterOnce(event);
+    assert.equal(result.created, true);
+    assert.equal(submitted.start.timeZone, "Europe/London");
+    assert.equal(submitted.start.dateTime, event.start.dateTime);
+    assert.equal(result.event.recurrence[0], event.recurrence[0]);
+    await assert.rejects(calendar.createTodoistPhaseBNativeMasterOnce({
+      ...event, start: { ...event.start, timeZone: "UTC" },
+    }), /anchored deterministic identity/);
+  } finally { globalThis.fetch = previous; }
 });

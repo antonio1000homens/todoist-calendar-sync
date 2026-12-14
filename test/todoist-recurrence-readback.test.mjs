@@ -23,3 +23,13 @@ test("recurrence readback rejects extra rules and explicit exception components"
     assert.equal(calendarRecurrenceMatchesTodoist(altered, task), false, component);
   }
 });
+
+test("finite Todoist end boundaries participate in recurrence readback parity", () => {
+  const finiteTask = { due: { date: "2027-01-01", is_recurring: true,
+    string: "every Friday starting 1 Jan 2027 until 15 Jan 2027" } };
+  const finiteMaster = { start: { date: "2027-01-01" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270115"] };
+  assert.equal(calendarRecurrenceMatchesTodoist(finiteMaster, finiteTask), true);
+  assert.equal(calendarRecurrenceMatchesTodoist({ ...finiteMaster,
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR"] }, finiteTask), false);
+});

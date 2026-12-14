@@ -322,6 +322,18 @@ test("scheduled reconciliation repairs a Todoist-native series from exact provid
   const task = recurringTask("2026-09-14", "Water plants", "2026-09-14T10:05:00Z", "every month");
   const { state, sync, upserts, events, todoist, calendar } = fixture();
   currentTodoistTask = task;
+  // This fixture models Todoist as the later of two divergent provider edits.
+  // Give Calendar a comparable timestamp so reconciliation can choose the
+  // actual latest edit rather than relying on an unavailable-time tie-break.
+  events.get(MASTER_ID).updated = "2026-09-14T09:00:00Z";
+  const calendarUpsertEvent = calendar.upsertEvent.bind(calendar);
+  calendar.upsertEvent = async (payload, existingId) => {
+    const updated = await calendarUpsertEvent(payload, existingId);
+    if (existingId !== MASTER_ID) return updated;
+    const withTimestamp = { ...updated, updated: "2026-09-14T09:00:00Z" };
+    events.set(MASTER_ID, withTimestamp);
+    return structuredClone(withTimestamp);
+  };
   const projectId = profiles[PROFILE].todoistProjectId;
   const previousTask = recurringTask("2026-09-14", "Water plants", "2026-09-14T09:00:00Z", "every monday");
   const commentMapping = { ...state.mapping, projectId, mappingRevision: 1,

@@ -170,8 +170,8 @@ test("supported recurring item:updated self-heals a missing Calendar counterpart
   assert.equal(f.creates.length,1,"repeated repair must reuse the verified provider pair");
 }));
 
-test("recurrence outside the native admission families is not flattened into a one-off Calendar event",()=>withGate(true,async()=>{
-  const source={...task,due:{date:"2027-01-10",is_recurring:true,string:"every 2 years"}};
+test("completion-relative recurrence is not flattened into a one-off Calendar event",()=>withGate(true,async()=>{
+  const source={...task,due:{date:"2027-01-10",is_recurring:true,string:"every! 2 years"}};
   const f=setup({sourceTask:source});
   await f.sync.process({...f.delivery,id:"unsupported-new-recurrence",body:JSON.stringify({
     event_name:"item:added",event_data:source,

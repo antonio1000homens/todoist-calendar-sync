@@ -229,7 +229,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
   const recurringTitle = `[E2E ${token}] Calendar daily recurrence`;
   const reverseTitle = `[E2E ${token}] Todoist to Calendar creation`;
   const reverseDue = new Date(start.getTime() + 2 * 60 * 60 * 1000).toISOString();
-  const todoistRecurringTitle = `[E2E ${token}] Todoist daily recurrence`;
+  const todoistRecurringTitle = `[E2E ${token}] Todoist timed weekly recurrence`;
   let eventId;
   let taskId;
   let reverseEventId;
@@ -411,7 +411,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       content: todoistRecurringTitle,
       description: "Disposable todoist-calendar-sync production recurring acceptance item. Safe to delete.",
       project_id: config.todoistProjectId,
-      due: { string: "every day", is_recurring: true },
+      due: { string: "every Friday at 9am", is_recurring: true },
     });
     todoistRecurringTaskId = todoistRecurringTask.id;
     if (!todoistRecurringTaskId || !todoistRecurringTask.due?.is_recurring) {
@@ -425,6 +425,26 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     );
     todoistRecurringEventId = todoistRecurringEvent.id;
     if (!todoistRecurringEventId) throw new Error("Todoist-originated Calendar series did not expose its master ID");
+    const [todoistTimedMaster, todoistTimedInstances] = await Promise.all([
+      calendar.getEvent(todoistRecurringEventId),
+      calendar.listInstancesInWindow(todoistRecurringEventId,
+        new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+        new Date(Date.now() + 35 * 24 * 60 * 60 * 1000).toISOString()),
+    ]);
+    const timedOccurrences = todoistTimedInstances.filter(instance => instance.status === "confirmed"
+      && instance.recurringEventId === todoistRecurringEventId && instance.originalStartTime?.dateTime)
+      .sort((a, b) => Date.parse(a.originalStartTime.dateTime) - Date.parse(b.originalStartTime.dateTime));
+    if (!todoistTimedMaster.start?.dateTime || todoistTimedMaster.start.timeZone !== calendarTimeZone
+      || timedOccurrences.length < 3 || timedOccurrences.slice(0, 3).some(instance => {
+        const value = instance.originalStartTime.dateTime;
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+          timeZone: calendarTimeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+        }).formatToParts(new Date(value)).filter(part => part.type !== "literal")
+          .map(part => [part.type, part.value]));
+        return `${parts.hour}:${parts.minute}` !== "09:00";
+      })) {
+      throw new Error("Todoist timed weekly recurrence did not preserve its native 09:00 Calendar schedule");
+    }
     await poll(
       `${profile} Todoist-originated recurring provider correlation`,
       timeoutMs,
@@ -443,7 +463,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         && mapping.calendarId === config.calendarId
         && mapping.masterEventId === todoistRecurringEventId && mapping.seriesId === todoistRecurringTaskId,
     );
-    log("todoist_originated_recurrence_verified", { profile });
+    log("todoist_originated_timed_weekly_recurrence_verified", { profile, occurrencesVerified: 3 });
 
     if (cleanup) {
       await safeDeleteTodoist(todoist, todoistRecurringTaskId);
@@ -1266,6 +1286,9 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         const finiteInstancesBefore = await calendar.listInstancesInWindow(
           fixture.eventId, finiteWindowStart, finiteWindowEnd,
         );
+        const finiteMappingBefore = await providerMapping(
+          todoist, config.todoistProjectId, fixture.eventId, fixture.taskId,
+        );
         if (!finiteDue || !finiteTask.due?.is_recurring) {
           throw new Error("Finite weekly task did not expose its native recurring due");
         }
@@ -1284,6 +1307,38 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
                 && (task.due?.datetime || task.due?.date) !== finiteDue,
             );
             finiteDue = finiteTask.due?.datetime || finiteTask.due?.date;
+            if (completedIndex === 0) {
+              const reconciliation = await reconcileAfterProviderEdit(
+                profile, timeoutMs, "production-e2e-finite-completion",
+              );
+              if (reconciliation.status !== "succeeded") {
+                throw new Error("Ordinary reconciliation failed after finite Todoist completion");
+              }
+              const [task, tasks, mapping, master, instances] = await Promise.all([
+                todoist.getTask(fixture.taskId), todoist.listTasks(config.todoistProjectId),
+                providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+                calendar.getEvent(fixture.eventId),
+                calendar.listInstancesInWindow(fixture.eventId, finiteWindowStart, finiteWindowEnd),
+              ]);
+              const active = instances.find(item => item.id === mapping?.activeInstanceId);
+              const activeStart = active?.start?.dateTime || active?.start?.date;
+              const activeTasks = tasks.filter(item => item.content === fixture.title
+                && !item.is_deleted && !item.is_completed && !item.completed_at);
+              if (task.id !== fixture.taskId || !task.due?.is_recurring
+                || active?.id !== nextOccurrence.id || !sameProviderInstant(activeStart, finiteDue)
+                || activeTasks.length !== 1 || mapping?.taskId !== fixture.taskId
+                || mapping.masterEventId !== fixture.eventId
+                || mapping.completedThroughOriginalStart !== finiteMappingBefore?.completedThroughOriginalStart
+                || master.extendedProperties?.shared?.syncCompletedThrough
+                  !== finiteMasterBefore.extendedProperties?.shared?.syncCompletedThrough
+                || calendarSchedule(master, instances) !== calendarSchedule(finiteMasterBefore, finiteInstancesBefore)) {
+                throw new Error("Reconciliation after finite completion changed Calendar history or failed to keep one outstanding native task");
+              }
+              log("ordinary_reconciliation_after_finite_completion_verified", {
+                profile, taskIdPreserved: true, nextOccurrenceMapped: true,
+                calendarUnchanged: true, duplicateTaskCount: 0,
+              });
+            }
           } else {
             const terminal = await poll(
               `${profile} last finite Todoist occurrence completes without changing Calendar`, timeoutMs,
@@ -1645,25 +1700,64 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       log("recurrence_matrix_case_verified", { profile, cadence: fixture.cadence, nativeMasterPreserved: true });
     }
 
+    const finiteFixture = {
+      cadence: "todoist_finite_weekly",
+      title: `[E2E ${token}] Todoist finite weekly recurrence`,
+      eventId: undefined,
+      taskId: undefined,
+    };
+    recurrenceMatrixFixtures.push(finiteFixture);
+    const finiteStart = new Date(Date.now() + 9 * 24 * 60 * 60 * 1000);
+    finiteStart.setUTCHours(0, 0, 0, 0);
+    const finiteEnd = new Date(finiteStart.getTime() + 28 * 24 * 60 * 60 * 1000);
+    const finiteStartText = finiteStart.toISOString().slice(0, 10);
+    const finiteEndText = finiteEnd.toISOString().slice(0, 10);
+    const finiteTask = await todoist.upsertTask({
+      content: finiteFixture.title,
+      description: "Disposable finite recurrence fixture for production acceptance. Safe to delete.",
+      project_id: config.todoistProjectId,
+      due: { date: finiteStartText, string: `every week until ${finiteEndText}`, is_recurring: true },
+    });
+    finiteFixture.taskId = finiteTask.id;
+    if (!finiteTask.due?.is_recurring) throw new Error("Finite Todoist recurrence fixture was not natively recurring");
+    const finiteEvent = await poll(
+      `${profile} finite Todoist recurrence becomes a bounded native Calendar series`, timeoutMs,
+      () => calendar.findByTodoistTaskId(finiteFixture.taskId),
+      (event) => Boolean(event?.id && event.recurrence?.some((rule) => rule.includes(`UNTIL=${finiteEndText.replace(/-/g, "")}`))),
+    );
+    finiteFixture.eventId = finiteEvent.id;
+    const [finiteMapping, finiteTaskInventory] = await Promise.all([
+      providerMappingByTask(todoist, config.todoistProjectId, finiteFixture.taskId),
+      todoist.listTasks(config.todoistProjectId),
+    ]);
+    const finiteTaskCount = finiteTaskInventory.filter(task => task.content === finiteFixture.title
+      && !task.is_completed && !task.completed_at && task.due?.is_recurring).length;
+    if (!finiteMapping || finiteMapping.taskId !== finiteFixture.taskId
+      || finiteMapping.masterEventId !== finiteEvent.id || finiteTaskCount !== 1) {
+      throw new Error("Finite Todoist recurrence did not establish exactly one task, master and mapping");
+    }
+    const finiteOccurrences = await calendar.listInstancesInWindow(
+      finiteEvent.id,
+      new Date(finiteStart.getTime() - 24 * 60 * 60 * 1000).toISOString(),
+      new Date(finiteEnd.getTime() + 3 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    if (finiteOccurrences.length !== 5) throw new Error(`Finite Todoist recurrence expected five Calendar occurrences; observed ${finiteOccurrences.length}`);
+    log("todoist_finite_recurrence_verified", { profile, eventId: finiteEvent.id, occurrenceCount: finiteOccurrences.length });
     const unsupportedFixture = {
-      cadence: "todoist_finite_unsupported",
-      title: `[E2E ${token}] Todoist finite unsupported recurrence`,
+      cadence: "todoist_finite_ambiguous_unsupported",
+      title: `[E2E ${token}] Todoist ambiguous finite recurrence`,
       eventId: undefined,
       taskId: undefined,
     };
     recurrenceMatrixFixtures.push(unsupportedFixture);
-    const unsupportedUntilDate = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000);
-    const unsupportedUntil = new Intl.DateTimeFormat("en-US", {
-      month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
-    }).format(unsupportedUntilDate);
     const unsupportedTask = await todoist.upsertTask({
       content: unsupportedFixture.title,
-      description: "Disposable unsupported recurrence fixture for production acceptance. Safe to delete.",
+      description: "Disposable ambiguous finite recurrence fixture for production acceptance. Safe to delete.",
       project_id: config.todoistProjectId,
-      due: { string: `every 2 weeks until ${unsupportedUntil}`, is_recurring: true },
+      due: { string: "every 2 weeks ending 31 December", is_recurring: true },
     });
     unsupportedFixture.taskId = unsupportedTask.id;
-    if (!unsupportedTask.due?.is_recurring) throw new Error("Finite Todoist recurrence fixture was not natively recurring");
+    if (!unsupportedTask.due?.is_recurring) throw new Error("Ambiguous finite Todoist recurrence fixture was not natively recurring");
     const unsupportedNativeFixture = {
       cadence: "todoist_rrule_without_native_admission",
       title: `[E2E ${token}] Todoist RRULE without native admission`,

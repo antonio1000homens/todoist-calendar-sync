@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { profiles } from "../dist/config.js";
-import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
+import { providerRecurrenceChanges, providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { mappingFromProjectMappingComment, parseMappingComment, serializeDeletionTombstoneComment, serializeMappingComment } from "../dist/mapping-comments.js";
 import { isSafeCalendarDeletionReplay } from "../dist/safe-provider-replay.js";
 import {
@@ -1175,8 +1175,9 @@ function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, share
     const inventory = [previous, next];
     clients.calendar.listInstancesInWindow = async (id, start, end) => {
       assert.equal(id, MASTER);
-      return inventory.filter(event => Date.parse(event.start.dateTime) < Date.parse(end)
-        && Date.parse(event.end.dateTime) > Date.parse(start)).map(event => structuredClone(event));
+      const instant = value => Date.parse(value.dateTime || `${value.date}T00:00:00Z`);
+      return inventory.filter(event => instant(event.start) < Date.parse(end)
+        && instant(event.end) > Date.parse(start)).map(event => structuredClone(event));
     };
   }
   let calendarWrites = 0;
@@ -1224,6 +1225,37 @@ for (const todoistOrigin of [false, true]) {
     assert.equal(f.calendarWrites(), 1);
   });
 }
+
+test("finite Todoist-owned weekly series reconciles its advanced due without changing Calendar history", async () => {
+  const previous = { ...instance("finite-jan-01", "2027-01-01", "2027-01-02"), etag: "finite-jan-01-v1" };
+  const next = { ...instance("finite-jan-08", "2027-01-08", "2027-01-09"), etag: "finite-jan-08-v1" };
+  const f = nativeOutstandingFixture({ todoistOrigin: true, scenario: {
+    previous, next,
+    masterStart: { date: "2027-01-01" }, masterEnd: { date: "2027-01-02" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270122"],
+    dueString: "every Friday until 22 Jan 2027",
+  } });
+  assert.equal(f.clients.tasks.get("task-current").due.date, "2027-01-08");
+  assert.equal(f.clients.tasks.get("task-current").due.datetime, undefined);
+  assert.deepEqual(providerRecurrenceChanges(f.clients.tasks.get("task-current"), f.master,
+    f.readMapping().syncBaseline, f.readMapping()), { todoistChanged: false, calendarChanged: false });
+  const beforeRule = structuredClone(f.master.recurrence);
+  const beforeInstances = structuredClone([f.previous, f.next]);
+  const first = await f.sync.reconcile(PROFILE);
+  assert.equal(first.repaired, 1, JSON.stringify({ first, audits: f.state.audits }));
+  assert.equal(f.clients.tasks.size, 1);
+  assert.equal(f.readMapping().taskId, "task-current");
+  assert.equal(f.readMapping().activeInstanceId, next.id);
+  assert.equal(f.readMapping().completedThroughOriginalStart, undefined);
+  assert.deepEqual(f.master.recurrence, beforeRule);
+  assert.deepEqual([f.previous, f.next], beforeInstances);
+  assert.equal(f.state.completedProjections.length, 0);
+  assert.equal(f.clients.todoistUpserts.length, 0);
+  assert.equal(f.clients.recurringUpdates.length, 0);
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+  assert.deepEqual(f.master.recurrence, beforeRule);
+  assert.deepEqual([f.previous, f.next], beforeInstances);
+});
 
 test("native outstanding reconciliation recovers the exact Calendar-first partial write", async () => {
   const f = nativeOutstandingFixture();
