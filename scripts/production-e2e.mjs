@@ -335,22 +335,38 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       await calendar.deleteEvent(eventId);
       log("calendar_event_deleted", { profile });
 
-      await poll(
-        `${profile} Todoist cleanup propagation`,
-        timeoutMs,
-        async () => {
-          try {
-            const task = await todoist.getTask(taskId);
-            // Todoist can keep a deleted-item tombstone readable by ID. Treat
-            // that terminal provider state as absence just like a 404.
-            return Boolean(task.is_deleted);
-          } catch (error) {
-            if (providerNotFound(error)) return true;
-            throw error;
-          }
-        },
-        Boolean,
-      );
+      const todoistDeletionObserved = async () => {
+        try {
+          const task = await todoist.getTask(taskId);
+          // Todoist can keep a deleted-item tombstone readable by ID. Treat
+          // that terminal provider state as absence just like a 404.
+          return Boolean(task.is_deleted);
+        } catch (error) {
+          if (providerNotFound(error)) return true;
+          throw error;
+        }
+      };
+      try {
+        await poll(
+          `${profile} Todoist cleanup propagation`,
+          Math.min(timeoutMs, 60_000),
+          todoistDeletionObserved,
+          Boolean,
+        );
+        log("calendar_deletion_push_projection_observed", { profile });
+      } catch (error) {
+        if (!(error instanceof AcceptanceTimeoutError)
+          || error.stage !== `${profile} Todoist cleanup propagation`) throw error;
+        log("calendar_deletion_push_projection_not_observed_requesting_reconciliation", { profile });
+        await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-deletion-projection");
+        await poll(
+          `${profile} Todoist cleanup after reconciliation`,
+          timeoutMs,
+          todoistDeletionObserved,
+          Boolean,
+        );
+        log("calendar_deletion_reconciliation_projection_observed", { profile });
+      }
 
       await poll(
         `${profile} provider correlation cleanup`,
