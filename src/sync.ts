@@ -4927,6 +4927,19 @@ export class Synchronizer {
     const webhookTask = task;
     let lifecycle = todoistCalendarLifecycle(payload);
     if (!task?.id || !lifecycle) return;
+    // Todoist completion is local state. The revised recurring-sync contract
+    // deliberately disables completion subscriptions; if a queued or manually
+    // replayed completion delivery still arrives, it must not mutate Calendar,
+    // advance correlation progress, or write completion watermarks. A normal
+    // reconciliation reads the task's current outstanding due and converges
+    // the existing native series from that provider state instead.
+    if (lifecycle.reason === "completed" || lifecycle.reason === "uncompleted") {
+      return this.state.audit(delivery.profile, "todoist_completion_local_only", {
+        taskId: task.id,
+        event: payload.event_name,
+        reconciliationRequired: true,
+      });
+    }
     const projectCommentClient=(await this.clients(delivery.profile)).todoist;
     const projectComments=await projectCommentClient.listProjectComments(profiles[delivery.profile].todoistProjectId);
     // Every Todoist-origin Calendar update/delete holds this task's durable

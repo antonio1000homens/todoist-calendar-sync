@@ -208,37 +208,6 @@ test("ordinary Todoist deletion still deletes the tagged native Calendar series"
   assert.ok(f.state.audits.some(x=>x.action==="todoist_deleted_calendar_recurrence_projection"));
 }));
 
-test("Todoist completion retains the finished occurrence and advances within the same native master",()=>withGate(true,async()=>{
-  const f=setup();
-  await f.sync.process(f.delivery);
-  const masterId=f.state.mapping.masterEventId;
-  const oldTask=structuredClone(task);
-  task.due={...task.due,date:"2027-04-10"};
-  task.updated_at="2027-01-10T09:00:00Z";
-  const completedTask={...oldTask,is_completed:true,completed_at:"2027-01-10T09:00:00Z"};
-  await f.sync.process({...f.delivery,id:"complete-quarter",receivedAt:"2027-01-10T09:00:00Z",
-    body:JSON.stringify({event_name:"item:completed",event_data:completedTask,event_data_extra:{old_item:oldTask}})});
-  assert.equal(f.state.mapping.masterEventId,masterId);
-  assert.equal(f.state.mapping.activeInstanceId,"phase-b-instance-1");
-  assert.equal(f.state.completed[0].eventId,"phase-b-instance-0");
-  assert.equal(f.state.completed[0].originalStart,"2027-01-10");
-  const secondOld=structuredClone(task);
-  task.due={...task.due,date:"2027-07-10"};
-  task.updated_at="2027-04-10T09:00:00Z";
-  await f.sync.process({...f.delivery,id:"complete-quarter-second",receivedAt:"2027-04-10T09:00:00Z",
-    body:JSON.stringify({event_name:"item:completed",event_data:{...secondOld,is_completed:true},
-      event_data_extra:{old_item:secondOld}})});
-  assert.equal(f.state.mapping.masterEventId,masterId);
-  assert.equal(f.state.mapping.activeInstanceId,"phase-b-instance-2");
-  assert.equal(f.state.completed[1].eventId,"phase-b-instance-1");
-  assert.equal(f.state.completed[1].originalStart,"2027-04-10");
-  assert.equal(f.creates.length,1);
-  assert.equal(f.upserts.length,0);
-  assert.deepEqual(f.creates[0].recurrence,["RRULE:FREQ=MONTHLY;INTERVAL=3"]);
-  task.due={...task.due,date:"2027-01-10"};
-  task.updated_at="2026-11-09T11:59:00Z";
-}));
-
 test("mapping loss rediscovers the tagged master and restores exact provider correlation",()=>withGate(true,async()=>{
   const f=setup({lookupExisting:true});
   // Do not rely on a durable mapping: provider master is the independent proof.

@@ -525,119 +525,6 @@ test("classifies Todoist due removal separately from deletion and completion", (
   });
 });
 
-
-test("completion retains a standalone Calendar event and blocks resurrection until explicit deletion", async () => {
-  const mapping = { profile: "home", eventId: "event-history", taskId: "task-history", updatedAt: "2026-09-28T10:00:00Z" };
-  const event = {
-    id: mapping.eventId,
-    status: "confirmed",
-    summary: "Historical appointment",
-    description: "",
-    start: { date: "2026-09-28" },
-    end: { date: "2026-09-29" },
-    extendedProperties: { shared: { taskId: mapping.taskId, syncSource: "todoist-calendar-sync" } },
-  };
-  let activeMapping = structuredClone(mapping);
-  const completed = [];
-  const audits = [];
-  const calendarDeletes = [];
-  let todoistUpserts = 0;
-  let currentCompleted = false;
-  let deltaItems = [];
-
-  const state = {
-    async syncBlocked() { return false; },
-    async getMappingByTaskAnyProfile(taskId) { return activeMapping?.taskId === taskId ? structuredClone(activeMapping) : undefined; },
-    async getMappingByTask(_profile, taskId) { return activeMapping?.taskId === taskId ? structuredClone(activeMapping) : undefined; },
-    async getMappingByEvent(_profile, eventId) { return activeMapping?.eventId === eventId ? structuredClone(activeMapping) : undefined; },
-    async deleteMapping(value) { if (activeMapping?.taskId === value.taskId && activeMapping?.eventId === value.eventId) activeMapping = undefined; },
-    async mutationAllowed() { return true; },
-    async acceptTaskVersion() { return true; },
-    async reopenRetainedStandaloneMapping(m, taskUpdatedAt) {
-      const index = completed.findIndex((c) => c.eventId === m.eventId && c.taskId === m.taskId
-        && Date.parse(taskUpdatedAt) > Date.parse(c.completedAt));
-      if (index < 0 || activeMapping?.taskId !== m.taskId) return false;
-      completed.splice(index, 1);
-      return true;
-    },
-    async recordMutation() {},
-    async getCalendarProjectionTombstone() { return undefined; },
-    async deleteCalendarProjectionTombstone() {},
-    async getCompletedCalendarProjectionByEvent(profile, eventId) { return completed.find((item) => item.profile === profile && item.eventId === eventId); },
-    async listCompletedCalendarProjectionsByTask(profile, taskId) { return completed.filter((item) => item.profile === profile && item.taskId === taskId); },
-    async putCompletedCalendarProjection(value) {
-      const index = completed.findIndex((item) => item.profile === value.profile && item.eventId === value.eventId);
-      if (index >= 0) completed[index] = structuredClone(value); else completed.push(structuredClone(value));
-    },
-    async deleteCompletedCalendarProjection(value) {
-      const index = completed.findIndex((item) => item.profile === value.profile && item.eventId === value.eventId);
-      if (index >= 0) completed.splice(index, 1);
-    },
-    async getSyncToken() { return "sync-token"; },
-    async putSyncToken() {},
-    async audit(_profile, action, detail) { audits.push({ action, detail }); },
-  };
-  const calendar = {
-    async listDelta() { return { items: deltaItems.map((item) => structuredClone(item)), nextSyncToken: "next-token" }; },
-    async findByTodoistTaskId(taskId) { return taskId === mapping.taskId ? structuredClone(event) : undefined; },
-    async deleteEvent(id) { calendarDeletes.push(id); },
-  };
-  const projectComment = { id: "provider-mapping", project_id: profiles.home.todoistProjectId,
-    content: serializeMappingComment({ ...mapping, projectId: profiles.home.todoistProjectId }, profiles.home.todoistProjectId) };
-  const todoist = {
-    async listProjectComments(projectId) { return projectId === profiles.home.todoistProjectId ? [projectComment] : []; },
-    async getTask(taskId) {
-      return { id: taskId, content: event.summary, project_id: profiles.home.todoistProjectId,
-        due: { date: "2026-09-28" }, is_completed: currentCompleted,
-        updated_at: "2026-09-29T13:00:00Z" };
-    },
-    async upsertTask() { todoistUpserts += 1; return { id: "resurrected" }; },
-    async upsertProjectComment(_projectId, content) { projectComment.content = content; return projectComment; },
-    async updateComment(_id, content) { projectComment.content = content; return projectComment; },
-  };
-  const sync = new Synchronizer(state, undefined, async () => ({ calendar, todoist }));
-  const task = { id: mapping.taskId, content: event.summary, due: { date: "2026-09-28" } };
-  currentCompleted = true;
-
-  await sync.process({
-    id: "complete-history", kind: "todoist", profile: "home", mode: "aws", receivedAt: "2026-09-28T12:00:00Z", headers: {},
-    body: JSON.stringify({ event_name: "item:completed", event_data: { ...task, is_completed: true } }),
-  });
-
-  assert.equal(activeMapping?.taskId, mapping.taskId, "completion must retain the mapping for seven days");
-  assert.deepEqual(calendarDeletes, []);
-  assert.equal(completed.length, 1, JSON.stringify(audits));
-  assert.equal(completed[0].eventId, event.id);
-  assert.equal(audits.at(-1).action, "todoist_completed_calendar_retained");
-
-  deltaItems = [event];
-  await sync.process({ id: "calendar-history-edit", kind: "calendar", profile: "home", mode: "aws", receivedAt: "2026-09-28T12:01:00Z", headers: {}, body: "" });
-  assert.equal(todoistUpserts, 0);
-  assert.equal(audits.some((entry) => entry.action === "calendar_completed_projection_ignored"), true);
-
-  await sync.process({
-    id: "delete-history", kind: "todoist", profile: "home", mode: "aws", receivedAt: "2026-09-28T12:02:00Z", headers: {},
-    body: JSON.stringify({ event_name: "item:deleted", event_data: { ...task, is_deleted: true } }),
-  });
-  assert.deepEqual(calendarDeletes, [], "late task deletion must not delete completed Calendar history");
-  assert.equal(completed.length, 1);
-  assert.equal(activeMapping?.eventId, event.id);
-  assert.equal(audits.at(-1).action, "todoist_stale_delete_replay_suppressed");
-
-  currentCompleted = false;
-  await sync.process({
-    id: "reopen-history", kind: "todoist", profile: "home", mode: "aws",
-    receivedAt: "2026-09-29T13:00:00Z", headers: {},
-    body: JSON.stringify({ event_name: "item:uncompleted", event_data: {
-      ...task, is_completed: false, updated_at: "2026-09-29T13:00:00Z",
-    } }),
-  });
-  assert.equal(activeMapping?.eventId, event.id, "uncompletion retains the original mapping");
-  assert.equal(completed.length, 0, "uncompletion withdraws the pending retirement marker");
-  assert.deepEqual(calendarDeletes, [], "completion and uncompletion never modify Calendar");
-  assert.equal(audits.at(-1).action, "todoist_uncompleted_mapping_retained");
-});
-
 test("rechecks completion immediately before Calendar-to-Todoist mutation", async () => {
   const mapping = { profile: "home", eventId: "event-race", taskId: "task-race", updatedAt: "2026-09-28T10:00:00Z" };
   const event = {
@@ -917,7 +804,6 @@ test("validates Todoist HMAC over the exact raw body", () => {
   assert.equal(validTodoistSignature(`${body} `, signature, secret), false);
 });
 
-
 test("Todoist canonical no-op preserves canonical project-comment mapping references", async () => {
   const task = {
     id: "task-canonical",
@@ -1018,14 +904,14 @@ test("missing Todoist tasks are confirmed from live provider reads before stale 
   };
   const sync = new Synchronizer(state, undefined, async () => ({ calendar: { async findByTodoistTaskId() { return undefined; } }, todoist }));
   const erasedTask = { id: "erased-task-id", content: "Old item", due: { date: "2026-10-23" } };
-  for (const eventName of ["item:updated", "item:completed", "item:deleted"]) {
+  for (const eventName of ["item:updated", "item:deleted"]) {
     await sync.process({
       id: `old-${eventName}`, kind: "todoist", profile: "home", mode: "aws",
       receivedAt: new Date().toISOString(), headers: {},
       body: JSON.stringify({ event_name: eventName, event_data: { ...erasedTask, is_deleted: eventName === "item:deleted" } }),
     });
   }
-  assert.equal(audits.length, 3);
+  assert.equal(audits.length, 2);
   for (const audit of audits) {
     assert.equal(audit.action, "todoist_missing_task_delivery_ignored");
     assert.equal(audit.detail.reason, "provider_task_not_found");
@@ -1466,7 +1352,6 @@ test("completed Calendar item boundary permits replay after later cooldown witho
   assert.equal(writes,1);
 });
 
-
 test("hash-only standalone baseline preserves delayed Calendar delta protection",()=>{
   const baseline={metadataBaseline:mirroredMetadataBaseline({syncedTitle:"Original",syncedDescription:"first\nsecond"}),syncedDue:"2026-11-30T10:00:00Z"};
   const event={summary:"Original",description:"first\nsecond",start:{dateTime:baseline.syncedDue}};
@@ -1474,7 +1359,6 @@ test("hash-only standalone baseline preserves delayed Calendar delta protection"
   assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,event,task),true);
   assert.equal(calendarDeltaIsStaleAgainstTodoist(baseline,{...event,description:"Calendar edit"},task),false);
 });
-
 
 test("title-only legacy hash baseline retains stale delta protection for empty descriptions",()=>{
   const legacy={syncedTitle:"Original",syncedDue:"2026-11-30T10:00:00Z"};
