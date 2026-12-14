@@ -32,6 +32,9 @@ test("live Calendar acceptance falls back from missed push delivery to the deplo
   assert.match(productionE2e, /calendar_recurrence_push_projection_not_observed_requesting_reconciliation/);
   assert.match(productionE2e, /reconcileAfterProviderEdit\(profile, timeoutMs, "production-e2e-calendar-recurrence-projection"\)/);
   assert.match(productionE2e, /calendar_recurrence_reconciliation_projection_observed/);
+  assert.match(productionE2e, /calendar_deletion_push_projection_not_observed_requesting_reconciliation/);
+  assert.match(productionE2e, /reconcileAfterProviderEdit\(profile, timeoutMs, "production-e2e-calendar-deletion-projection"\)/);
+  assert.match(productionE2e, /calendar_deletion_reconciliation_projection_observed/);
 });
 
 test("completed-history EventBridge rule is conditionally managed after SAM transform", () => {
