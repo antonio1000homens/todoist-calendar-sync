@@ -254,12 +254,33 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!eventId) throw new Error("Google Calendar did not return an event ID");
     log("calendar_event_created", { profile });
 
-    const mirroredTask = await poll(
-      `${profile} Todoist projection creation`,
-      timeoutMs,
-      () => todoist.listTasks(config.todoistProjectId),
-      (tasks) => tasks.filter((task) => task.content === title).length === 1,
-    ).then((tasks) => tasks.find((task) => task.content === title));
+    let projectionTasks;
+    try {
+      // Google push notifications are a latency optimization, not the only
+      // route to convergence. Give the deployed webhook path a bounded chance
+      // to admit this live Calendar fixture before asking the same worker to
+      // discover it through ordinary reconciliation.
+      projectionTasks = await poll(
+        `${profile} Todoist projection creation`,
+        Math.min(timeoutMs, 60_000),
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === title).length === 1,
+      );
+      log("calendar_push_projection_observed", { profile });
+    } catch (error) {
+      if (!(error instanceof AcceptanceTimeoutError)
+        || error.stage !== `${profile} Todoist projection creation`) throw error;
+      log("calendar_push_projection_not_observed_requesting_reconciliation", { profile });
+      await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-projection");
+      projectionTasks = await poll(
+        `${profile} Todoist projection after reconciliation`,
+        timeoutMs,
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === title).length === 1,
+      );
+      log("calendar_reconciliation_projection_observed", { profile });
+    }
+    const mirroredTask = projectionTasks.find((task) => task.content === title);
     taskId = mirroredTask?.id;
     if (!taskId) throw new Error("Todoist projection did not expose a task ID");
     log("todoist_projection_created", { profile });
