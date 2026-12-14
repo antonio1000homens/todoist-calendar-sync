@@ -10,7 +10,24 @@ import {
   uniqueProjectTaskMapping,
   uniqueProjectTaskMappingForEvent,
   unsupportedCalendarRecurrencePreserved,
+  reconciliationCanBeRecovered,
 } from "../scripts/production-e2e-assertions.mjs";
+
+test("unadmitted reconciliation requests recover immediately, while active runs observe the lease", () => {
+  const now = Date.parse("2026-12-14T14:00:00Z");
+  assert.equal(reconciliationCanBeRecovered(undefined, now), true);
+  assert.equal(reconciliationCanBeRecovered({ pending: false }, now), true);
+  assert.equal(reconciliationCanBeRecovered({ pending: true, lastProgressAt: "2026-12-14T13:59:59Z" }, now), true);
+  assert.equal(reconciliationCanBeRecovered({
+    pending: true, lastProgressAt: "2026-12-14T13:59:59Z", lastEnqueuedAt: "2026-12-14T13:59:59Z",
+  }, now), false);
+  assert.equal(reconciliationCanBeRecovered({
+    pending: true, lastProgressAt: "2026-12-14T13:44:59Z", lastEnqueuedAt: "2026-12-14T13:44:59Z",
+  }, now), true);
+  assert.equal(reconciliationCanBeRecovered({
+    pending: true, lastEnqueuedAt: now.toString(), lastFailedAt: "2026-12-14T13:59:59Z",
+  }, now), true);
+});
 
 test("Calendar cleanup treats cancelled resources as deleted", () => {
   assert.equal(calendarResourceAbsent(undefined), true);

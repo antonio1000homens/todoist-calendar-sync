@@ -60,6 +60,16 @@ export function calendarSchedule(master, instances) {
   });
 }
 
+/** Retry pending generations that have no confirmed queue admission; only
+ * wait through the lease for requests that were durably enqueued already. */
+export function reconciliationCanBeRecovered(state, now = Date.now()) {
+  if (!state?.pending) return true;
+  if (!state.lastEnqueuedAt || state.lastFailedAt) return true;
+  const stalledAt = state.lastProgressAt || state.lastStartedAt || state.lastEnqueuedAt;
+  const stalledAtMs = Date.parse(stalledAt || "");
+  return Number.isFinite(stalledAtMs) && now - stalledAtMs >= 15 * 60_000;
+}
+
 /** Verify that ordinary reconciliation after local Todoist completion kept
  * one native task mapped to the same Calendar series and current occurrence. */
 export function nativeRecurringPairAfterReconciliation({
