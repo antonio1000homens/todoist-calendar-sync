@@ -1205,6 +1205,18 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       throw new Error("Ordinary reconciliation did not succeed after local Todoist completion");
     }
     const recurrenceCounts = reconciliationRun.result || {};
+    lastAcceptanceStage = "checking_post_completion_reconciliation_outcomes";
+    log("post_completion_reconciliation_outcomes", {
+      profile,
+      recurrenceTotal: Number(recurrenceCounts.recurrence_total || 0),
+      recurrenceConverged: Number(recurrenceCounts.recurrence_converged || 0),
+      recurrenceRepaired: Number(recurrenceCounts.recurrence_repaired || 0),
+      recurrenceUnsupported: Number(recurrenceCounts.recurrence_unsupported || 0),
+      recurrenceExcluded: Number(recurrenceCounts.recurrence_excluded || 0),
+      recurrenceBlocked: Number(recurrenceCounts.recurrence_blocked || 0),
+      recurrenceStale: Number(recurrenceCounts.recurrence_stale || 0),
+      recurrenceUnverified: Number(recurrenceCounts.recurrence_unverified || 0),
+    });
     const recurrenceOutcomes = ["converged", "repaired", "unsupported", "excluded", "blocked", "stale", "unverified"]
       .map(outcome => Number(recurrenceCounts[`recurrence_${outcome}`] || 0));
     if (!Number.isInteger(recurrenceCounts.recurrence_total) || recurrenceCounts.recurrence_total < 1
