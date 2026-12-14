@@ -256,4 +256,6 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
   await assert.rejects(readText("../src/project-comment-migration.ts"));
   const e2eWorkflow = await readText("../.github/workflows/production-e2e.yml");
   assert.doesNotMatch(e2eWorkflow, /automatic-project-comment-migration/);
+  assert.match(e2eWorkflow, /timeout_seconds:[\s\S]*?default: '600'[\s\S]*?options:[\s\S]*?- '600'[\s\S]*?- '900'/,
+    "live acceptance must allow the delayed Google Calendar notification window and its bounded retry margin");
 });

@@ -13,12 +13,14 @@ on:
       timeout_seconds:
         description: Maximum wait for each asynchronous hop
         required: true
-        default: '180'
+        default: '600'
         type: choice
         options:
           - '120'
           - '180'
           - '300'
+          - '600'
+          - '900'
 permissions:
   contents: read
   id-token: write
@@ -132,7 +134,7 @@ jobs:
       - name: Run full provider journey
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
-          E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '300' }}
+          E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
           E2E_CLEANUP: 'true'
         run: node scripts/production-e2e.mjs
 
