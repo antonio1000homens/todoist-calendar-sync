@@ -74,6 +74,10 @@ function safeFailure(error) {
   if (error?.name === "AbortError" || error?.name === "TimeoutError") return "provider_request_timeout";
   const status = providerStatus(error);
   if (status) return `provider_http_status_${status}`;
+  if (typeof error?.message === "string"
+    && /^Unable to request reconciliation for (?:antonio|home|work) because state changed repeatedly$/.test(error.message)) {
+    return "reconciliation_request_state_changed_repeatedly";
+  }
   // AWS SDK exception names are safe machine diagnostics; never include their
   // messages, which can contain provider resources or request details.
   if (error?.$metadata && typeof error.name === "string"
@@ -1000,7 +1004,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
 
     const reconciliationState = new StateRepository();
     let reconciliationRequest;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
       const currentReconciliation = await poll(
         `${profile} existing reconciliation finishes or becomes recoverable`,
         Math.max(timeoutMs, RECONCILIATION_STALL_LEASE_MS + 60_000),
@@ -1016,9 +1020,17 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         });
       }
       lastAcceptanceStage = "requesting_post_completion_reconciliation";
-      reconciliationRequest = await requestReconciliation(
-        reconciliationState, profile, "scheduled", undefined, { requester: "production-e2e" },
-      );
+      try {
+        reconciliationRequest = await requestReconciliation(
+          reconciliationState, profile, "scheduled", undefined, { requester: "production-e2e" },
+        );
+      } catch (error) {
+        if (error?.message !== `Unable to request reconciliation for ${profile} because state changed repeatedly`
+          || attempt === 9) throw error;
+        log("reconciliation_request_state_changed_retry", { profile, attempt: attempt + 1 });
+        await sleep(500);
+        continue;
+      }
       if (reconciliationRequest.queued) break;
       if (!reconciliationRequest.coalesced) {
         throw new Error("Normal reconciliation could not be admitted after Todoist recurrence progression");
