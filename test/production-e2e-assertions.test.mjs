@@ -11,6 +11,7 @@ import {
   uniqueProjectTaskMappingForEvent,
   unsupportedCalendarRecurrencePreserved,
   reconciliationCanBeRecovered,
+  deleteCurrentOccurrenceWithRetry,
 } from "../scripts/production-e2e-assertions.mjs";
 
 test("unadmitted reconciliation requests recover immediately, while active runs observe the lease", () => {
@@ -27,6 +28,53 @@ test("unadmitted reconciliation requests recover immediately, while active runs 
   assert.equal(reconciliationCanBeRecovered({
     pending: true, lastEnqueuedAt: now.toString(), lastFailedAt: "2026-12-14T13:59:59Z",
   }, now), true);
+});
+
+test("Calendar current occurrence deletion retries a 412 only after revalidating live identity and mapping", async () => {
+  const due = "2026-12-16T14:00:00Z";
+  const event = {
+    id: "occurrence-1", recurringEventId: "master-1", etag: "etag-old",
+    originalStartTime: { dateTime: "2026-12-16T13:00:00Z" },
+    start: { dateTime: due },
+  };
+  let reads = 0;
+  const deletes = [];
+  let retries = 0;
+  const result = await deleteCurrentOccurrenceWithRetry({
+    calendar: {
+      async getEvent() { reads += 1; return { ...event, etag: reads === 1 ? "etag-old" : "etag-refreshed" }; },
+      async deleteEventIfUnchanged(id, etag) {
+        deletes.push([id, etag]);
+        if (deletes.length === 1) throw Object.assign(new Error("precondition"), { status: 412 });
+      },
+    },
+    todoist: { async getTask() { return { id: "task-1", due: { datetime: due } }; } },
+    getMapping: async () => ({ activeInstanceId: "occurrence-1" }),
+    taskId: "task-1", event, expectedDue: due,
+    onPreconditionRetry() { retries += 1; },
+  });
+  assert.equal(result, "deleted");
+  assert.equal(retries, 1);
+  assert.deepEqual(deletes, [["occurrence-1", "etag-old"], ["occurrence-1", "etag-refreshed"]]);
+});
+
+test("Calendar current occurrence deletion fails closed if its occurrence identity changes", async () => {
+  const event = {
+    id: "occurrence-1", recurringEventId: "master-1", etag: "etag-1",
+    originalStartTime: { dateTime: "2026-12-16T13:00:00Z" },
+    start: { dateTime: "2026-12-16T14:00:00Z" },
+  };
+  let deletes = 0;
+  await assert.rejects(() => deleteCurrentOccurrenceWithRetry({
+    calendar: {
+      async getEvent() { return { ...event, originalStartTime: { dateTime: "2026-12-17T13:00:00Z" } }; },
+      async deleteEventIfUnchanged() { deletes += 1; },
+    },
+    todoist: { async getTask() { return { due: { datetime: "2026-12-16T14:00:00Z" } }; } },
+    getMapping: async () => ({ activeInstanceId: "occurrence-1" }),
+    taskId: "task-1", event, expectedDue: "2026-12-16T14:00:00Z",
+  }), /changed before guarded acceptance deletion/);
+  assert.equal(deletes, 0);
 });
 
 test("Calendar cleanup treats cancelled resources as deleted", () => {

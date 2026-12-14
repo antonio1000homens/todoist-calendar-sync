@@ -70,6 +70,39 @@ export function reconciliationCanBeRecovered(state, now = Date.now()) {
   return Number.isFinite(stalledAtMs) && now - stalledAtMs >= 15 * 60_000;
 }
 
+/** Delete only the still-current mapped occurrence. A Calendar 412 is safe to
+ * retry after rereading its immutable instance identity, schedule and mapping. */
+export async function deleteCurrentOccurrenceWithRetry({
+  calendar, todoist, getMapping, taskId, event, expectedDue,
+  maxAttempts = 3, onPreconditionRetry = () => {},
+}) {
+  const identity = value => value?.originalStartTime?.dateTime || value?.originalStartTime?.date;
+  const due = value => value?.due?.datetime || value?.due?.date;
+  const start = value => value?.start?.dateTime || value?.start?.date;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const [liveEvent, liveTask, mapping] = await Promise.all([
+      calendar.getEvent(event.id), todoist.getTask(taskId), getMapping(),
+    ]);
+    if (calendarResourceAbsent(liveEvent)) return "already_absent";
+    if (liveEvent.id !== event.id || liveEvent.recurringEventId !== event.recurringEventId
+      || identity(liveEvent) !== identity(event) || mapping?.activeInstanceId !== event.id
+      || !sameProviderInstant(due(liveTask), expectedDue)
+      || !sameProviderInstant(start(liveEvent), expectedDue)) {
+      throw new Error("Calendar current occurrence changed before guarded acceptance deletion");
+    }
+    if (!liveEvent.etag) throw new Error("Calendar current occurrence has no ETag before guarded acceptance deletion");
+    try {
+      await calendar.deleteEventIfUnchanged(liveEvent.id, liveEvent.etag);
+      return "deleted";
+    } catch (error) {
+      const status = Number(error?.status || error?.$metadata?.httpStatusCode || 0);
+      if (status !== 412 || attempt === maxAttempts - 1) throw error;
+      onPreconditionRetry(attempt + 1);
+    }
+  }
+  throw new Error("Calendar current occurrence deletion retry limit was exhausted");
+}
+
 /** Verify that ordinary reconciliation after local Todoist completion kept
  * one native task mapped to the same Calendar series and current occurrence. */
 export function nativeRecurringPairAfterReconciliation({
