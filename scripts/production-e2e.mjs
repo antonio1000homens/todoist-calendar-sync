@@ -72,7 +72,12 @@ function safeFailure(error) {
   }
   if (error?.name === "AbortError" || error?.name === "TimeoutError") return "provider_request_timeout";
   const status = providerStatus(error);
-  return status ? `provider_http_status_${status}` : "acceptance_operation_failed";
+  if (status) return `provider_http_status_${status}`;
+  // AWS SDK exception names are safe machine diagnostics; never include their
+  // messages, which can contain provider resources or request details.
+  if (error?.$metadata && typeof error.name === "string"
+    && /^[A-Za-z][A-Za-z0-9]{0,60}$/.test(error.name)) return `aws_${error.name}`;
+  return "acceptance_operation_failed";
 }
 
 function sleep(ms) {
@@ -992,6 +997,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         () => reconciliationState.getReconciliationState(profile),
         run => !run?.pending,
       );
+      lastAcceptanceStage = "requesting_post_completion_reconciliation";
       reconciliationRequest = await requestReconciliation(
         reconciliationState, profile, "scheduled", undefined, { requester: "production-e2e" },
       );
