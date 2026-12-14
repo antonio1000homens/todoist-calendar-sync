@@ -12,6 +12,7 @@ import {
   unsupportedCalendarRecurrencePreserved,
   reconciliationCanBeRecovered,
   deleteCurrentOccurrenceWithRetry,
+  waitForReconciliationCompletion,
 } from "../scripts/production-e2e-assertions.mjs";
 
 test("unadmitted reconciliation requests recover immediately, while active runs observe the lease", () => {
@@ -28,6 +29,47 @@ test("unadmitted reconciliation requests recover immediately, while active runs 
   assert.equal(reconciliationCanBeRecovered({
     pending: true, lastEnqueuedAt: now.toString(), lastFailedAt: "2026-12-14T13:59:59Z",
   }, now), true);
+});
+
+test("post-completion reconciliation re-admits a stalled generation and waits for its terminal result", async () => {
+  let now = Date.parse("2026-12-14T14:00:00Z");
+  let current = { generation: "generation-1", pending: true, status: "running",
+    lastEnqueuedAt: new Date(now).toISOString(), lastProgressAt: new Date(now).toISOString() };
+  let requests = 0;
+  const recoveries = [];
+  const terminal = await waitForReconciliationCompletion({
+    state: { async getReconciliationState() { return structuredClone(current); } },
+    profile: "antonio",
+    initialRequest: { queued: true, generation: "generation-1" },
+    timeoutMs: 20 * 60_000,
+    pollIntervalMs: 60_000,
+    now: () => now,
+    sleep: async ms => {
+      now += ms;
+      if (requests > 0) current = { ...current, pending: false, status: "succeeded" };
+    },
+    async request() {
+      requests += 1;
+      current = { generation: "generation-2", pending: true, status: "queued",
+        lastEnqueuedAt: new Date(now).toISOString(), lastProgressAt: new Date(now).toISOString() };
+      return { queued: true, generation: current.generation };
+    },
+    onRecovery: (number, value) => recoveries.push([number, value.generation]),
+  });
+  assert.equal(terminal.status, "succeeded");
+  assert.equal(requests, 1);
+  assert.deepEqual(recoveries, [[1, "generation-2"]]);
+});
+
+test("post-completion reconciliation fails closed when another request supersedes its generation", async () => {
+  await assert.rejects(() => waitForReconciliationCompletion({
+    state: { async getReconciliationState() { return { generation: "generation-other", pending: false }; } },
+    profile: "antonio",
+    initialRequest: { queued: true, generation: "generation-1" },
+    timeoutMs: 1000,
+    now: () => 0,
+    sleep: async () => {},
+  }), /generation changed/);
 });
 
 test("Calendar current occurrence deletion retries a 412 only after revalidating live identity and mapping", async () => {

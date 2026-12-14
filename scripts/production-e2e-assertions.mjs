@@ -70,6 +70,47 @@ export function reconciliationCanBeRecovered(state, now = Date.now()) {
   return Number.isFinite(stalledAtMs) && now - stalledAtMs >= 15 * 60_000;
 }
 
+/** Wait for the queued post-completion pass, re-admitting its durable
+ * generation only after it has failed or stopped making progress for the
+ * worker lease. The acceptance job can outlive one worker invocation and its
+ * SQS visibility delay, so the input's per-provider-hop timeout is too short
+ * for this state-machine wait. */
+export async function waitForReconciliationCompletion({
+  state, request, profile, initialRequest, timeoutMs,
+  pollIntervalMs = 3000, maxRecoveries = 2,
+  now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  onRecovery = () => {},
+}) {
+  if (!initialRequest?.queued || !initialRequest.generation) {
+    throw new Error("Post-completion reconciliation was not queued");
+  }
+  const deadline = now() + timeoutMs;
+  let expectedGeneration = initialRequest.generation;
+  let recoveries = 0;
+  while (now() < deadline) {
+    const current = await state.getReconciliationState(profile);
+    if (current?.generation !== expectedGeneration) {
+      throw new Error("Post-completion reconciliation generation changed");
+    }
+    if (current && !current.pending) return current;
+    if (current?.pending && reconciliationCanBeRecovered(current, now())) {
+      if (recoveries >= maxRecoveries) {
+        throw new Error("Post-completion reconciliation recovery limit was exhausted");
+      }
+      const next = await request();
+      if (next.enqueueError) throw new Error("Post-completion reconciliation queue admission failed");
+      if (!next.queued && !next.coalesced) {
+        throw new Error("Post-completion reconciliation was not queued");
+      }
+      expectedGeneration = next.generation;
+      recoveries += 1;
+      onRecovery(recoveries, next);
+    }
+    await sleep(pollIntervalMs);
+  }
+  throw new Error("Post-completion reconciliation timed out");
+}
+
 /** Delete only the still-current mapped occurrence. A Calendar 412 is safe to
  * retry after rereading its immutable instance identity, schedule and mapping. */
 export async function deleteCurrentOccurrenceWithRetry({

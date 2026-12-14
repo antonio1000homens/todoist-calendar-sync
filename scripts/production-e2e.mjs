@@ -16,6 +16,7 @@ import {
   calendarOwnedRecurrenceCorrelationMatches,
   deleteCurrentOccurrenceWithRetry,
   nativeRecurringPairAfterReconciliation,
+  waitForReconciliationCompletion,
   reconciliationCanBeRecovered,
   sameProviderInstant,
   unsupportedCalendarRecurrencePreserved,
@@ -1049,12 +1050,18 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!reconciliationRequest?.queued) {
       throw new Error("Post-completion reconciliation kept coalescing without an independently queued pass");
     }
-    const reconciliationRun = await poll(
-      `${profile} ordinary reconciliation after local Todoist completion`, timeoutMs,
-      () => reconciliationState.getReconciliationState(profile),
-      run => run?.generation === reconciliationRequest.generation
-        && !run.pending && ["succeeded", "failed", "needs_review"].includes(run.status),
-    );
+    const reconciliationRun = await waitForReconciliationCompletion({
+      state: reconciliationState,
+      profile,
+      initialRequest: reconciliationRequest,
+      timeoutMs: Math.max(timeoutMs, (RECONCILIATION_STALL_LEASE_MS + 60_000) * 2),
+      request: () => requestReconciliation(
+        reconciliationState, profile, "scheduled", undefined, { requester: "production-e2e" },
+      ),
+      onRecovery: recovery => log("post_completion_reconciliation_recovery_requested", {
+        profile, recovery,
+      }),
+    });
     if (reconciliationRun.status !== "succeeded") {
       throw new Error("Ordinary reconciliation did not succeed after local Todoist completion");
     }
