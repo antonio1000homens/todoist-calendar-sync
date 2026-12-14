@@ -2457,6 +2457,22 @@ export class Synchronizer {
           continue;
         }
         if (!changes && calendarRecurrenceMatchesTodoist(master, exactTask)) {
+          // A legacy provider correlation may lack the shared sync baseline.
+          // Still recover Todoist's exact outstanding due to the unique
+          // Calendar successor when the native recurrence proves the cadence;
+          // the successor helper rechecks all provider identities and never
+          // changes Calendar schedule or occurrence history.
+          if (exactMapping?.activeInstanceId && mappedActive && !startsMatch(mappedActive, exactTask)) {
+            const advanced = await this.reconcileNativeOutstandingSuccessor(
+              profile, exactTask, master, mappedActive, exactMapping, calendar, todoist,
+            );
+            if (advanced) {
+              recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
+                taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
+              }));
+              continue;
+            }
+          }
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
           }));

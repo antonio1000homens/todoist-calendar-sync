@@ -866,6 +866,31 @@ for (const todoistOrigin of [false, true]) {
   });
 }
 
+test("legacy recurring correlation with no provider baseline rebinds only the exact outstanding Calendar successor", async () => {
+  const f = nativeOutstandingFixture();
+  const scheduleBefore = structuredClone(f.master.recurrence);
+  const instancesBefore = structuredClone([f.previous, f.next]);
+  const legacyMapping = { ...f.readMapping(), syncBaseline: undefined };
+  f.clients.projectComments[0].content = serializeMappingComment(
+    legacyMapping, profiles[PROFILE].todoistProjectId,
+  );
+  assert.equal(providerRecurrenceChanges(f.clients.tasks.get(legacyMapping.taskId), f.master,
+    undefined, legacyMapping), undefined);
+
+  const first = await f.sync.reconcile(PROFILE);
+  assert.equal(first.repaired, 1, JSON.stringify({ first, audits: f.state.audits }));
+  assert.equal(f.readMapping().activeInstanceId, f.next.id);
+  assert.equal(f.master.extendedProperties.shared.syncActiveInstanceId, f.next.id);
+  assert.deepEqual(f.master.recurrence, scheduleBefore);
+  assert.deepEqual([f.previous, f.next], instancesBefore);
+  assert.equal(f.clients.tasks.size, 1);
+  assert.equal(f.clients.todoistUpserts.length, 0);
+  assert.equal(f.clients.recurringUpdates.length, 0);
+  assert.equal(f.clients.calendarUpserts.length, 0);
+  assert.equal(f.state.completedProjections.length, 0);
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+});
+
 test("finite Todoist-owned weekly series reconciles its advanced due without changing Calendar history", async () => {
   const previous = { ...instance("finite-jan-01", "2027-01-01", "2027-01-02"), etag: "finite-jan-01-v1" };
   const next = { ...instance("finite-jan-08", "2027-01-08", "2027-01-09"), etag: "finite-jan-08-v1" };
