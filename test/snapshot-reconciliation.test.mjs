@@ -315,6 +315,25 @@ function makeReconciler({ state, store, clients, repairs = [], reconcileRecurren
   );
 }
 
+test("runtime snapshot mapping lookups never consult DynamoDB correlation rows", async () => {
+  let legacyReads = 0;
+  const state = {
+    async getMappingByTask() { legacyReads++; throw new Error("legacy task mapping read"); },
+    async getMappingByEvent() { legacyReads++; throw new Error("legacy event mapping read"); },
+    async listMappings() { legacyReads++; throw new Error("legacy mapping scan"); },
+  };
+  const todoist = Object.assign(new Todoist("test-token"), {
+    async listProjectComments() { return []; },
+  });
+  const reconciler = new SnapshotReconciler(state, async () => ({ todoist, calendar: {} }));
+
+  assert.equal(await reconciler.providerMappingByTask("home", "legacy-task", todoist), undefined);
+  assert.equal(await reconciler.providerMappingByEvent("home", "legacy-event", todoist), undefined);
+  assert.equal(await reconciler.providerMappingByTaskAnyProfile("legacy-task"), undefined);
+  assert.deepEqual(await reconciler.providerMappings("home", todoist), []);
+  assert.equal(legacyReads, 0);
+});
+
 test("establishes a baseline only when existing Todoist and Calendar state already agree", async () => {
   const m = mapping();
   const t = task();
@@ -1496,7 +1515,7 @@ test("pending legacy future-only split does not block provider-state reconciliat
   assert.ok(!state.audits.some((x) => x.action === "todoist_snapshot_future_series_split_pending"));
 });
 
-test("Todoist-native deleted recurrence is recognized without a permanent owner marker", async () => {
+test("legacy DynamoDB-only recurrence rows cannot authorize deletion or retirement", async () => {
   for (const calendarStatus of ["cancelled", "missing"]) {
     const m={...mapping(),seriesId:"task-1",
       masterEventId:"event-1",activeInstanceId:"instance-1"};
@@ -1519,13 +1538,14 @@ test("Todoist-native deleted recurrence is recognized without a permanent owner 
       return true;
     };
     const result=await makeReconciler({state,store,clients}).reconcile("home");
-    assert.equal(result.counts.deleted_retired,1,calendarStatus);
+    assert.equal(result.counts.deleted_retired,0,calendarStatus);
     assert.equal(retired,0,calendarStatus);
-    assert.equal(store.baselines.size,0);
+    assert.ok(state.mapping, "unlinked legacy state is preserved until provider identity is verified");
+    assert.equal(store.baselines.size,1);
     assert.deepEqual(clients.metrics.todoistUpdates,[]);
     assert.deepEqual(clients.metrics.calendarUpdates,[]);
     assert.deepEqual(clients.metrics.calendarDeletes,[]);
-    assert.ok(state.audits.some(a=>a.action==="todoist_snapshot_reconcile_verified_deletion_retired"));
+    assert.ok(!state.audits.some(a=>a.action==="todoist_snapshot_reconcile_verified_deletion_retired"));
   }
 });
 
@@ -1824,7 +1844,7 @@ for (const variant of ["missing-tags", "foreign-tag", "missing-proof", "duplicat
   });
 }
 
-for (const scenario of ["safe", "scoped_project_only", "identity_conflict", "transaction_conflict", "live_occurrence", "foreign_comment", "foreign_profile"]) {
+for (const scenario of ["safe", "scoped_project_only", "mutation_suppressed", "identity_conflict", "live_occurrence", "foreign_comment", "foreign_profile"]) {
   test(`obsolete legacy occurrence alias: ${scenario}; unrelated candidates continue across chunks`, async () => {
     const master = { ...mapping(), taskId: "alias-task", eventId: "legacy-master", projectCommentId: "master-comment", mappingRevision: 1,
       updatedAt: "2026-10-12T12:00:00Z" };
@@ -1837,17 +1857,18 @@ for (const scenario of ["safe", "scoped_project_only", "identity_conflict", "tra
     if (scenario==="foreign_comment") comments.push({id:"foreign",project_id:HOME,
       content:serializeMappingComment({...alias,taskId:"foreign-task"},HOME)});
     const otherTask = task({id:other.taskId});
-    const masterEvent=event({id:master.eventId,status:"cancelled",etag:"master-v1",extendedProperties:{shared:{taskId:master.taskId}}});
+    const masterEvent=event({id:master.eventId,status:"cancelled",etag:"master-v1",extendedProperties:{shared:{
+      taskId:scenario==="identity_conflict"?"foreign-task":master.taskId}}});
     const events = new Map([[master.eventId,masterEvent],[other.eventId,event({id:other.eventId,extendedProperties:{shared:{taskId:other.taskId}}})]]);
     if (scenario==="live_occurrence") events.set(alias.eventId,event({id:alias.eventId,recurringEventId:master.eventId}));
     const state = new FakeState(master);
     state.mutationAllowed=async()=>true;
     const safe=["safe","scoped_project_only"].includes(scenario);
-    let purges=0;
-    state.purgeObsoleteLegacyOccurrenceAlias=async (current,stale)=>{
-      purges++; assert.equal(current.eventId,master.eventId); assert.equal(stale.eventId,alias.eventId);
-      return safe?{ok:true,deletedCount:purges===1?1:0,outcome:purges===1?"deleted":"already_absent"}:{ok:false,deletedCount:0,outcome:scenario};
+    let legacyRetirementCalls=0;
+    state.purgeObsoleteLegacyOccurrenceAlias=async ()=>{
+      legacyRetirementCalls++;throw new Error("normal reconciliation must not use legacy retirement state");
     };
+    if(scenario==="mutation_suppressed")state.mutationAllowed=async()=>false;
     const clients=fakeClients({listedTasks:[otherTask],taskById:new Map([[otherTask.id,otherTask]]),calendarEvents:events});
     const factory=clients.factory;
     clients.factory=async profile=>{
@@ -1863,7 +1884,7 @@ for (const scenario of ["safe", "scoped_project_only", "identity_conflict", "tra
     assert.equal(first.processedCandidates,1);
     assert.equal(first.counts.deleted_retired,safe?1:0);
     assert.equal(first.counts.blocked,safe?0:1);
-    assert.equal(purges,safe?2:["identity_conflict","transaction_conflict"].includes(scenario)?1:0);
+    assert.equal(legacyRetirementCalls,0);
     assert.equal(first.continuation.afterTaskId,master.taskId);
     if (scenario==="foreign_comment"||scenario==="foreign_profile") assert.ok(state.audits.some(a=>a.detail.reason===(scenario==="foreign_comment"?"alias_comment_related_count_not_two":"alias_comment_foreign_claim")));
     if (scenario!=="foreign_comment") {
@@ -1896,13 +1917,21 @@ test("active future occurrence alias matching the canonical recurring mapping is
   };
   const recurringTask = task({ id: taskId,
     due: { date: "2099-12-12", string: "every year", is_recurring: true } });
+  const masterEvent = event({ id: masterId, status: "confirmed", summary: recurringTask.content,
+    start: { date: "2099-12-12" }, end: { date: "2099-12-13" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId, syncTaskId: taskId, syncProfile: "home",
+      syncCalendarId: profiles.home.calendarId, syncEventId: masterId, syncMasterEventId: masterId,
+      syncSeriesId: seriesId, syncActiveInstanceId: activeInstanceId } } });
+  const activeEvent = event({ id: activeInstanceId, recurringEventId: masterId,
+    originalStartTime: { date: "2099-12-12" }, start: { date: "2099-12-12" }, end: { date: "2099-12-13" } });
   const state = new FakeState(canonical);
+  state.getMappingByTask = async () => { throw new Error("active occurrence repair must not read DynamoDB mapping state"); };
   state.purgeObsoleteLegacyOccurrenceAlias = async () => {
     throw new Error("the active occurrence must not enter obsolete-alias cleanup");
   };
   const store = new FakeStore();
   const clients = fakeClients({ listedTasks: [recurringTask], taskById: new Map([[taskId, recurringTask]]),
-    calendarEvents: new Map(), projectComment });
+    calendarEvents: new Map([[masterId, masterEvent], [activeInstanceId, activeEvent]]), projectComment });
 
   const result = await makeReconciler({ state, store, clients }).reconcile("home");
 

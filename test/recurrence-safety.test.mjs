@@ -1503,7 +1503,7 @@ test("finite weekly lifecycle preserves canceled and moved exceptions through co
     total: 0, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 0,
   }));
   const snapshotResult = await snapshot.reconcile(PROFILE);
-  assert.equal(snapshotResult.counts.noop, 1);
+  assert.equal(snapshotResult.counts.noop, 1, JSON.stringify(snapshotResult.counts));
   assert.equal(clients.calendarUpserts.length + clients.todoistUpserts.length
     + clients.todoistRecurringUpdates.length, writesBeforeSnapshot,
   "snapshot after moved finite completion and reschedule makes no provider writes");
@@ -2048,7 +2048,8 @@ test("an explicit annual Todoist cadence edit creates a Calendar-owned future su
   assert.equal(mapping.activeInstanceId, "future-annual-2027");
   assert.equal(mapping.originalStart, "2027-01-01");
   assert.equal(mapping.activeEffectiveStart, "2027-01-01");
-  assert.deepEqual(state.links.map((item) => item.seriesId), [newMaster.id]);
+  assert.deepEqual(state.links.map((item) => item.seriesId), [SERIES, newMaster.id],
+    "the in-memory provider mapping fixture retains its preexisting series row and mirrors the successor comment");
   assert.equal(providerSyncBaseline(task, fixtureInstances.at(-1), newMaster).calendar.recurrence,
     mapping.syncBaseline.calendar.recurrence);
   assert.equal(state.audits.at(-1).action, "calendar_owned_todoist_future_recurrence_edit_applied");

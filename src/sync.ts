@@ -485,8 +485,7 @@ export async function hasConflictingCalendarCandidate(
     if (visitedMasters.has(masterId)) continue;
     visitedMasters.add(masterId);
     const master = masterId === listed.id ? await calendar.getEvent(listed.id) : await calendar.getEvent(masterId);
-    if (master.status === "cancelled" || master.recurringEventId || !master.recurrence?.length
-      || (task.due?.is_recurring && !candidateTextMatches(master, task))) continue;
+    if (master.status === "cancelled" || master.recurringEventId || !master.recurrence?.length) continue;
     const instances = await listBoundedRecurrenceInstances(calendar, master.id, due);
     const matchingInstances = instances.filter(instance => instance.status !== "cancelled"
       && instance.recurringEventId === master.id && startsMatch(instance, task));
@@ -1368,11 +1367,13 @@ export class Synchronizer {
   async providerMappings(profile: Profile, todoist?: Todoist): Promise<Mapping[]> {
     const client = todoist || (await this.clients(profile)).todoist;
     if (!this.providerCommentReaderAvailable(client)) {
-      return await this.state.listMappings?.(profile) || [];
+      if (this.isLegacyTestAdapter(client)) return await this.state.listMappings?.(profile) || [];
+      throw new Error("Todoist project comment correlation API unavailable");
     }
     const providerMappings = await this.providerCommentMappings(profile, client);
-    // During cutover, retain old DynamoDB correlations as a read fallback.
-    // Provider-owned comments always win for a task or event identity.
+    if (!this.isLegacyTestAdapter(client)) return providerMappings;
+    // Legacy fake adapters in unit tests retain compatibility with seeded
+    // state. Runtime Todoist clients never read these rows.
     const legacy = await this.state.listMappings?.(profile) || [];
     const providerTasks = new Set(providerMappings.map(mapping => mapping.taskId));
     const providerEvents = new Set(providerMappings.flatMap(mapping =>
@@ -1388,7 +1389,8 @@ export class Synchronizer {
       throw new Error("Todoist project comment correlation API unavailable");
     }
     const candidates = (await this.providerCommentMappings(profile, client)).filter(mapping => mapping.taskId === taskId);
-    if (!candidates.length) return this.legacyMappingByTask(profile, taskId);
+    if (!candidates.length) return this.isLegacyTestAdapter(client)
+      ? this.legacyMappingByTask(profile, taskId) : undefined;
     candidates.sort((a, b) => (b.mappingRevision || 0) - (a.mappingRevision || 0)
       || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const latest = candidates[0];
@@ -1419,8 +1421,7 @@ export class Synchronizer {
         && properties.syncMasterEventId === event.id && properties.syncSeriesId === mapping.seriesId
         && properties.taskId === task.id && properties.syncTaskId === task.id
         && properties.syncProfile === profile && properties.syncCalendarId === mapping.calendarId
-        && (mapping.calendarProgressVersion !== 1 || properties.syncProgressVersion === "1")
-        && !properties.syncCompletedThrough);
+        && (mapping.calendarProgressVersion !== 1 || properties.syncProgressVersion === "1"));
     };
     const correlationMatches = (event: CalendarEvent, instanceId: string | undefined,
       original: string | undefined, effective: string | undefined) => {
@@ -1436,9 +1437,6 @@ export class Synchronizer {
       || !master.etag || !stableIdentity(master)
       || !(mapping.seriesId === task.id || mapping.seriesId === (master.iCalUID || master.id))
       || !(mapping.eventId === master.id || mapping.eventId === mapping.activeInstanceId)
-      // Legacy Calendar mirrors still depend on their old completion watermark.
-      // Admit modern Calendar-native and Todoist-native shapes only.
-      || mapping.completedThroughOriginalStart
       || !(nativeRecurrenceShape(mapping) === "todoist" || mapping.calendarProgressVersion === 1)
       || !isMappedOccurrence(mapping, previous)
       || !sameOccurrenceStart(eventEffectiveStart(previous), mapping.activeEffectiveStart)
@@ -1503,6 +1501,10 @@ export class Synchronizer {
       activeInstanceId: liveNext.id,
       originalStart: recurrenceOriginalStart(liveNext),
       activeEffectiveStart: eventEffectiveStart(liveNext),
+      // Progress is derived from Todoist's current due. Retire legacy
+      // completion watermarks as this series is reconciled under the current
+      // contract; never carry them into refreshed provider correlations.
+      completedThroughOriginalStart: undefined,
       updatedAt: new Date().toISOString(),
     }, todoist, { masterEtag: master.etag, task: taskForMapping, occurrence: liveNext, previous: mapping });
     const [finalMaster, finalNext, finalTask, finalComments] = await Promise.all([
@@ -1528,7 +1530,7 @@ export class Synchronizer {
       || finalMapping.originalStart !== persisted.originalStart
       || finalMapping.activeEffectiveStart !== persisted.activeEffectiveStart
       || finalMapping.mappingRevision !== persisted.mappingRevision
-      || finalMapping.completedThroughOriginalStart) {
+      || finalMapping.completedThroughOriginalStart !== undefined) {
       throw new SafeProviderReplayError("Native outstanding occurrence correlation changed during write");
     }
     await this.state.recordMutation(profile);
@@ -1648,7 +1650,7 @@ export class Synchronizer {
     const candidates = (await this.providerCommentMappings(profile, client)).filter(mapping =>
       mapping.eventId === eventId || mapping.masterEventId === eventId || mapping.activeInstanceId === eventId);
     if (!candidates.length) {
-      return this.legacyMappingByEvent(profile, eventId);
+      return this.isLegacyTestAdapter(client) ? this.legacyMappingByEvent(profile, eventId) : undefined;
     }
     candidates.sort((a, b) => (b.mappingRevision || 0) - (a.mappingRevision || 0)
       || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
@@ -1702,23 +1704,24 @@ export class Synchronizer {
     for (const profile of Object.keys(profiles) as Profile[]) {
       const todoist=profile===currentProfile&&currentTodoist
         ? currentTodoist:(await this.clients(profile)).todoist;
+      const allowLegacyTestState=this.isLegacyTestAdapter(todoist);
       const providerMappings=this.providerCommentReaderAvailable(todoist)
         ? await this.providerCommentMappings(profile,todoist)
-        : this.isLegacyTestAdapter(todoist)&&typeof this.state.listMappings==="function"
+        : allowLegacyTestState&&typeof this.state.listMappings==="function"
           ? await this.state.listMappings(profile):[];
-      const exactLegacyMappings=typeof this.state.getMappingByEvent==="function"
+      const exactLegacyMappings=allowLegacyTestState&&typeof this.state.getMappingByEvent==="function"
         ? (await Promise.all([...ids].map(eventId=>readScopedExactState(
           `event-mapping:${profile}:${eventId}`,()=>this.state.getMappingByEvent!(profile,eventId),
         ))))
           .filter((mapping):mapping is Mapping=>Boolean(mapping&&mapping.profile===profile
             &&[mapping.eventId,mapping.masterEventId,mapping.activeInstanceId].some(id=>Boolean(id&&ids.has(id)))))
-        : this.isLegacyTestAdapter(todoist)&&typeof this.state.listMappings==="function"
+        : allowLegacyTestState&&typeof this.state.listMappings==="function"
           ? (await this.state.listMappings(profile)).filter(mapping=>[mapping.eventId,mapping.masterEventId,mapping.activeInstanceId]
             .some(id=>Boolean(id&&ids.has(id)))):[];
       // Older mappings can be keyed only by their occurrence ID. A master ID
       // point read cannot establish that no such mapping claims the master.
       const linkedMappings: Mapping[] = [];
-      if (typeof this.state.getRecurrenceLink === "function" && typeof this.state.getMappingByTask === "function") {
+      if (allowLegacyTestState && typeof this.state.getRecurrenceLink === "function" && typeof this.state.getMappingByTask === "function") {
         for (const id of ids) {
           const link = await this.state.getRecurrenceLink(profile, id);
           if (!link || ![link.seriesId, link.masterEventId, link.eventId, link.activeInstanceId]
@@ -1728,9 +1731,9 @@ export class Synchronizer {
             .some(value => Boolean(value && ids.has(value)))) linkedMappings.push(linked);
         }
       }
-      const legacyInventory = typeof this.state.listMappingsForOwnership === "function"
+      const legacyInventory = allowLegacyTestState && typeof this.state.listMappingsForOwnership === "function"
         ? await this.state.listMappingsForOwnership(profile)
-        : this.isLegacyTestAdapter(todoist) && typeof this.state.listMappings === "function"
+        : allowLegacyTestState && typeof this.state.listMappings === "function"
           ? await this.state.listMappings(profile) : [];
       const legacyCandidates = [...exactLegacyMappings, ...linkedMappings, ...legacyInventory.filter(mapping =>
         mapping.profile === profile && [mapping.eventId, mapping.masterEventId, mapping.activeInstanceId]
@@ -1779,7 +1782,8 @@ export class Synchronizer {
   async providerMappingByTaskAnyProfile(taskId: string): Promise<Mapping | undefined> {
     const clients = await this.clients("home");
     if (!this.providerCommentReaderAvailable(clients.todoist)) {
-      return this.state.getMappingByTaskAnyProfile(taskId);
+      if (this.isLegacyTestAdapter(clients.todoist)) return this.state.getMappingByTaskAnyProfile(taskId);
+      throw new Error("Todoist project comment correlation API unavailable");
     }
     const candidates: Mapping[] = [];
     for (const profile of Object.keys(profiles) as Profile[]) {
@@ -1793,7 +1797,8 @@ export class Synchronizer {
       throw new Error(`Todoist task ${taskId} has provider mapping comments in multiple profiles`);
     }
     if (candidates[0]) return candidates[0];
-    if (typeof this.state.listMappings === "function") return this.state.getMappingByTaskAnyProfile(taskId);
+    if (this.isLegacyTestAdapter(clients.todoist) && typeof this.state.listMappings === "function")
+      return this.state.getMappingByTaskAnyProfile(taskId);
     return undefined;
   }
 
@@ -1837,7 +1842,8 @@ export class Synchronizer {
         && entry.payload.seriesId && entry.payload.masterEventId
         && (entry.payload.seriesId === seriesId || (masterEventId && entry.payload.masterEventId === masterEventId)))
       .map(mappingFromProjectMappingComment);
-    if (!candidates.length) return this.legacyMappingBySeries(profile, seriesId, masterEventId);
+    if (!candidates.length) return this.isLegacyTestAdapter(client)
+      ? this.legacyMappingBySeries(profile, seriesId, masterEventId) : undefined;
     candidates.sort((a, b) => (b.mappingRevision || 0) - (a.mappingRevision || 0)
       || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const latest = candidates[0];
@@ -4765,9 +4771,6 @@ export class Synchronizer {
         || finalMaster.extendedProperties?.shared?.syncSeriesId !== plan.newMasterId) {
         throw new Error("Calendar-owned successor mapping did not verify");
       }
-      await this.state.putRecurrenceLink?.(recurrenceLink(persisted));
-      if (mapping.seriesId !== persisted.seriesId)
-        await this.state.deleteRecurrenceLink?.(profile, mapping.seriesId);
       await this.state.completeFutureSeriesSplit?.(profile, task.id, future.id);
       await this.state.audit(profile, "calendar_owned_todoist_future_recurrence_edit_applied", {
         taskId: task.id, oldMasterId: master.id, masterEventId: future.id,
@@ -5080,8 +5083,6 @@ export class Synchronizer {
           const historyShared = historyMaster.extendedProperties?.shared || {};
           if (historyShared.syncHistoryOnly === "true" && historyShared.syncHistoryTaskId === task.id
             && historyShared.syncHistorySuccessorId === master.id) {
-            await this.state.putRecurrenceLink?.(recurrenceLink(mapping));
-            await this.state.deleteRecurrenceLink?.(delivery.profile, historyMaster.iCalUID || historyMaster.id);
           }
         } catch (error) {
           if (!calendarEventGoneOnDirectRead(error)) throw error;

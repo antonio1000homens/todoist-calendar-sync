@@ -390,8 +390,6 @@ export class ProjectAwareSynchronizer {
     let mapping:Mapping|undefined=sameProjectDeletion
       ? await this.delegate.providerMappingByTask(delivery.profile,eventTask.id,localClients!.todoist)
       : await this.delegate.providerMappingByTaskAnyProfile(eventTask.id);
-    if(sameProjectDeletion&&!mapping)
-      mapping=await this.state.getMappingByTaskAnyProfile?.(eventTask.id);
     const retainedBeforeDeletion = deletion?.reason === "deleted"
       ? await this.completedProjectionsByTaskAnyProfile(eventTask.id) : [];
     if (!mapping && !retainedBeforeDeletion.length
@@ -445,8 +443,7 @@ export class ProjectAwareSynchronizer {
             // (including the direct recurring master read) immediately before
             // the conditional purge. Any changed or incomplete evidence fails
             // closed, including a new alias in a different managed calendar.
-            if (await this.state.getMappingByTaskAnyProfile?.(eventTask.id)
-              || !await this.state.mutationAllowed(cancelled.profile)
+            if (!await this.state.mutationAllowed(cancelled.profile)
               || await this.state.syncBlocked(cancelled.profile, { taskId: eventTask.id }))
               throw new Error("Cancelled series cleanup admission changed; retry or review");
             try {

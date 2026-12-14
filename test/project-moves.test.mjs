@@ -232,7 +232,7 @@ test("mapped -> Inbox deletes the old projection and does not create another", a
   assert.equal(state.tombstones.has(`home:${task.id}`), false);
 });
 
-test("same-profile deletion checks other profiles before treating it as an echo",async()=>{
+test("same-profile deletion checks provider correlations without a legacy owner lookup",async()=>{
   for(const [fixture,taskId] of [["standalone-1","deleted-home-1"],["standalone-2","deleted-home-2"],["recurring","deleted-home-series"]]) {
     const profilesRequested=[];const calls={comments:0,taskReads:0,calendarDeletes:0,audits:[],ownerReads:0};
     const state={
@@ -259,7 +259,7 @@ test("same-profile deletion checks other profiles before treating it as an echo"
     assert.ok(profilesRequested.includes("work"));
     assert.ok(profilesRequested.includes("antonio"));
     assert.equal(calls.comments,1,"same-project deletion reads only its own Todoist project mapping inventory");
-    assert.equal(calls.ownerReads,1,"the cross-profile task owner lookup is a point read");
+    assert.equal(calls.ownerReads,0,"provider-native Calendar and comment evidence is authoritative");
     assert.equal(calls.taskReads,1);
     assert.equal(calls.calendarDeletes,0);
     assert.equal(calls.audits.at(-1).action,"todoist_deleted_echo_noop");

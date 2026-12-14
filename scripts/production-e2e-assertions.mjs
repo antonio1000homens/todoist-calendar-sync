@@ -40,6 +40,44 @@ export function sameProviderInstant(left, right) {
   return Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime === rightTime;
 }
 
+/** Compare provider-visible schedule/history while ignoring transport metadata
+ * such as ETags, updated timestamps and shared correlation properties. */
+export function calendarSchedule(master, instances) {
+  const eventSchedule = event => ({
+    id: event.id,
+    status: event.status || "confirmed",
+    recurringEventId: event.recurringEventId || null,
+    originalStartTime: event.originalStartTime || null,
+    start: event.start || null,
+    end: event.end || null,
+    summary: event.summary || "",
+    description: event.description || "",
+    recurrence: event.recurrence || null,
+  });
+  return JSON.stringify({
+    master: eventSchedule(master),
+    instances: instances.map(eventSchedule).sort((left, right) => left.id.localeCompare(right.id)),
+  });
+}
+
+/** Verify that ordinary reconciliation after local Todoist completion kept
+ * one native task mapped to the same Calendar series and current occurrence. */
+export function nativeRecurringPairAfterReconciliation({
+  task, tasks, mapping, master, instances, taskId, title, masterEventId, priorMaster, priorInstances,
+}) {
+  const active = instances.find(event => event.id === mapping?.activeInstanceId);
+  const due = task?.due?.datetime || task?.due?.date;
+  const activeStart = active?.start?.dateTime || active?.start?.date;
+  return Boolean(task?.id === taskId && task.due?.is_recurring && due
+    && tasks.filter(candidate => candidate.content === title && !candidate.is_deleted
+      && !candidate.is_completed && !candidate.completed_at).length === 1
+    && mapping?.taskId === taskId && mapping.masterEventId === masterEventId
+    && master?.id === masterEventId && master.status === "confirmed" && master.recurrence?.length
+    && active?.status === "confirmed" && active.recurringEventId === masterEventId
+    && sameProviderInstant(activeStart, due)
+    && calendarSchedule(master, instances) === calendarSchedule(priorMaster, priorInstances));
+}
+
 export function calendarOwnedRecurrenceCorrelationMatches({ event, mapping, profile, calendarId, masterEventId }) {
   const shared = event?.extendedProperties?.shared;
   return Boolean(shared && mapping
@@ -66,31 +104,4 @@ export function unsupportedCalendarRecurrencePreserved({
     && JSON.stringify(readback.recurrence) === JSON.stringify(expectedRule)
     && !tasks.some((task) => task.content === fixtureTitle)
     && !mapping);
-}
-
-// Completion advances Todoist immediately, before the sync worker applies a
-// moved/cancelled Calendar exception and commits the provider mapping. Accept
-// only a coherent readback of the final task and exact logical occurrence.
-export function recurringCompletionChecks({
-  task, mapping, taskId, masterEventId, nextInstanceId,
-  expectedDue, expectedTitle, expectedOriginalStart, completedOriginalStart,
-}) {
-  const sameStart = (left, right) => Boolean(left && right && (
-    /^\d{4}-\d{2}-\d{2}$/.test(right)
-      ? left === right
-      : typeof left === "string" && left.includes("T") && sameProviderInstant(left, right)
-  ));
-  return {
-    task_identity: task?.id === taskId,
-    task_recurring: Boolean(task?.due?.is_recurring && !task.is_completed && !task.is_deleted),
-    task_due: sameStart(task?.due?.datetime || task?.due?.date, expectedDue),
-    task_title: expectedTitle === undefined || task?.content === expectedTitle,
-    mapping_task: mapping?.taskId === taskId,
-    mapping_master: mapping?.masterEventId === masterEventId,
-    mapping_instance: mapping?.eventId === nextInstanceId && mapping?.activeInstanceId === nextInstanceId,
-    mapping_original: sameStart(mapping?.originalStart, expectedOriginalStart),
-    mapping_due: sameStart(mapping?.activeEffectiveStart, expectedDue),
-    mapping_progress: mapping?.calendarProgressVersion === 1
-      && sameStart(mapping?.completedThroughOriginalStart, completedOriginalStart),
-  };
 }

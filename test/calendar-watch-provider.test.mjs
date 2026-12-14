@@ -161,6 +161,39 @@ test("Calendar-originated links acquire task correlation with a conditional meta
   }finally{globalThis.fetch=originalFetch;}
 });
 
+test("native recurrence reconciliation clears an obsolete Calendar completion watermark",async()=>{
+  const originalFetch=globalThis.fetch,calls=[];
+  globalThis.fetch=async(url,init={})=>{
+    calls.push({url,init});
+    if(isGoogleOAuthUrl(url))return Response.json({access_token:"test-access-token"});
+    if(!init.method||init.method==="GET")return Response.json({id:"event-1",etag:"etag-1",extendedProperties:{shared:{
+      taskId:"task-1",syncSchemaVersion:"2",syncProfile:"home",syncCalendarId:"home@example.test",
+      syncEventId:"event-1",syncMasterEventId:"event-1",syncSeriesId:"series-1",
+      syncActiveInstanceId:"old-instance",syncOriginalStart:"2026-11-25",
+      syncActiveEffectiveStart:"2026-11-25",syncCompletedThrough:"2026-11-25",
+    }}});
+    return Response.json({id:"event-1",etag:"etag-2",extendedProperties:{shared:{
+      taskId:"task-1",syncSchemaVersion:"2",syncProfile:"home",syncCalendarId:"home@example.test",
+      syncEventId:"event-1",syncMasterEventId:"event-1",syncSeriesId:"series-1",
+      syncActiveInstanceId:"next-instance",syncOriginalStart:"2026-12-02",
+      syncActiveEffectiveStart:"2026-12-02",
+    }}});
+  };
+  try{
+    const calendar=new GoogleCalendar({client_id:"id",client_secret:"secret",refresh_token:"refresh"},"home@example.test");
+    await calendar.ensureTaskCorrelation("event-1","task-1",undefined,{seriesId:"series-1",masterEventId:"event-1",
+      activeInstanceId:"next-instance",originalStart:"2026-12-02",activeEffectiveStart:"2026-12-02"});
+    const patch=calls.find(({init})=>init.method==="PATCH");
+    assert.ok(patch);
+    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{
+      taskId:"task-1",syncSchemaVersion:"2",syncProfile:"home",syncCalendarId:"home@example.test",
+      syncTaskId:"task-1",syncEventId:"event-1",syncMasterEventId:"event-1",syncSeriesId:"series-1",
+      syncActiveInstanceId:"next-instance",syncOriginalStart:"2026-12-02",
+      syncActiveEffectiveStart:"2026-12-02",syncCompletedThrough:null,
+    }}});
+  }finally{globalThis.fetch=originalFetch;}
+});
+
 test("Calendar correlation refuses to overwrite a different exact task identity",async()=>{
   const originalFetch=globalThis.fetch,calls=[];
   globalThis.fetch=async(url,init={})=>{
