@@ -78,6 +78,9 @@ function safeFailure(error) {
     && /^Unable to request reconciliation for (?:antonio|home|work) because state changed repeatedly$/.test(error.message)) {
     return "reconciliation_request_state_changed_repeatedly";
   }
+  if (error?.message === "Post-completion reconciliation queue admission failed") {
+    return "post_completion_reconciliation_queue_admission_failed";
+  }
   // AWS SDK exception names are safe machine diagnostics; never include their
   // messages, which can contain provider resources or request details.
   if (error?.$metadata && typeof error.name === "string"
@@ -1033,7 +1036,15 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       }
       if (reconciliationRequest.queued) break;
       if (!reconciliationRequest.coalesced) {
-        throw new Error("Normal reconciliation could not be admitted after Todoist recurrence progression");
+        log("post_completion_reconciliation_enqueue_failed", {
+          profile,
+          errorName: reconciliationRequest.enqueueErrorName || "unknown",
+          ...(reconciliationRequest.enqueueErrorStatus
+            ? { status: reconciliationRequest.enqueueErrorStatus } : {}),
+          attempt: attempt + 1,
+        });
+        if (attempt === 9) throw new Error("Post-completion reconciliation queue admission failed");
+        await sleep(500);
       }
     }
     if (!reconciliationRequest?.queued) {

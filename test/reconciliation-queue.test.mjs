@@ -92,6 +92,27 @@ test("failed enqueue preserves and later reuses the same generation", async () =
   assert.deepEqual(marked, [["home", generation]]);
 });
 
+test("failed enqueue exposes bounded machine diagnostics without changing the durable retry shape", async () => {
+  const generation = "gen-safe-error";
+  const state = {
+    async requestReconciliation() {
+      return { state: reconciliationState(generation), shouldEnqueue: true, created: true };
+    },
+    async markReconciliationEnqueued() { throw new Error("must not mark failed enqueue"); },
+  };
+  const result = await requestReconciliation(state, "home", "scheduled", async () => {
+    throw Object.assign(new Error("private queue request details"), {
+      name: "ServiceUnavailableException", $metadata: { httpStatusCode: 503 },
+    });
+  });
+  assert.equal(result.queued, false);
+  assert.equal(result.coalesced, false);
+  assert.equal(result.generation, generation);
+  assert.equal(result.enqueueErrorName, "ServiceUnavailableException");
+  assert.equal(result.enqueueErrorStatus, 503);
+  assert.equal(Object.hasOwn(result, "enqueueError"), true);
+});
+
 test("explicit retry uses a fresh generation and delivery ID after a failed run", async () => {
   const generations = ["gen-failed", "gen-retry"];
   const attempts = [];

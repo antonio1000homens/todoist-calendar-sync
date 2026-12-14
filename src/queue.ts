@@ -72,6 +72,8 @@ export interface ReconciliationRequestResult {
   coalesced: boolean;
   recoveredPending: boolean;
   enqueueError?: string;
+  enqueueErrorName?: string;
+  enqueueErrorStatus?: number;
   slackChannelId?: string;
   slackThreadTs?: string;
 }
@@ -144,6 +146,12 @@ export async function requestReconciliation(
       ...location,
     };
   } catch (error) {
+    const failure = error && typeof error === "object" ? error as {
+      name?: unknown; status?: unknown; $metadata?: { httpStatusCode?: unknown };
+    } : undefined;
+    const enqueueErrorName = typeof failure?.name === "string" && /^[A-Za-z][A-Za-z0-9]{0,60}$/.test(failure.name)
+      ? failure.name : undefined;
+    const status = Number(failure?.$metadata?.httpStatusCode || failure?.status);
     return {
       profile,
       generation: request.state.generation,
@@ -154,6 +162,8 @@ export async function requestReconciliation(
       recoveredPending: !request.created,
       ...location,
       enqueueError: error instanceof Error ? error.message : String(error),
+      ...(enqueueErrorName ? { enqueueErrorName } : {}),
+      ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { enqueueErrorStatus: status } : {}),
     };
   }
 }
