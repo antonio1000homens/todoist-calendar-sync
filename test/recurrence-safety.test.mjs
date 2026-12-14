@@ -1901,6 +1901,56 @@ test("genuine Todoist title and description edits PATCH only the Calendar master
   assert.equal(mirroredMetadataBaseline(state.mappingsByTask.get(task.id))?.description, mirroredMetadataHash("description", "Updated from Todoist"));
 });
 
+test("series metadata update restores explicit Calendar exception overrides if provider propagates the master value", async () => {
+  const current = instance("oct-28", "2026-10-28", "2026-10-29");
+  current.summary = "Weekly test";
+  current.etag = '"active-v1"';
+  const exception = instance("moved-custom", "2026-11-11", "2026-11-12");
+  exception.originalStartTime = { date: "2026-11-04" };
+  exception.start = { date: "2026-11-11" };
+  exception.summary = "Custom instance title";
+  exception.description = "Keep this instance description";
+  exception.etag = '"exception-v1"';
+  const master = { id: MASTER, etag: '"v1"', iCalUID: SERIES, status: "confirmed",
+    summary: "Weekly test", description: "", start: { date: current.start.date },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=WE"] };
+  const link = { ...linkFor(current, "edited-task"), calendarProgressVersion: 1,
+    syncedTitle: "Weekly test", syncedDescription: "" };
+  const state = new FakeState(link);
+  const task = { id: link.taskId, project_id: profiles[PROFILE].todoistProjectId,
+    content: "Weekly test", description: "Updated series description",
+    due: { date: "2026-10-28", string: "every Wednesday", is_recurring: true } };
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, [current, exception], tasks, undefined, [master]);
+  const patchMetadata = clients.calendar.patchEventMetadataIfUnchanged;
+  clients.calendar.patchEventMetadataIfUnchanged = async (id, etag, metadata) => {
+    const result = await patchMetadata(id, etag, metadata);
+    if (id === MASTER) {
+      // Model a provider response that propagates the new master description
+      // into an existing moved exception despite its explicit override.
+      const live = clients.events.get(exception.id);
+      const propagated = { ...live, summary: metadata.summary, description: metadata.description,
+        etag: '"exception-propagated-v1"' };
+      clients.events.set(exception.id, propagated);
+      Object.assign(exception, structuredClone(propagated));
+    }
+    return result;
+  };
+  await new Synchronizer(state, undefined, async () => clients).process({
+    id: "edit-series-description", kind: "todoist", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-10-26T15:10:27Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { update_intent: "item_updated",
+        old_item: { ...task, description: "" } } }),
+  });
+  assert.equal(clients.events.get(MASTER).description, task.description);
+  assert.equal(clients.events.get(exception.id).description, "Keep this instance description");
+  assert.equal(clients.events.get(exception.id).summary, "Custom instance title");
+  assert.deepEqual(clients.events.get(exception.id).start, exception.start);
+  assert.deepEqual(clients.events.get(exception.id).end, exception.end);
+  assert.equal(clients.calendarUpserts.some(write => write.id === exception.id && write.metadataOnly), true);
+});
+
 test("an explicit annual Todoist cadence edit creates a Calendar-owned future successor and preserves history", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-28T12:00:00Z") });
   const current = instance("annual-2027", "2027-01-01", "2027-01-02");

@@ -962,15 +962,15 @@ export class GoogleCalendar {
   }
 
   /** Retry creation only for a deterministic event ID owned by this repair. */
-  /** Mutate only a recurring master's metadata; never replace its recurrence or occurrences. */
+  /** Patch only metadata on one exact Calendar resource, preserving its schedule and recurrence. */
   async patchEventMetadataIfUnchanged(
-    masterId: string,
+    eventId: string,
     etag: string,
-    metadata: { summary: string; description: string },
+    metadata: { summary?: string; description?: string },
   ): Promise<CalendarEvent> {
-    if (!masterId || !etag) throw new Error("Recurring Calendar metadata update requires an ETag");
+    if (!eventId || !etag || !Object.keys(metadata).length) throw new Error("Calendar metadata update requires an exact event ID and ETag");
     return this.request(
-      `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(masterId)}`,
+      `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(eventId)}`,
       { method: "PATCH", headers: { "If-Match": etag }, body: JSON.stringify(metadata) },
     );
   }

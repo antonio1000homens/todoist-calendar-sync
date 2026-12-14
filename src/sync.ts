@@ -2002,6 +2002,12 @@ export class Synchronizer {
         await this.state.audit(profile, "calendar_owned_metadata_mutation_blocked", { taskId: task.id, masterEventId: master.id });
         return { blocked: true, changed: false, task, mapping };
       }
+      // Snapshot explicit instance metadata before changing the recurring
+      // master. Google normally leaves exception overrides alone, but verify
+      // that invariant against the live provider and restore an override only
+      // when the master PATCH replaced it with the new inherited value.
+      const exceptionsBefore = calendar.listExplicitSeriesExceptions
+        ? await calendar.listExplicitSeriesExceptions(master.id) : undefined;
       const updated = await calendar.patchEventMetadataIfUnchanged(master.id, master.etag!, {
         summary: resolution.summary, description: resolution.description,
       });
@@ -2014,6 +2020,52 @@ export class Synchronizer {
           seriesId: mapping.seriesId, taskId: task.id, masterEventId: master.id, provider: "calendar",
         });
         return { blocked: true, changed: false, task, mapping };
+      }
+      if (exceptionsBefore) {
+        for (const before of exceptionsBefore) {
+          if (before.recurringEventId !== master.id || before.status === "cancelled") continue;
+          const overrides: { summary?: string; description?: string } = {};
+          if (normalizedText(before.summary) !== normalizedText(master.summary)) overrides.summary = before.summary || "";
+          if (normalizedDescription(before.description) !== normalizedDescription(master.description))
+            overrides.description = before.description || "";
+          if (!Object.keys(overrides).length) continue;
+
+          const current = await calendar.getEvent(before.id);
+          const sameSchedule = current.id === before.id && current.status === before.status
+            && current.recurringEventId === before.recurringEventId
+            && JSON.stringify(current.originalStartTime) === JSON.stringify(before.originalStartTime)
+            && JSON.stringify(current.start) === JSON.stringify(before.start)
+            && JSON.stringify(current.end) === JSON.stringify(before.end);
+          if (!sameSchedule) throw new Error("Calendar recurrence exception changed during series metadata update");
+          const restore: { summary?: string; description?: string } = {};
+          if (overrides.summary !== undefined) {
+            const value = normalizedText(current.summary);
+            if (value === normalizedText(before.summary)) { /* already preserved */ }
+            else if (value === normalizedText(resolution.summary)) restore.summary = overrides.summary;
+            else throw new Error("Calendar recurrence exception title changed concurrently");
+          }
+          if (overrides.description !== undefined) {
+            const value = normalizedDescription(current.description);
+            if (value === normalizedDescription(before.description)) { /* already preserved */ }
+            else if (value === normalizedDescription(resolution.description)) restore.description = overrides.description;
+            else throw new Error("Calendar recurrence exception description changed concurrently");
+          }
+          if (Object.keys(restore).length) {
+            if (!current.etag) throw new Error("Calendar recurrence exception has no ETag for guarded metadata restore");
+            await calendar.patchEventMetadataIfUnchanged(current.id, current.etag, restore);
+            const restored = await calendar.getEvent(current.id);
+            if (restored.id !== before.id || restored.recurringEventId !== master.id
+              || JSON.stringify(restored.originalStartTime) !== JSON.stringify(before.originalStartTime)
+              || JSON.stringify(restored.start) !== JSON.stringify(before.start)
+              || JSON.stringify(restored.end) !== JSON.stringify(before.end)
+              || (restore.summary !== undefined && normalizedText(restored.summary) !== normalizedText(before.summary))
+              || (restore.description !== undefined
+                && normalizedDescription(restored.description) !== normalizedDescription(before.description))) {
+              throw new Error("Calendar recurrence exception metadata restore did not verify");
+            }
+            await this.state.recordMutation(profile);
+          }
+        }
       }
     }
     let nextTask = task;
