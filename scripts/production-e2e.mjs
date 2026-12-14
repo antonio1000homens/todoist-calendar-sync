@@ -15,6 +15,7 @@ import {
   calendarSchedule,
   calendarOwnedRecurrenceCorrelationMatches,
   nativeRecurringPairAfterReconciliation,
+  reconciliationCanBeRecovered,
   sameProviderInstant,
   unsupportedCalendarRecurrencePreserved,
 } from "./production-e2e-assertions.mjs";
@@ -117,14 +118,6 @@ function timestampsMatch(left, right) {
   const a = Date.parse(left || "");
   const b = Date.parse(right || "");
   return Number.isFinite(a) && Number.isFinite(b) && a === b;
-}
-
-function reconciliationCanBeRecovered(state, now = Date.now()) {
-  if (!state?.pending) return true;
-  if (state.lastFailedAt) return true;
-  const stalledAt = state.lastProgressAt || state.lastStartedAt || state.lastEnqueuedAt;
-  const stalledAtMs = Date.parse(stalledAt || "");
-  return Number.isFinite(stalledAtMs) && now - stalledAtMs >= RECONCILIATION_STALL_LEASE_MS;
 }
 
 async function queueDepth(client, url) {
