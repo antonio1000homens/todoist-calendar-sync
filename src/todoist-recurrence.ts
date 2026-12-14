@@ -1,7 +1,7 @@
 import { normalizedText } from "./security.js";
 import {
   classifyCalendarRule, classifyTodoistRule, compareOccurrenceSemantics, recurrenceCadenceMatchesAtDate,
-  recurrenceCivilAnchor, recurrenceStartBoundaryMatches, parseTodoistStartBoundary,
+  recurrenceCivilAnchor, recurrenceStartBoundaryMatches, parseTodoistStartBoundary, todoistRuleExpression,
 } from "./recurrence-semantics.js";
 import type { CalendarEvent, TodoistTask } from "./types.js";
 
@@ -44,10 +44,10 @@ export function todoistRecurrenceKey(task: TodoistTask): string | undefined {
 export function todoistRecurrenceToRrule(task: TodoistTask, anchor?: { start: string; timeZone?: string }): string | undefined {
   const rawKey = todoistRecurrenceKey(task);
   const start = task.due?.datetime || task.due?.date;
-  if (!rawKey || !start || /\b(until|ending)\b/.test(rawKey)) return undefined;
+  if (!rawKey || !start) return undefined;
   const projection = parseTodoistStartBoundary(rawKey);
   if (projection.invalid) return undefined;
-  const key = projection.expression;
+  const key = todoistRuleExpression(rawKey, projection);
   // Keep Todoist's ambiguous "every other weekday" idiom behind the provider
   // readback gate. Some API responses normalize this exact schedule instead
   // as "every 2 weeks on <weekday>", which has an explicit interval to verify.
@@ -93,7 +93,7 @@ export function calendarRecurrenceMatchesTodoist(event: {
   const calendarStart = event.start?.dateTime || event.start?.date;
   const zone = event.start?.timeZone || task.due?.timezone;
   if (!todoistStart || !calendarStart || !hasSingleRrule(event.recurrence)) return false;
-  const todoist = classifyTodoistRule(key.expression, { start: todoistStart, timeZone: zone }).semantic;
+  const todoist = classifyTodoistRule(todoistRuleExpression(rawKey, key), { start: todoistStart, timeZone: zone }).semantic;
   const dueDate = recurrenceCivilAnchor(todoistStart, zone)?.date;
   if (!todoist || !dueDate || !event.recurrence?.length) return false;
   const calendar = classifyCalendarRule(event.recurrence![0], { start: calendarStart, timeZone: zone }).semantic;

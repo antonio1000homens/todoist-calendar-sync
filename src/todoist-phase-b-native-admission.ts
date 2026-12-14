@@ -7,7 +7,7 @@
  * invent the initial DTSTART from an already advanced Todoist due date.
  */
 import {
-  todoistPhaseBCandidate, type TodoistPhaseBFamily,
+  sameLocalOccurrence, todoistPhaseBCandidate, type TodoistPhaseBFamily,
   type TodoistPhaseBAnchor,
 } from "./todoist-calendar-phase-b.js";
 import { classifyCalendarRule, compareOccurrenceSemantics, occurrenceDates } from "./recurrence-semantics.js";
@@ -37,7 +37,7 @@ export interface TodoistPhaseBInitialEvidence {
 export type TodoistPhaseBAdmission =
   | { admitted: false; reason: string; family?: TodoistPhaseBFamily }
   | { admitted: true; reason: "new_task_anchor_verified"; family: TodoistPhaseBFamily;
-      rule: string; anchor: TodoistPhaseBAnchor };
+      rule: string; anchor: TodoistPhaseBAnchor; readbackWindowStart: string; readbackWindowEnd: string };
 
 function observedDue(task: TodoistTask): string | undefined {
   return task.due?.datetime || task.due?.date;
@@ -88,11 +88,12 @@ export function admitNewTodoistPhaseBNative(
   if (!due || due !== liveDue || !task.due?.is_recurring || !current.due?.is_recurring
     || !todoistRecurrenceKey(task) || todoistRecurrenceKey(task) !== todoistRecurrenceKey(current))
     return reject("todoist_source_rule_or_due_changed");
-  // Initial native admission is deliberately all-day only. Timed Phase B
-  // requires independent timezone and DST provider evidence in the writer.
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(due))
-    return reject("timed_phase_b_not_enabled");
-  if (isNew && due < e.receivedAt.slice(0, 10))
+  const allDay = /^\d{4}-\d{2}-\d{2}$/.test(due);
+  if (!allDay && (!task.due?.timezone || task.due.timezone !== e.calendarTimeZone))
+    return reject("timezone_not_verified");
+  const anchorDate = candidateAnchorDate(due, e.calendarTimeZone);
+  if (!anchorDate) return reject("invalid_or_unverified_due");
+  if (isNew && anchorDate < e.receivedAt.slice(0, 10))
     return reject("overdue_original_anchor_not_verified");
   const anchor: TodoistPhaseBAnchor = {
     start: due, source: isNew ? "verified_original_schedule" : "verified_current_schedule",
@@ -112,8 +113,32 @@ export function admitNewTodoistPhaseBNative(
     candidate.semantic, reverse.semantic,
   ).equivalent) return { admitted: false, reason: "roundtrip_semantics_mismatch", family: candidate.family };
 
+  const dates = occurrenceDates(candidate.semantic, 3);
+  if (dates.length !== 3) return { admitted: false, reason: "three_occurrence_window_unavailable", family: candidate.family };
+  const windowStart = addCivilDays(dates[0], -1);
+  const windowEnd = addCivilDays(dates[2], 2);
+
   return { admitted: true, reason: "new_task_anchor_verified",
-    family: candidate.family, rule: candidate.candidateRrule, anchor };
+    family: candidate.family, rule: candidate.candidateRrule, anchor,
+    readbackWindowStart: `${windowStart}T00:00:00Z`, readbackWindowEnd: `${windowEnd}T00:00:00Z` };
+}
+
+function candidateAnchorDate(value: string, timeZone: string): string | undefined {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(date).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  } catch { return undefined; }
+}
+
+function addCivilDays(value: string, days: number): string {
+  const date = new Date(`${value}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
 }
 
 /** Provider readbacks that a future guarded writer MUST obtain independently
@@ -154,23 +179,32 @@ export function verifyInitialPhaseBCalendarWrite(
     || master.recurringEventId || master.recurrence?.length !== 1
     || !Array.isArray(instances) || instances.length < 3)
     return reject("calendar_master_or_instances_missing");
+  const desired = todoistPhaseBCandidate(task, plan.anchor);
+  if (!desired.semantic || desired.candidateRrule !== plan.rule)
+    return reject("todoist_recurrence_semantics_unavailable");
+  const masterStart = master.start;
+  const masterEnd = master.end;
   const shared = master.extendedProperties?.shared;
   if (!shared?.todoistRecurrence
     || shared?.todoistPhaseBVersion !== "1"
     || shared?.taskId !== task.id
     || shared?.todoistRecurrence !== todoistRecurrenceKey(task)
-    || shared?.todoistAnchorStart !== plan.anchor.start)
+    || shared?.todoistAnchorStart !== plan.anchor.start
+    || shared?.todoistAnchorEnd !== (master.end?.dateTime || master.end?.date)
+    || shared?.todoistAnchorAllDay !== String(/^\d{4}-\d{2}-\d{2}$/.test(plan.anchor.start)))
     return reject("master_identity_or_anchor_drift");
-  // Google may omit the all-day start timezone, but the independently queried
-  // Calendar timezone and Todoist account timezone were checked on admission.
+  const allDay = /^\d{4}-\d{2}-\d{2}$/.test(plan.anchor.start);
   if (evidence.calendarTimeZone !== plan.anchor.timeZone
-    || master.start?.date !== plan.anchor.start
-    || master.start?.dateTime || master.end?.dateTime)
+    || (allDay && (masterStart?.date !== plan.anchor.start
+      || masterStart.dateTime || masterEnd?.dateTime))
+    || (!allDay && (!masterStart?.dateTime || masterStart.date || !masterEnd?.dateTime || masterEnd.date
+      || masterStart.timeZone !== plan.anchor.timeZone
+      || shared.todoistAnchorTimeZone !== plan.anchor.timeZone
+      || !sameLocalOccurrence(masterStart, desired.semantic, desired.semantic.startDate))))
     return reject("calendar_timezone_or_first_occurrence_drift");
   const classified = classifyCalendarRule(master.recurrence[0], {
-    start: master.start.date, timeZone: evidence.calendarTimeZone,
+    start: masterStart!.dateTime || masterStart!.date!, timeZone: evidence.calendarTimeZone,
   });
-  const desired = todoistPhaseBCandidate(task, plan.anchor);
   if (!classified.semantic || !desired.semantic
     || desired.candidateRrule !== plan.rule
     || classified.canonicalRrule !== plan.rule
@@ -180,11 +214,20 @@ export function verifyInitialPhaseBCalendarWrite(
   const ids = new Set<string>();
   for (let i=0; i<instances.length; i++) {
     const instance = instances[i];
-    const logical = instance.originalStartTime?.date;
+    const original = instance.originalStartTime;
+    const expectedDate = expected[i];
+    const correctShape = allDay
+      ? Boolean(original?.date && !original.dateTime && instance.start?.date && !instance.start.dateTime)
+      : Boolean(original?.dateTime && !original.date && instance.start?.dateTime && !instance.start.date);
     if (!instance.id || ids.has(instance.id) || instance.recurringEventId !== master.id
       || instance.status !== "confirmed" || instance.recurrence?.length
-      || !logical || instance.start?.date !== logical || instance.start?.dateTime
-      || logical !== expected[i])
+      || !correctShape || !expectedDate
+      || (allDay
+        ? original!.date !== expectedDate || instance.start?.date !== expectedDate
+        : !sameLocalOccurrence(original, desired.semantic!, expectedDate)
+          || !sameLocalOccurrence(instance.start, desired.semantic!, expectedDate)
+          || Boolean(original?.timeZone && original.timeZone !== plan.anchor.timeZone)
+          || Boolean(instance.start?.timeZone && instance.start.timeZone !== plan.anchor.timeZone)))
       return reject("calendar_instance_sequence_or_exception_mismatch");
     ids.add(instance.id);
   }

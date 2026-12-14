@@ -869,12 +869,16 @@ export class GoogleCalendar {
     event: CalendarEvent,
   ): Promise<{ event: CalendarEvent; created: boolean }> {
     const shared = event.extendedProperties?.shared;
-    if (!/^[a-f0-9]{32}$/.test(event.id) || !event.start?.date
-      || event.start.dateTime || event.recurrence?.length !== 1
+    const startValue = event.start?.dateTime || event.start?.date;
+    const allDay = Boolean(event.start?.date && !event.start?.dateTime);
+    if (!/^[a-f0-9]{32}$/.test(event.id) || !startValue || event.recurrence?.length !== 1
       || !shared?.todoistRecurrence || !shared.taskId
-      || shared.todoistAnchorStart !== event.start.date
+      || shared.todoistAnchorStart !== startValue
+      || shared.todoistAnchorAllDay !== String(allDay)
+      || (!allDay && (!event.start?.timeZone || event.start.timeZone !== shared.todoistAnchorTimeZone
+        || !event.end?.dateTime || !event.end.timeZone))
       || shared.todoistPhaseBVersion !== "1") {
-      throw new Error("Phase B master create requires an anchored deterministic identity");
+      throw new Error("Native recurring master create requires an anchored deterministic identity");
     }
     try {
       const created = await this.request<CalendarEvent>(

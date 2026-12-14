@@ -115,6 +115,17 @@ test("finite, completion-relative and exception-bearing cases are never promoted
   }
 });
 
+test("explicit all-day finite Todoist end dates preserve inclusive Calendar UNTIL semantics", () => {
+  for (const phrase of ["every Friday ending 15 Jan 2027", "every Friday until 2027-01-15"]) {
+    const result = classifyTodoistRule(phrase, verified("2027-01-01"));
+    assert.equal(result.semantic.until, "20270115");
+    assert.equal(result.canonicalRrule, "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270115");
+    assert.deepEqual(occurrenceDates(result.semantic, 8), ["2027-01-01", "2027-01-08", "2027-01-15"]);
+  }
+  assert.equal(classifyTodoistRule("every Friday ending 15 Jan", verified("2027-01-01")).semantic,
+    undefined, "a missing end year is ambiguous and stays unsupported");
+});
+
 test("strictly rejects unknown/duplicated/invalid and compound components", () => {
   for (const [rule, reason] of [
     ["RRULE:FREQ=WEEKLY;INTERVAL=1;INTERVAL=2", "duplicate_component"],

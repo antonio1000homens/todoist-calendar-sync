@@ -20,7 +20,7 @@ flowchart LR
     S --> W
 ```
 
-Provider webhooks validate the incoming request and enqueue a sanitized delivery. The worker owns provider mutations and durable completion state. Reconciliation uses the same FIFO path, so repair work is serialized with normal changes.
+Provider webhooks validate the incoming request and enqueue a sanitized delivery. The worker owns provider mutations and durable delivery state. Reconciliation uses the same FIFO path, so repair work is serialized with normal changes.
 
 The worker intentionally runs at reserved concurrency `1` while cross-profile moves can touch more than one sync profile. Do not raise worker concurrency until those operations have explicit cross-profile coordination.
 
@@ -31,14 +31,11 @@ The service includes:
 - FIFO ordering and durable completion markers;
 - Calendar incremental sync-token recovery;
 - Todoist and Calendar recurrence handling;
-  - Calendar-owned finite weekly COUNT rules create one recurring Todoist task when provider readback verifies the inclusive end. Simple indefinite weekly (one weekday), monthly (day 1–28, or first–fifth Monday–Friday / last weekday) and yearly (fixed date except 29 February) rules also create one recurring Todoist task. Monthly ordinal conversion distinguishes the fourth weekday from the last weekday; a fifth weekday skips months where it does not exist. Provider due-date, wall-time, timezone and recurrence semantics are verified before adopting a native mirror. Calendar remains the recurrence authority.
-  - Unsupported Calendar RRULEs (complex BYDAY, unsupported intervals/termination, or invalid/ambiguous provider data) use the guarded single-active-occurrence mirror rather than a misleading recurrence. Matching Calendar/Todoist timezones are required before native conversion.
-  - On task completion, the current Calendar occurrence is retained for history; the mapping advances to the next live Calendar occurrence. Cancelled occurrences are skipped. The native task ID is preserved when readback and ownership verification permit.
-  - A Calendar-owned recurring task supports **title and description edits from either app**. The worker compares each field with the last mirrored metadata snapshot, then applies a metadata-only Todoist update or a conditional PATCH to the Calendar **master**. Recurrence ownership is retained; genuine user edits are not suppressed merely because a webhook originates in Todoist.
-  - Sync-generated Todoist `item:added`/`item:updated` echoes for a native Calendar-owned recurring mirror are idempotent; they must never PUT generated Calendar instance IDs. Explicit Todoist due-date or recurrence-expression changes that cannot be verified as safe are audited for review rather than silently rewritten.
-  - Todoist automatically advances native repeating tasks on completion. If the provider's next due already matches the next valid Calendar occurrence, the worker advances **only the durable completion watermark and mapping**, never a second Todoist occurrence. When Calendar excludes the next due, the worker applies a guarded, readback-verified correction.
-  - Legacy recurring mappings without a last-mirrored metadata baseline are bootstrapped when both providers already agree; an existing divergent title/description fails closed instead of guessing which edit wins. Operators should review that exact pair before scoped recovery.
-  - Already-mapped Calendar-owned one-off mirrors can be upgraded in place by snapshot reconciliation only when exact current Calendar/task identity is proven. Ambiguous ownership is not silently adopted.
+  - A supported Calendar series maps to one native recurring Todoist task, and a supported Todoist recurrence maps to one native Calendar master. Common daily, weekly, weekday/multiple-day, interval, monthly fixed/ordinal, yearly and equivalent finite schedules are admitted only after anchored provider readback proves the same occurrences, due time and timezone. Month-end drift, leap-day mismatches, timed finite cutoffs, complex rules, and ambiguous boundaries remain unsupported.
+  - Unsupported recurrence is left unchanged and reported as a non-blocking diagnostic. The worker does not flatten it into a one-off mirror or create a repair loop; valid existing mirrors are preserved when equivalence cannot be established.
+  - Todoist completion and uncompletion stay local to Todoist. A native recurring task keeps its ID and advances through Todoist's own rule; that action alone does not change Calendar history or schedule and does not create a completion watermark. Ordinary reconciliation then uses the task's current outstanding due to resolve the relevant Calendar occurrence without scanning completed history or creating extra tasks.
+  - Calendar occurrence exceptions are identified by master plus immutable `originalStartTime`, while their effective start determines scheduling. Future moves and cancellations are applied when relevant; edits to the currently represented occurrence update only the corresponding task due/metadata. Series-level rule and metadata edits continue to synchronize in either direction.
+  - Simultaneous same-field recurrence edits use the later provider change when both timestamps are reliable; otherwise Calendar is the deterministic tie-break. Independent fields are merged separately, and live state is re-read before guarded writes.
 
 - conservative reconciliation mutation budgets;
 - circuit breakers for mutation storms;

@@ -46,6 +46,44 @@ test("finite weekly COUNT maps to one anchored Todoist recurrence including canc
   // Calendar projection path, which cannot preserve their inclusive end.
 });
 
+test("finite all-day weekly UNTIL preserves its inclusive boundary after exact instance readback", async () => {
+  const master = {
+    id: "master", iCalUID: "series", summary: "Task", description: "",
+    start: { date: "2027-01-01" }, recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270123"],
+  };
+  const schedule = ["2027-01-01", "2027-01-08", "2027-01-15", "2027-01-22"].map((date, index) => ({
+    id: `instance-${index + 1}`, recurringEventId: "master", status: "confirmed",
+    originalStartTime: { date }, start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10) },
+  }));
+  const recurrence = await verifiedCalendarOwnedRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence.endDate, "2027-01-23");
+  assert.match(recurrence.dueString, /ending 23 Jan 2027$/);
+  assert.equal(recurrence.semantic.until, "20270123");
+  const payload = calendarOwnedRecurringTaskPayload({ ...schedule[0], summary: "Task" }, recurrence, "Europe/London");
+  assert.equal(todoistRecurrenceToRrule({ id: "task", due: payload.due }, {
+    start: "2027-01-01", timeZone: "Europe/London",
+  }), "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270123");
+  assert.equal(await verifiedCalendarOwnedRecurrence(master, schedule.slice(1), "Europe/London"), undefined,
+    "an incomplete finite occurrence inventory is rejected");
+});
+
+test("finite weekly COUNT verifies more than the shared 100-occurrence comparison window", () => {
+  const start = "2027-01-01";
+  const master = { id: "master", start: { date: start }, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=101"] };
+  const schedule = Array.from({ length: 101 }, (_, index) => {
+    const date = new Date(Date.parse(`${start}T00:00:00Z`) + index * 7 * 86_400_000).toISOString().slice(0, 10);
+    return { id: `instance-${index + 1}`, recurringEventId: "master", status: "confirmed",
+      originalStartTime: { date }, start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) } };
+  });
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence.endDate, "2028-12-01");
+  assert.match(recurrence.dueString, /ending 1 Dec 2028$/);
+  const untilMaster = { ...master, recurrence: ["RRULE:FREQ=WEEKLY;UNTIL=20281201"] };
+  const untilRecurrence = calendarOwnedTodoistRecurrence(untilMaster, schedule, "Europe/London");
+  assert.equal(untilRecurrence.endDate, "2028-12-01");
+  assert.match(untilRecurrence.dueString, /ending 1 Dec 2028$/);
+});
+
 test("weekly recurrence phrase preserves Calendar wall time through the London DST boundary", () => {
   const master = weeklyMaster("2027-03-21T09:00:00Z");
   const schedule = instances([

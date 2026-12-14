@@ -1,7 +1,7 @@
 import { normalizedDescription, normalizedText, sha256 } from "./security.js";
 import {
   classifyCalendarRule, classifyTodoistRule, parseTodoistStartBoundary,
-  recurrenceCivilAnchor, recurrenceStartBoundaryMatches,
+  recurrenceCivilAnchor, recurrenceStartBoundaryMatches, todoistRuleExpression,
 } from "./recurrence-semantics.js";
 import type { CalendarEvent, Mapping, MirroredMetadataBaseline, ProviderSyncBaseline, TodoistTask } from "./types.js";
 
@@ -62,7 +62,7 @@ function semanticTodoistRecurrence(task: TodoistTask, seriesMaster?: CalendarEve
   if (!start) return normalizedText(task.due.string) || null;
   const boundary = parseTodoistStartBoundary(task.due.string || "");
   if (boundary.invalid) return { invalidProjectionBoundary: normalizedText(task.due.string) };
-  const parsed = classifyTodoistRule(boundary.expression, {
+  const parsed = classifyTodoistRule(todoistRuleExpression(task.due.string || "", boundary), {
     start, timeZone: task.due.timezone,
   }).semantic;
   if (!parsed) return normalizedText(task.due.string) || null;
@@ -93,7 +93,7 @@ export function todoistMatchesCalendarCadence(task: TodoistTask, master: Calenda
   const calendar = classifyCalendarRule(master.recurrence[0], {
     start: masterStart, timeZone: master.start?.timeZone || task.due.timezone,
   }).semantic;
-  const todoist = classifyTodoistRule(boundary.expression, {
+  const todoist = classifyTodoistRule(todoistRuleExpression(task.due.string || "", boundary), {
     start: due, timeZone: master.start?.timeZone || task.due.timezone,
   }).semantic;
   if (!anchor || !calendar || !todoist
