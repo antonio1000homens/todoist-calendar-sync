@@ -1135,10 +1135,14 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
 
     const reconciliationState = new StateRepository();
     let reconciliationRequest;
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+    const reconciliationRequestDeadline = Date.now()
+      + Math.max(timeoutMs, (RECONCILIATION_STALL_LEASE_MS + 60_000) * 2);
+    let reconciliationRequestAttempt = 0;
+    while (Date.now() < reconciliationRequestDeadline) {
+      reconciliationRequestAttempt += 1;
       const currentReconciliation = await poll(
         `${profile} existing reconciliation finishes or becomes recoverable`,
-        Math.max(timeoutMs, RECONCILIATION_STALL_LEASE_MS + 60_000),
+        Math.max(1, reconciliationRequestDeadline - Date.now()),
         () => reconciliationState.getReconciliationState(profile),
         run => reconciliationCanBeRecovered(run),
       );
@@ -1157,8 +1161,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         );
       } catch (error) {
         if (error?.message !== `Unable to request reconciliation for ${profile} because state changed repeatedly`
-          || attempt === 9) throw error;
-        log("reconciliation_request_state_changed_retry", { profile, attempt: attempt + 1 });
+          || Date.now() >= reconciliationRequestDeadline) throw error;
+        log("reconciliation_request_state_changed_retry", { profile, attempt: reconciliationRequestAttempt });
         await sleep(500);
         continue;
       }
@@ -1169,14 +1173,21 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           errorName: reconciliationRequest.enqueueErrorName || "unknown",
           ...(reconciliationRequest.enqueueErrorStatus
             ? { status: reconciliationRequest.enqueueErrorStatus } : {}),
-          attempt: attempt + 1,
+          attempt: reconciliationRequestAttempt,
         });
-        if (attempt === 9) throw new Error("Post-completion reconciliation queue admission failed");
+        if (Date.now() >= reconciliationRequestDeadline) {
+          throw new Error("Post-completion reconciliation queue admission failed");
+        }
         await sleep(500);
+      } else {
+        log("post_completion_reconciliation_coalesced", {
+          profile, attempt: reconciliationRequestAttempt,
+          status: currentReconciliation?.status || "unknown",
+        });
       }
     }
     if (!reconciliationRequest?.queued) {
-      throw new Error("Post-completion reconciliation kept coalescing without an independently queued pass");
+      throw new AcceptanceTimeoutError("independently queued post-completion reconciliation");
     }
     const reconciliationRun = await waitForReconciliationCompletion({
       state: reconciliationState,
