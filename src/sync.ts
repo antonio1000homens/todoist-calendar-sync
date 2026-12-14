@@ -1615,7 +1615,20 @@ export class Synchronizer {
       && !(exactActiveInstance && activeInstance && startsMatch(activeInstance, task)
         && todoistMatchesCalendarCadence(task, master, mapping?.originalStart))) reasons.push("recurrence_rule_mismatch");
     if (!exactSeriesId || !exactMappingEvent || !exactMasterCorrelation) reasons.push("provider_correlation_mismatch");
-    if (!exactActiveInstance || !activeInstance || !startsMatch(activeInstance, task)) reasons.push("active_occurrence_mismatch");
+    if (!exactActiveInstance || !activeInstance || !startsMatch(activeInstance, task)) {
+      reasons.push("active_occurrence_mismatch");
+      if (!mapping?.activeInstanceId) reasons.push("active_instance_id_missing");
+      else if (!mapping.originalStart || !mapping.activeEffectiveStart) reasons.push("active_instance_mapping_incomplete");
+      else if (!activeInstance) reasons.push("active_calendar_instance_missing");
+      else if (activeInstance.id !== mapping.activeInstanceId) reasons.push("active_instance_identity_mismatch");
+      else if (activeInstance.status !== "confirmed") reasons.push("active_instance_not_confirmed");
+      else if (activeInstance.recurringEventId !== master.id) reasons.push("active_instance_master_mismatch");
+      else if (compareLogicalStarts(recurrenceOriginalStart(activeInstance) || "", mapping.originalStart) !== 0)
+        reasons.push("active_instance_original_start_mismatch");
+      else if (compareLogicalStarts(eventEffectiveStart(activeInstance) || "", mapping.activeEffectiveStart) !== 0)
+        reasons.push("active_instance_effective_start_mismatch");
+      else if (!startsMatch(activeInstance, task)) reasons.push("active_todoist_due_mismatch");
+    }
     if (reasons.length) {
       if (task.due?.is_recurring && !expectedRule
         && reasons.length === 1 && reasons[0] === "recurrence_rule_mismatch") {
