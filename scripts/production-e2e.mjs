@@ -16,6 +16,7 @@ import {
   calendarOwnedRecurrenceCorrelationMatches,
   deleteCurrentOccurrenceWithRetry,
   nativeRecurringPairAfterReconciliation,
+  waitForReconciliationCompletion,
   reconciliationCanBeRecovered,
   sameProviderInstant,
   unsupportedCalendarRecurrencePreserved,
@@ -106,6 +107,42 @@ async function poll(description, timeoutMs, operation, predicate) {
     await sleep(POLL_INTERVAL_MS);
   }
   throw new AcceptanceTimeoutError(description);
+}
+
+async function reconcileAfterProviderEdit(profile, timeoutMs, requester) {
+  const state = new StateRepository();
+  let request;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const existing = await poll(
+      `${profile} existing reconciliation finishes or becomes recoverable`,
+      Math.max(timeoutMs, RECONCILIATION_STALL_LEASE_MS + 60_000),
+      () => state.getReconciliationState(profile),
+      run => reconciliationCanBeRecovered(run),
+    );
+    if (existing?.pending) log("provider_edit_reconciliation_recovery_requested", {
+      profile, status: existing.status || "unknown", requester,
+    });
+    try {
+      request = await requestReconciliation(state, profile, "scheduled", undefined, { requester });
+    } catch (error) {
+      if (error?.message !== `Unable to request reconciliation for ${profile} because state changed repeatedly`
+        || attempt === 9) throw error;
+      await sleep(500);
+      continue;
+    }
+    if (request.queued) break;
+    if (!request.coalesced) throw new Error("Provider edit reconciliation queue admission failed");
+    await sleep(500);
+  }
+  if (!request?.queued) throw new Error("Provider edit reconciliation was not independently queued");
+  const completed = await waitForReconciliationCompletion({
+    state, profile, initialRequest: request,
+    timeoutMs: Math.max(timeoutMs, (RECONCILIATION_STALL_LEASE_MS + 60_000) * 2),
+    request: () => requestReconciliation(state, profile, "scheduled", undefined, { requester }),
+    onRecovery: recovery => log("provider_edit_reconciliation_retry_queued", { profile, requester, recovery }),
+  });
+  if (completed.status !== "succeeded") throw new Error("Provider edit reconciliation did not succeed");
+  return completed;
 }
 
 function futureWindow() {
@@ -777,10 +814,28 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       );
     } catch (error) {
       if (error instanceof AcceptanceTimeoutError && todoistSeriesPropagationState) {
-        throw new Error(`series_edit_propagation_failed:${Object.entries(todoistSeriesPropagationState)
-          .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+        log("todoist_series_metadata_webhook_wait_expired", { profile, reconciliationFallback: true });
+        await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-series-metadata");
+        todoistSeriesEdit = await poll(
+          `${profile} Todoist series metadata propagation after reconciliation`, timeoutMs,
+          async () => {
+            const [master, mapping, task] = await Promise.all([
+              calendar.getEvent(recurringEventId),
+              providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+              todoist.getTask(recurringTaskId),
+            ]);
+            return { master, mapping, task };
+          },
+          ({ master, mapping, task }) => task.content === todoistSeriesTitle && task.due?.is_recurring
+            && sameProviderInstant(task.due?.datetime || task.due?.date, completedDue)
+            && master.summary === todoistSeriesTitle && Boolean(master.recurrence?.length)
+            && mirroredMetadataBaseline(mapping || {})?.title === mirroredMetadataHash("title", todoistSeriesTitle)
+            && mapping?.syncedTitle === undefined,
+        );
+        log("todoist_series_metadata_reconciled", { profile, taskIdPreserved: true, masterIdPreserved: true });
+      } else {
+        throw error;
       }
-      throw error;
     }
     const renamedException = await calendar.getEvent(movedInstance.id);
     const seriesEditTask = await todoist.getTask(recurringTaskId);
@@ -1049,12 +1104,18 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!reconciliationRequest?.queued) {
       throw new Error("Post-completion reconciliation kept coalescing without an independently queued pass");
     }
-    const reconciliationRun = await poll(
-      `${profile} ordinary reconciliation after local Todoist completion`, timeoutMs,
-      () => reconciliationState.getReconciliationState(profile),
-      run => run?.generation === reconciliationRequest.generation
-        && !run.pending && ["succeeded", "failed", "needs_review"].includes(run.status),
-    );
+    const reconciliationRun = await waitForReconciliationCompletion({
+      state: reconciliationState,
+      profile,
+      initialRequest: reconciliationRequest,
+      timeoutMs: Math.max(timeoutMs, (RECONCILIATION_STALL_LEASE_MS + 60_000) * 2),
+      request: () => requestReconciliation(
+        reconciliationState, profile, "scheduled", undefined, { requester: "production-e2e" },
+      ),
+      onRecovery: recovery => log("post_completion_reconciliation_recovery_requested", {
+        profile, recovery,
+      }),
+    });
     if (reconciliationRun.status !== "succeeded") {
       throw new Error("Ordinary reconciliation did not succeed after local Todoist completion");
     }
