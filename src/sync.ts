@@ -1626,7 +1626,7 @@ export class Synchronizer {
         return "unsupported";
       }
       await this.state.audit(profile, "calendar_recurrence_reconciliation_unverified", {
-        taskId, masterEventId, reasons,
+        taskId, masterEventId, reasons, reason: reasons.join(","),
       });
       return "unverified";
     }
@@ -2506,7 +2506,9 @@ export class Synchronizer {
             continue;
           }
           await this.state.audit(profile, "calendar_recurrence_reconciliation_unverified", {
-            taskId: exactTask.id, masterEventId: master.id, reasons: ["provider_recurrence_baseline_missing_or_ambiguous"],
+            taskId: exactTask.id, masterEventId: master.id,
+            reasons: ["provider_recurrence_baseline_missing_or_ambiguous"],
+            reason: "provider_recurrence_baseline_missing_or_ambiguous",
           });
           recordOutcome("unverified");
           continue;
