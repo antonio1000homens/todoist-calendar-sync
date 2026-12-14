@@ -20,7 +20,7 @@ flowchart LR
     S --> W
 ```
 
-Provider webhooks validate the incoming request and enqueue a sanitized delivery. The worker owns provider mutations and durable completion state. Reconciliation uses the same FIFO path, so repair work is serialized with normal changes.
+Provider webhooks validate the incoming request and enqueue a sanitized delivery. The worker owns provider mutations and durable delivery state. Reconciliation uses the same FIFO path, so repair work is serialized with normal changes.
 
 The worker intentionally runs at reserved concurrency `1` while cross-profile moves can touch more than one sync profile. Do not raise worker concurrency until those operations have explicit cross-profile coordination.
 

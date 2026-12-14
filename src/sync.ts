@@ -895,6 +895,10 @@ export interface TodoistCalendarLifecycle {
   dueAdded: boolean;
 }
 
+function isLocalTodoistCompletion(reason: string | undefined): boolean {
+  return reason === "completed" || reason === "uncompleted";
+}
+
 export function todoistCalendarLifecycle(payload: TodoistWebhookPayload): TodoistCalendarLifecycle | undefined {
   const task = payload.event_data;
   if (!task?.id) return undefined;
@@ -4933,7 +4937,7 @@ export class Synchronizer {
     // advance correlation progress, or write completion watermarks. A normal
     // reconciliation reads the task's current outstanding due and converges
     // the existing native series from that provider state instead.
-    if (lifecycle.reason === "completed" || lifecycle.reason === "uncompleted") {
+    if (isLocalTodoistCompletion(lifecycle.reason)) {
       return this.state.audit(delivery.profile, "todoist_completion_local_only", {
         taskId: task.id,
         event: payload.event_name,
@@ -4983,18 +4987,22 @@ export class Synchronizer {
         });
       }
       task = current;
-      // The webhook may have been delayed until after the task was undated,
-      // completed, deleted and recreated, or moved. Use its event name only
-      // to preserve an explicit uncompletion transition; all other lifecycle
-      // decisions come from the freshly-read task. In particular, a stale
-      // `item:updated` payload must not recreate a Calendar projection for a
-      // task that no longer has a due date.
+      // The webhook may be delayed until after the task was undated, completed,
+      // deleted and recreated, or moved. Derive lifecycle only from the fresh
+      // provider read; completion remains local even when an old update arrives.
       const currentPayload: TodoistWebhookPayload = {
         ...payload,
-        event_name: /uncompleted/i.test(payload.event_name || "") ? payload.event_name : "item:updated",
+        event_name: "item:updated",
         event_data: current,
       };
       lifecycle = todoistCalendarLifecycle(currentPayload) || lifecycle;
+      if (isLocalTodoistCompletion(lifecycle.reason)) {
+        return this.state.audit(delivery.profile, "todoist_completion_local_only", {
+          taskId: current.id,
+          event: payload.event_name,
+          reconciliationRequired: true,
+        });
+      }
     }
     const projectMappingIndex = buildProjectMappingIndex(projectComments);
     const providerTaskMappings = (projectMappingIndex.byTaskId.get(task.id) || []).filter(entry =>

@@ -951,6 +951,17 @@ test("Todoist completion and uncompletion deliveries stay local; ordinary reconc
       body: JSON.stringify({ event_name: eventName, event_data: task }),
     });
   }
+  task.is_completed = true;
+  await f.sync.process({
+    id: "completion-hidden-in-update-readback",
+    kind: "todoist",
+    profile: PROFILE,
+    mode: "aws",
+    receivedAt: "2026-01-02T12:00:01Z",
+    headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: { ...task, is_completed: false } }),
+  });
+  task.is_completed = false;
   assert.equal(f.clients.calendarUpserts.length, 0);
   assert.equal(f.clients.calendarDeletes.length, 0);
   assert.equal(f.clients.todoistUpserts.length, 0);
