@@ -176,6 +176,15 @@ test("timed weekly creation requires timezone agreement and verifies occurrences
   assert.deepEqual(verifyInitialPhaseBCalendarWrite(plan, source, { master, instances,
     explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }),
   { accepted: true, reason: "calendar_provider_readback_verified" });
+  const floatingAnchorReadback = structuredClone(master);
+  floatingAnchorReadback.extendedProperties.shared.todoistAnchorEnd = "2027-03-26T09:30:00";
+  assert.deepEqual(verifyInitialPhaseBCalendarWrite(plan, source, { master: floatingAnchorReadback, instances,
+    explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }),
+  { accepted: true, reason: "calendar_provider_readback_verified" });
+  floatingAnchorReadback.extendedProperties.shared.todoistAnchorEnd = "2027-03-26T10:30:00";
+  assert.equal(verifyInitialPhaseBCalendarWrite(plan, source, { master: floatingAnchorReadback, instances,
+    explicitExceptions: [], exceptionInventoryComplete: true, calendarTimeZone: "Europe/London" }).reason,
+  "master_identity_or_anchor_drift");
   assert.equal(admitNewTodoistPhaseBNative({ ...evidence(source), calendarTimeZone: "UTC" }).admitted, false);
 });
 

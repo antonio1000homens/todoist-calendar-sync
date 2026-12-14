@@ -163,6 +163,34 @@ export interface TodoistPhaseBWriteVerification {
   reason: string;
 }
 
+/** Calendar returns RFC3339 timestamps with an offset even when a timed event
+ * was submitted as a floating wall time plus an IANA time zone. The shared
+ * property keeps Todoist's original floating representation, so compare its
+ * wall-clock value in the independently verified zone instead of comparing
+ * the two strings byte-for-byte.
+ */
+function sameAnchoredEnd(value: string | undefined, end: CalendarEvent["end"], timeZone: string | undefined): boolean {
+  const observed = end?.dateTime || end?.date;
+  if (!value || !observed) return false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value) || /^\d{4}-\d{2}-\d{2}$/.test(observed))
+    return value === observed;
+  if (!timeZone) return false;
+  const hasOffset = (input: string) => /(?:Z|[+-]\d{2}:?\d{2})$/i.test(input);
+  if (hasOffset(value)) return Date.parse(value) === Date.parse(observed);
+  if (!hasOffset(observed)) return value === observed;
+  const instant = Date.parse(observed);
+  if (!Number.isFinite(instant)) return false;
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+      timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    }).formatToParts(instant).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
+    const expected = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?/.exec(value);
+    return Boolean(expected && `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}${expected[3] ? `:${parts.second}` : ""}`
+      === `${expected[1]}T${expected[2]}${expected[3] ? `:${expected[3]}` : ""}`);
+  } catch { return false; }
+}
+
 /** The initial commit gate: exact Calendar readback + three consecutive
  * originalStartTime occurrences + empty complete exception inventory.
  * It intentionally never infers completed Todoist iterations from Calendar.
@@ -194,7 +222,7 @@ export function verifyInitialPhaseBCalendarWrite(
     || shared?.taskId !== task.id
     || shared?.todoistRecurrence !== todoistRecurrenceKey(task)
     || shared?.todoistAnchorStart !== plan.anchor.start
-    || shared?.todoistAnchorEnd !== (master.end?.dateTime || master.end?.date)
+    || !sameAnchoredEnd(shared?.todoistAnchorEnd, master.end, plan.anchor.timeZone)
     || shared?.todoistAnchorAllDay !== String(/^\d{4}-\d{2}-\d{2}$/.test(plan.anchor.start)))
     return reject("master_identity_or_anchor_drift");
   const allDay = /^\d{4}-\d{2}-\d{2}$/.test(plan.anchor.start);
