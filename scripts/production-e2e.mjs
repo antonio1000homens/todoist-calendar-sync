@@ -23,6 +23,7 @@ import { providerNotFound, providerStatus, safeDeleteCalendar, safeDeleteTodoist
 const PROFILE_NAMES = ["antonio"];
 const DEFAULT_TIMEOUT_SECONDS = 180;
 const POLL_INTERVAL_MS = 3000;
+const RECONCILIATION_STALL_LEASE_MS = 15 * 60_000;
 let lastAcceptanceStage = "provider_scope_verification";
 
 class AcceptanceTimeoutError extends Error {
@@ -109,6 +110,14 @@ function timestampsMatch(left, right) {
   const a = Date.parse(left || "");
   const b = Date.parse(right || "");
   return Number.isFinite(a) && Number.isFinite(b) && a === b;
+}
+
+function reconciliationCanBeRecovered(state, now = Date.now()) {
+  if (!state?.pending) return true;
+  if (state.lastFailedAt) return true;
+  const stalledAt = state.lastProgressAt || state.lastStartedAt || state.lastEnqueuedAt;
+  const stalledAtMs = Date.parse(stalledAt || "");
+  return Number.isFinite(stalledAtMs) && now - stalledAtMs >= RECONCILIATION_STALL_LEASE_MS;
 }
 
 async function queueDepth(client, url) {
@@ -992,11 +1001,20 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     const reconciliationState = new StateRepository();
     let reconciliationRequest;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      await poll(
-        `${profile} existing reconciliation finishes before recurrence acceptance`, timeoutMs,
+      const currentReconciliation = await poll(
+        `${profile} existing reconciliation finishes or becomes recoverable`,
+        Math.max(timeoutMs, RECONCILIATION_STALL_LEASE_MS + 60_000),
         () => reconciliationState.getReconciliationState(profile),
-        run => !run?.pending,
+        run => reconciliationCanBeRecovered(run),
       );
+      if (currentReconciliation?.pending) {
+        log("stalled_reconciliation_recovery_requested", {
+          profile, status: currentReconciliation.status || "unknown",
+          stalledForSeconds: Math.max(0, Math.floor((Date.now()
+            - Date.parse(currentReconciliation.lastProgressAt || currentReconciliation.lastStartedAt
+              || currentReconciliation.lastEnqueuedAt || new Date().toISOString())) / 1000)),
+        });
+      }
       lastAcceptanceStage = "requesting_post_completion_reconciliation";
       reconciliationRequest = await requestReconciliation(
         reconciliationState, profile, "scheduled", undefined, { requester: "production-e2e" },
