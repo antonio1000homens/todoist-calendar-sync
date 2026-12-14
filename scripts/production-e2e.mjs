@@ -14,6 +14,7 @@ import {
   calendarResourceAbsent,
   calendarSchedule,
   calendarOwnedRecurrenceCorrelationMatches,
+  deleteCurrentOccurrenceWithRetry,
   nativeRecurringPairAfterReconciliation,
   reconciliationCanBeRecovered,
   sameProviderInstant,
@@ -929,7 +930,12 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     const taskBeforeDeletion = await todoist.getTask(recurringTaskId);
     const dueBeforeDeletion = taskBeforeDeletion.due?.datetime || taskBeforeDeletion.due?.date;
     if (!dueBeforeDeletion) throw new Error("Recurring Todoist task has no due before Calendar occurrence deletion");
-    await calendar.deleteEvent(activeBeforeDeletion.id);
+    await deleteCurrentOccurrenceWithRetry({
+      calendar, todoist, taskId: recurringTaskId, event: activeBeforeDeletion,
+      expectedDue: dueBeforeDeletion,
+      getMapping: () => providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+      onPreconditionRetry: attempt => log("calendar_occurrence_delete_precondition_retry", { profile, attempt }),
+    });
     const successorStart = nextAfterDeletion.start?.dateTime || nextAfterDeletion.start?.date;
     const afterActiveDeletion = await poll(
       `${profile} current Calendar occurrence deletion advances the mapped task`, timeoutMs,
