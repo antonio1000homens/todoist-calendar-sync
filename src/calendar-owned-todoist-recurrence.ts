@@ -321,6 +321,29 @@ function localIsoDate(value: string, timeZone: string): string {
   return `${parts.year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
+/** Expand the constrained, one-day, interval-one weekly finite subset. */
+function finiteWeeklyDates(semantic: RecurrenceSemantics): string[] | undefined {
+  if (semantic.frequency !== "WEEKLY" || semantic.interval !== 1
+    || semantic.byDay && (semantic.byDay.length !== 1 || semantic.byDay[0].length !== 2)) return undefined;
+  const start = Date.parse(`${semantic.startDate}T00:00:00Z`);
+  if (!Number.isFinite(start)) return undefined;
+  if (semantic.count !== undefined) {
+    if (semantic.count < 2 || semantic.count > 1000) return undefined;
+    return Array.from({ length: semantic.count }, (_, index) =>
+      new Date(start + index * 7 * 86_400_000).toISOString().slice(0, 10));
+  }
+  if (!semantic.until || semantic.until.length !== 8) return undefined;
+  const until = `${semantic.until.slice(0, 4)}-${semantic.until.slice(4, 6)}-${semantic.until.slice(6, 8)}`;
+  const dates: string[] = [];
+  for (let index = 0; index <= 1000; index += 1) {
+    const date = new Date(start + index * 7 * 86_400_000).toISOString().slice(0, 10);
+    if (date > until) break;
+    if (index === 1000) return undefined;
+    dates.push(date);
+  }
+  return dates;
+}
+
 /** Only exact, indefinitely repeating Gregorian rules can be expressed with these
  * Todoist natural-language patterns.  Finite non-weekly/UNTIL and exceptional
  * rules deliberately stay on the Calendar-owned rolling mirror path. */
@@ -632,7 +655,7 @@ export async function verifiedCalendarOwnedRecurrence(
   if (!nativeCalendarRecurrenceCandidate(master, timeZone) && !finiteWeeklyCalendarRuleCandidate(master, timeZone)) {
     return calendarOwnedTodoistRecurrence(master, instances, timeZone);
   }
-  // A finite COUNT rule plus a fully paginated instances endpoint is itself a
+  // A finite weekly rule plus a fully paginated instances endpoint is itself a
   // complete inventory, including canceled exceptions. Open-ended series need
   // the dedicated exception list because a bounded range cannot prove there
   // are no exceptions outside it.
@@ -702,15 +725,17 @@ export function finiteWeeklyCalendarRuleCandidate(master: CalendarEvent, verifie
     start, timeZone: verifiedTimeZone,
   }).semantic;
   return Boolean(semantic?.frequency === "WEEKLY" && semantic.interval === 1
-    && semantic.count !== undefined && semantic.count >= 2 && semantic.count <= 1000
-    && !semantic.until && (!semantic.byDay || semantic.byDay.length === 1
+    && (semantic.count !== undefined && semantic.count >= 2 && semantic.count <= 1000
+      || semantic.until !== undefined && !semantic.localTime)
+    && (!semantic.byDay || semantic.byDay.length === 1
       && semantic.byDay[0].length === 2));
 }
 
 /**
  * Convert only finite weekly Google rules to a Todoist recurrence. A caller
  * must verify the Todoist account timezone matches the Calendar timezone.
- * COUNT is represented by an inclusive ending date from the expanded series.
+ * COUNT is represented by its final scheduled date. All-day UNTIL preserves
+ * its exact inclusive boundary after the complete finite sequence is verified.
  */
 export function calendarOwnedTodoistRecurrence(
   master: CalendarEvent,
@@ -726,7 +751,8 @@ export function calendarOwnedTodoistRecurrence(
   const semantic = classifyCalendarRule(rule, { start: startValue, timeZone }).semantic;
   const count = semantic?.count;
   if (!semantic || semantic.frequency !== "WEEKLY" || semantic.interval !== 1
-    || !count || count < 2 || count > 1000 || semantic.until
+    || !(count !== undefined && count >= 2 && count <= 1000
+      || semantic.until !== undefined && !semantic.localTime)
     || semantic.byDay && (semantic.byDay.length !== 1 || semantic.byDay[0].length !== 2)) return undefined;
   const startParts = localParts(startValue, timeZone);
   const startWeekday = weekdayNames.find((name) => name.toLowerCase().startsWith(startParts.weekday.toLowerCase()));
@@ -737,21 +763,35 @@ export function calendarOwnedTodoistRecurrence(
   if (!weekday || weekday !== startWeekday) return undefined;
 
   // Google returns canceled exceptions in this inventory. They still count
-  // toward the RRULE's finite COUNT, and their immutable start is the proper
-  // inclusive end bound for Todoist.
+  // toward COUNT and remain scheduled members of UNTIL-bounded series.
   const scheduled = instances
     .filter((event) => event.recurringEventId === master.id)
     .filter((event) => event.originalStartTime?.dateTime || event.originalStartTime?.date)
     .sort((a, b) => (a.originalStartTime?.dateTime || a.originalStartTime?.date || "").localeCompare(b.originalStartTime?.dateTime || b.originalStartTime?.date || ""));
-  if (scheduled.length !== count) return undefined;
+  let endBoundary: string;
+  const expectedDates = finiteWeeklyDates(semantic);
+  if (!expectedDates) return undefined;
+  const observedDates = scheduled.map((event) => localIsoDate(
+    event.originalStartTime!.dateTime || event.originalStartTime!.date!, timeZone));
+  if (count !== undefined) {
+    if (scheduled.length !== count || expectedDates.length !== count) return undefined;
+    if (expectedDates.some((date, index) => date !== observedDates[index])) return undefined;
+    endBoundary = observedDates.at(-1)!;
+  } else {
+    if (!semantic.until || expectedDates.length < 2 || expectedDates.length > 1000
+      || observedDates.length !== expectedDates.length
+      || expectedDates.some((date, index) => date !== observedDates[index])) return undefined;
+    const digits = semantic.until.slice(0, 8);
+    endBoundary = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  }
   const end = scheduled.at(-1);
   const endStart = end?.originalStartTime?.dateTime || end?.originalStartTime?.date;
   if (!endStart) return undefined;
 
   const time = startParts.hour ? ` at ${startParts.hour}:${startParts.minute}${(startParts.dayPeriod || "").toLowerCase()}` : "";
   const startDate = localDate(startValue, timeZone);
-  const endDate = localIsoDate(endStart, timeZone);
-  const dueString = `every ${weekday}${time} starting ${startDate} and ending ${localDate(endStart, timeZone)}`;
+  const endDate = endBoundary;
+  const dueString = `every ${weekday}${time} starting ${startDate} and ending ${localDate(endDate, "UTC")}`;
   return { dueString, endDate, weekday, rule, semantic, startDate: semantic.startDate };
 }
 

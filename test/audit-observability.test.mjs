@@ -15,6 +15,8 @@ test("routine and significant audit classifications are deterministic", () => {
   assert.equal(classifyAuditAction("calendar_delta_processed"), "routine");
   assert.equal(classifyAuditAction("calendar_elapsed_standalone_event_ignored"), "routine");
   assert.equal(classifyAuditAction("calendar_archived_series_delta_ignored"), "routine");
+  assert.equal(classifyAuditAction("todoist_completion_local_only"), "routine",
+    "a local completion no-op must not create an actionable review item");
   assert.equal(classifyAuditAction("calendar_unreviewed_history_ignored"), "significant",
     "new ignored events are not silently classified as routine");
   assert.equal(classifyAuditAction("todoist_snapshot_reconcile_conflict_both_sides_changed"), "significant");

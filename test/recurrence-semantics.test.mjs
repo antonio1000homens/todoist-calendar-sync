@@ -43,6 +43,12 @@ test("alternate Friday phase comes from DTSTART, not today's week number", () =>
   assert.equal(compareOccurrenceSemantics(a.semantic, shifted.semantic).equivalent, false);
 });
 
+test("interval weekday parser rejects long malformed lists without regex backtracking", () => {
+  const malformed = `every 9 week a,${"aand ".repeat(2_000)}`;
+  const result = classifyTodoistRule(malformed, verified("2027-01-03"));
+  assert.notEqual(result.disposition, "native_exact");
+});
+
 test("quarterly alias is a month interval, never a ninety-day approximation", () => {
   const q = classifyTodoistRule("quarterly", verified("2027-01-31"));
   const r = classifyCalendarRule("RRULE:FREQ=MONTHLY;INTERVAL=3", verified("2027-01-31"));
@@ -107,6 +113,17 @@ test("finite, completion-relative and exception-bearing cases are never promoted
     assert.equal(result.disposition, "rolling_required");
     assert.equal(result.reason, "finite_provider_validation_required");
   }
+});
+
+test("explicit all-day finite Todoist end dates preserve inclusive Calendar UNTIL semantics", () => {
+  for (const phrase of ["every Friday ending 15 Jan 2027", "every Friday until 2027-01-15"]) {
+    const result = classifyTodoistRule(phrase, verified("2027-01-01"));
+    assert.equal(result.semantic.until, "20270115");
+    assert.equal(result.canonicalRrule, "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270115");
+    assert.deepEqual(occurrenceDates(result.semantic, 8), ["2027-01-01", "2027-01-08", "2027-01-15"]);
+  }
+  assert.equal(classifyTodoistRule("every Friday ending 15 Jan", verified("2027-01-01")).semantic,
+    undefined, "a missing end year is ambiguous and stays unsupported");
 });
 
 test("strictly rejects unknown/duplicated/invalid and compound components", () => {

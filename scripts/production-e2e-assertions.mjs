@@ -40,6 +40,128 @@ export function sameProviderInstant(left, right) {
   return Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime === rightTime;
 }
 
+/** Compare provider-visible schedule/history while ignoring transport metadata
+ * such as ETags, updated timestamps and shared correlation properties. */
+export function calendarSchedule(master, instances) {
+  const eventSchedule = event => ({
+    id: event.id,
+    status: event.status || "confirmed",
+    recurringEventId: event.recurringEventId || null,
+    originalStartTime: event.originalStartTime || null,
+    start: event.start || null,
+    end: event.end || null,
+    summary: event.summary || "",
+    description: event.description || "",
+    recurrence: event.recurrence || null,
+  });
+  return JSON.stringify({
+    master: eventSchedule(master),
+    instances: instances.map(eventSchedule).sort((left, right) => left.id.localeCompare(right.id)),
+  });
+}
+
+/** Retry pending generations that have no confirmed queue admission; only
+ * wait through the lease for requests that were durably enqueued already. */
+export function reconciliationCanBeRecovered(state, now = Date.now()) {
+  if (!state?.pending) return true;
+  if (!state.lastEnqueuedAt || state.lastFailedAt) return true;
+  const stalledAt = state.lastProgressAt || state.lastStartedAt || state.lastEnqueuedAt;
+  const stalledAtMs = Date.parse(stalledAt || "");
+  return Number.isFinite(stalledAtMs) && now - stalledAtMs >= 15 * 60_000;
+}
+
+/** Wait for the queued post-completion pass, re-admitting its durable
+ * generation only after it has failed or stopped making progress for the
+ * worker lease. The acceptance job can outlive one worker invocation and its
+ * SQS visibility delay, so the input's per-provider-hop timeout is too short
+ * for this state-machine wait. */
+export async function waitForReconciliationCompletion({
+  state, request, profile, initialRequest, timeoutMs,
+  pollIntervalMs = 3000, maxRecoveries = 2,
+  now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  onRecovery = () => {},
+}) {
+  if (!initialRequest?.queued || !initialRequest.generation) {
+    throw new Error("Post-completion reconciliation was not queued");
+  }
+  const deadline = now() + timeoutMs;
+  let expectedGeneration = initialRequest.generation;
+  let recoveries = 0;
+  while (now() < deadline) {
+    const current = await state.getReconciliationState(profile);
+    if (current?.generation !== expectedGeneration) {
+      throw new Error("Post-completion reconciliation generation changed");
+    }
+    if (current && !current.pending) return current;
+    if (current?.pending && reconciliationCanBeRecovered(current, now())) {
+      if (recoveries >= maxRecoveries) {
+        throw new Error("Post-completion reconciliation recovery limit was exhausted");
+      }
+      const next = await request();
+      if (next.enqueueError) throw new Error("Post-completion reconciliation queue admission failed");
+      if (!next.queued && !next.coalesced) {
+        throw new Error("Post-completion reconciliation was not queued");
+      }
+      expectedGeneration = next.generation;
+      recoveries += 1;
+      onRecovery(recoveries, next);
+    }
+    await sleep(pollIntervalMs);
+  }
+  throw new Error("Post-completion reconciliation timed out");
+}
+
+/** Delete only the still-current mapped occurrence. A Calendar 412 is safe to
+ * retry after rereading its immutable instance identity, schedule and mapping. */
+export async function deleteCurrentOccurrenceWithRetry({
+  calendar, todoist, getMapping, taskId, event, expectedDue,
+  maxAttempts = 3, onPreconditionRetry = () => {},
+}) {
+  const identity = value => value?.originalStartTime?.dateTime || value?.originalStartTime?.date;
+  const due = value => value?.due?.datetime || value?.due?.date;
+  const start = value => value?.start?.dateTime || value?.start?.date;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const [liveEvent, liveTask, mapping] = await Promise.all([
+      calendar.getEvent(event.id), todoist.getTask(taskId), getMapping(),
+    ]);
+    if (calendarResourceAbsent(liveEvent)) return "already_absent";
+    if (liveEvent.id !== event.id || liveEvent.recurringEventId !== event.recurringEventId
+      || identity(liveEvent) !== identity(event) || mapping?.activeInstanceId !== event.id
+      || !sameProviderInstant(due(liveTask), expectedDue)
+      || !sameProviderInstant(start(liveEvent), expectedDue)) {
+      throw new Error("Calendar current occurrence changed before guarded acceptance deletion");
+    }
+    if (!liveEvent.etag) throw new Error("Calendar current occurrence has no ETag before guarded acceptance deletion");
+    try {
+      await calendar.deleteEventIfUnchanged(liveEvent.id, liveEvent.etag);
+      return "deleted";
+    } catch (error) {
+      const status = Number(error?.status || error?.$metadata?.httpStatusCode || 0);
+      if (status !== 412 || attempt === maxAttempts - 1) throw error;
+      onPreconditionRetry(attempt + 1);
+    }
+  }
+  throw new Error("Calendar current occurrence deletion retry limit was exhausted");
+}
+
+/** Verify that ordinary reconciliation after local Todoist completion kept
+ * one native task mapped to the same Calendar series and current occurrence. */
+export function nativeRecurringPairAfterReconciliation({
+  task, tasks, mapping, master, instances, taskId, title, masterEventId, priorMaster, priorInstances,
+}) {
+  const active = instances.find(event => event.id === mapping?.activeInstanceId);
+  const due = task?.due?.datetime || task?.due?.date;
+  const activeStart = active?.start?.dateTime || active?.start?.date;
+  return Boolean(task?.id === taskId && task.due?.is_recurring && due
+    && tasks.filter(candidate => candidate.content === title && !candidate.is_deleted
+      && !candidate.is_completed && !candidate.completed_at).length === 1
+    && mapping?.taskId === taskId && mapping.masterEventId === masterEventId
+    && master?.id === masterEventId && master.status === "confirmed" && master.recurrence?.length
+    && active?.status === "confirmed" && active.recurringEventId === masterEventId
+    && sameProviderInstant(activeStart, due)
+    && calendarSchedule(master, instances) === calendarSchedule(priorMaster, priorInstances));
+}
+
 export function calendarOwnedRecurrenceCorrelationMatches({ event, mapping, profile, calendarId, masterEventId }) {
   const shared = event?.extendedProperties?.shared;
   return Boolean(shared && mapping
@@ -66,31 +188,4 @@ export function unsupportedCalendarRecurrencePreserved({
     && JSON.stringify(readback.recurrence) === JSON.stringify(expectedRule)
     && !tasks.some((task) => task.content === fixtureTitle)
     && !mapping);
-}
-
-// Completion advances Todoist immediately, before the sync worker applies a
-// moved/cancelled Calendar exception and commits the provider mapping. Accept
-// only a coherent readback of the final task and exact logical occurrence.
-export function recurringCompletionChecks({
-  task, mapping, taskId, masterEventId, nextInstanceId,
-  expectedDue, expectedTitle, expectedOriginalStart, completedOriginalStart,
-}) {
-  const sameStart = (left, right) => Boolean(left && right && (
-    /^\d{4}-\d{2}-\d{2}$/.test(right)
-      ? left === right
-      : typeof left === "string" && left.includes("T") && sameProviderInstant(left, right)
-  ));
-  return {
-    task_identity: task?.id === taskId,
-    task_recurring: Boolean(task?.due?.is_recurring && !task.is_completed && !task.is_deleted),
-    task_due: sameStart(task?.due?.datetime || task?.due?.date, expectedDue),
-    task_title: expectedTitle === undefined || task?.content === expectedTitle,
-    mapping_task: mapping?.taskId === taskId,
-    mapping_master: mapping?.masterEventId === masterEventId,
-    mapping_instance: mapping?.eventId === nextInstanceId && mapping?.activeInstanceId === nextInstanceId,
-    mapping_original: sameStart(mapping?.originalStart, expectedOriginalStart),
-    mapping_due: sameStart(mapping?.activeEffectiveStart, expectedDue),
-    mapping_progress: mapping?.calendarProgressVersion === 1
-      && sameStart(mapping?.completedThroughOriginalStart, completedOriginalStart),
-  };
 }

@@ -1,3 +1,4 @@
+import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { reconcileUnmappedCalendar, recurringTaskIdentityCandidates } from "../dist/calendar-reconciliation.js";
@@ -427,7 +428,7 @@ test("existing Calendar-owned one-off mirror is upgraded in place only with exac
     if (!changed) {
       assert.equal(state.mappings.at(-1).calendarNativeRecurring, undefined);
       assert.notEqual(state.mappings.at(-1).seriesId, state.mappings.at(-1).taskId);
-      assert.equal(state.mappings.at(-1).syncedTitle, "Appointment");
+      assert.equal(mirroredMetadataBaseline(state.mappings.at(-1))?.title, mirroredMetadataHash("title", "Appointment"));
     }
   }
 });

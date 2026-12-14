@@ -71,7 +71,7 @@ monthNumbers.set("sept", 9);
 
 /** Parse a Todoist projection boundary once for translation, comparison and baselines. */
 export function parseTodoistStartBoundary(value: string): TodoistStartBoundary {
-  const match = /^(.*?)\s+starting(?:\s+on)?\s+(.+?)(?=\s+and\s+ending\b|$)(?:\s+and\s+ending\b.*)?$/i.exec(value.trim());
+  const match = /^(.*?)\s+starting(?:\s+on)?\s+(.+?)(?=\s+(?:and\s+ending|until)\b|$)(?:\s+(?:and\s+ending|until)\b.*)?$/i.exec(value.trim());
   if (!match) return { expression: value, hasBoundary: false, invalid: false };
   const suffix = match[2].trim().replace(/,/g, "").replace(/(\d)(?:st|nd|rd|th)\b/gi, "$1");
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(suffix);
@@ -96,6 +96,13 @@ export function parseTodoistStartBoundary(value: string): TodoistStartBoundary {
   if (monthDay) return { expression: match[1], hasBoundary: true, startMonthDay: monthDay, invalid: false };
   if (!date || !validDate(date)) return { expression: match[1], hasBoundary: true, invalid: true };
   return { expression: match[1], hasBoundary: true, startDate: date, invalid: false };
+}
+
+/** Restore a parsed finite ending after start-boundary parsing strips it. */
+export function todoistRuleExpression(value: string, boundary = parseTodoistStartBoundary(value)): string {
+  if (!boundary.hasBoundary) return value;
+  const ending = value.match(/\s+(?:and\s+)?(?:ending|until)\s+.+$/i)?.[0] || "";
+  return boundary.expression + ending;
 }
 
 const days = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] as const;
@@ -301,7 +308,31 @@ export function classifyCalendarRule(rule: string, context: RecurrenceContext): 
 export function classifyTodoistRule(phrase: string, context: RecurrenceContext): RecurrenceClassification {
   const anchor = localAnchor(context);
   if (typeof anchor === "string") return decline(anchor);
-  const value = phrase.toLowerCase().trim().replace(/\s+/g, " ");
+  let value = phrase.toLowerCase().trim().replace(/\s+/g, " ");
+  let until: string | undefined;
+  const finite = /\s+(?:and\s+)?(?:ending|until)\s+(.+)$/i.exec(value);
+  if (finite) {
+    const suffix = finite[1].trim().replace(/,/g, "").replace(/(\d)(?:st|nd|rd|th)\b/gi, "$1");
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(suffix);
+    const dayFirst = /^(\d{1,2})\s+([a-z]+)\s+(\d{4})$/i.exec(suffix);
+    const monthFirst = /^([a-z]+)\s+(\d{1,2})\s+(\d{4})$/i.exec(suffix);
+    let date: string | undefined;
+    if (iso) date = `${iso[1]}-${iso[2]}-${iso[3]}`;
+    else {
+      const named = dayFirst || monthFirst;
+      if (named) {
+        const monthName = (dayFirst ? named[2] : named[1]).toLowerCase();
+        const month = monthNumbers.get(monthName);
+        const day = Number(dayFirst ? named[1] : named[2]);
+        if (month && day >= 1 && day <= 31)
+          date = `${named[3]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      }
+    }
+    if (!date || !validDate(date) || date < anchor.date || anchor.time)
+      return decline("finite_provider_validation_required");
+    until = date.replace(/-/g, "");
+    value = value.slice(0, finite.index).trim();
+  }
   const phraseTime = recurrencePhraseTime(value);
   if (phraseTime === null) return decline("invalid_component");
   if (phraseTime && (!anchor.time || anchor.time !== phraseTime)) return decline("occurrence_mismatch");
@@ -322,6 +353,10 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
   const monthDay = every.match(/^(\d{1,2})(?:st|nd|rd|th)?$/);
   const alternate = every.match(/^other\s+([a-z]+)$/);
   const quantity = every.match(/^(\d+)\s+(day|week|month|year)s?$/);
+  const intervalWeeks = every.match(/^(\d+)\s+weeks?\b/);
+  const intervalWeekdaysText = intervalWeeks ? every.slice(intervalWeeks[0].length).trim() : "";
+  const intervalWeekdays = intervalWeeks && intervalWeekdaysText
+    ? { interval: intervalWeeks[1], weekdays: intervalWeekdaysText } : undefined;
   const annual = parseAnnualCadence(every);
   const ordinalWeekday = every.match(/^(1st|2nd|3rd|4th|5th|first|second|third|fourth|fifth|last)\s+([a-z]+)(?:\s+of\s+(?:the\s+)?month)?$/);
   if (["day", "daily"].includes(every)) frequency = "DAILY";
@@ -361,6 +396,15 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
     frequency = "MONTHLY"; byDay = [`${position}${weekday}`];
   } else if (alternate && dayNames[alternate[1]]) {
     frequency = "WEEKLY"; interval = 2; byDay = [dayNames[alternate[1]]];
+  } else if (intervalWeekdays) {
+    interval = Number(intervalWeekdays.interval);
+    const weekdayList = intervalWeekdays.weekdays.replace(/^on\b\s*/, "");
+    const tokens = weekdayList.replace(/\s+and\s+/g, ",").split(/\s*,\s*/);
+    const parsedDays = tokens.map((token) => dayNames[token]);
+    if (!Number.isSafeInteger(interval) || interval < 1 || interval > 1000
+      || parsedDays.some((day) => !day)) return decline("invalid_component");
+    frequency = "WEEKLY";
+    byDay = [...new Set(parsedDays)].sort((a, b) => days.indexOf(a as typeof days[number]) - days.indexOf(b as typeof days[number]));
   } else if (quantity) {
     interval = Number(quantity[1]);
     if (!Number.isSafeInteger(interval) || interval < 1 || interval > 1000)
@@ -380,8 +424,9 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
     ...(anchor.time ? { localTime: anchor.time, timeZone: context.timeZone } : {}),
     ...(byDay ? { byDay } : {}), ...(byMonthDay ? { byMonthDay } : {}),
     ...(byMonth ? { byMonth } : {}),
+    ...(until ? { until } : {}),
   };
-  return finish(semantic, context);
+  return finish(semantic, context, until ? "finite_provider_validation_required" : undefined);
 }
 
 /** Deterministic civil-date expansion: no UTC-hour additions across DST. */
@@ -448,10 +493,14 @@ export function compareOccurrenceSemantics(left: RecurrenceSemantics, right: Rec
   limit = 12): { equivalent: boolean; reason: RecurrenceReason; leftDates: string[]; rightDates: string[] } {
   const leftDates = occurrenceDates(left, limit);
   const rightDates = occurrenceDates(right, limit);
-  // Inadequate horizons must not look equivalent merely because both rules
-  // yielded one distant occurrence. Finite families stay in rolling fallback.
+  // An indefinite sample must fill the requested horizon. A finite schedule
+  // may end sooner, but can be proven equivalent only when its entire rule
+  // shape, anchor and inclusive terminal date also match exactly.
   const fullWindow = leftDates.length === limit && rightDates.length === limit;
-  const equivalent = fullWindow && left.localTime === right.localTime && left.timeZone === right.timeZone
+  const exactFinite = Boolean(left.until && right.until && left.until === right.until
+    && !left.count && !right.count && left.startDate === right.startDate
+    && cadenceFields(left) === cadenceFields(right));
+  const equivalent = (fullWindow || exactFinite) && left.localTime === right.localTime && left.timeZone === right.timeZone
     && leftDates.length === rightDates.length
     && leftDates.every((value, index) => value === rightDates[index])
     && left.count === right.count && left.until === right.until;

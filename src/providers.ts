@@ -1,8 +1,8 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { profileForTodoistProject, profiles, todoistProjectForToken } from "./config.js";
-import { buildProjectMappingIndex, findProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
-import { CalendarCorrelationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
+import { buildProjectMappingIndex, findProjectMappingComment, mappingFromProjectMappingComment, recoverMappingFromProjectComment, serializeMappingComment, updateLegacyMetadataMappingComment, type TodoistCommentRecord } from "./mapping-comments.js";
+import { CalendarCorrelationConflictError, CalendarDurationConflictError, exactProviderIdentifier } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import type { CalendarEvent, GoogleCredentials, Mapping, Profile, TodoistTask } from "./types.js";
 
@@ -482,6 +482,8 @@ export class GoogleCalendar {
     const correlated = this.correlate(candidate, mapping);
     const desired = correlated.extendedProperties?.shared || {};
     const changes = { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => shared[key] !== value)),
+      ...(mapping && mapping.completedThroughOriginalStart === undefined && shared.syncCompletedThrough !== undefined
+        ? { syncCompletedThrough: null } : {}),
       ...(shared.syncSource !== undefined ? { syncSource: null } : {}),
       ...(shared.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}),
       ...(shared.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}) };
@@ -867,12 +869,16 @@ export class GoogleCalendar {
     event: CalendarEvent,
   ): Promise<{ event: CalendarEvent; created: boolean }> {
     const shared = event.extendedProperties?.shared;
-    if (!/^[a-f0-9]{32}$/.test(event.id) || !event.start?.date
-      || event.start.dateTime || event.recurrence?.length !== 1
+    const startValue = event.start?.dateTime || event.start?.date;
+    const allDay = Boolean(event.start?.date && !event.start?.dateTime);
+    if (!/^[a-f0-9]{32}$/.test(event.id) || !startValue || event.recurrence?.length !== 1
       || !shared?.todoistRecurrence || !shared.taskId
-      || shared.todoistAnchorStart !== event.start.date
+      || shared.todoistAnchorStart !== startValue
+      || shared.todoistAnchorAllDay !== String(allDay)
+      || (!allDay && (!event.start?.timeZone || event.start.timeZone !== shared.todoistAnchorTimeZone
+        || !event.end?.dateTime || !event.end.timeZone))
       || shared.todoistPhaseBVersion !== "1") {
-      throw new Error("Phase B master create requires an anchored deterministic identity");
+      throw new Error("Native recurring master create requires an anchored deterministic identity");
     }
     try {
       const created = await this.request<CalendarEvent>(
@@ -932,6 +938,27 @@ export class GoogleCalendar {
     for (const field of ["summary", "description", "start", "end", "recurrence"] as const) {
       if (event[field] !== undefined) body[field] = event[field];
     }
+    // Google PATCH merges nested objects: omitting the old date/dateTime
+    // leaves both representations in place after an all-day/timed conversion.
+    // Explicitly clear only the obsolete field when the representation changes.
+    // A multi-day all-day span is Calendar-owned duration (#117). Do not let
+    // an inferred timed projection collapse it to a short default appointment.
+    if (current.start?.date && !current.start.dateTime && current.end?.date
+      && event.start?.dateTime && !event.start.date && event.end?.dateTime && !event.end.date) {
+      const oldDuration = Date.parse(current.end.date) - Date.parse(current.start.date);
+      const newDuration = Date.parse(event.end.dateTime) - Date.parse(event.start.dateTime);
+      if (oldDuration > 86_400_000 && (!Number.isFinite(newDuration) || newDuration < oldDuration))
+        throw new CalendarDurationConflictError();
+    }
+    for (const boundary of ["start", "end"] as const) {
+      const before = current[boundary];
+      const after = event[boundary];
+      if (!before || !after) continue;
+      if (before.date && !before.dateTime && after.dateTime && !after.date)
+        body[boundary] = { ...after, date: null };
+      else if (before.dateTime && !before.date && after.date && !after.dateTime)
+        body[boundary] = { ...after, dateTime: null };
+    }
     return this.request<CalendarEvent>(
       `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(eventId)}`,
       { method: "PATCH", headers: { "If-Match": current.etag }, body: JSON.stringify(body) },
@@ -939,15 +966,15 @@ export class GoogleCalendar {
   }
 
   /** Retry creation only for a deterministic event ID owned by this repair. */
-  /** Mutate only a recurring master's metadata; never replace its recurrence or occurrences. */
+  /** Patch only metadata on one exact Calendar resource, preserving its schedule and recurrence. */
   async patchEventMetadataIfUnchanged(
-    masterId: string,
+    eventId: string,
     etag: string,
-    metadata: { summary: string; description: string },
+    metadata: { summary?: string; description?: string },
   ): Promise<CalendarEvent> {
-    if (!masterId || !etag) throw new Error("Recurring Calendar metadata update requires an ETag");
+    if (!eventId || !etag || !Object.keys(metadata).length) throw new Error("Calendar metadata update requires an exact event ID and ETag");
     return this.request(
-      `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(masterId)}`,
+      `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(eventId)}`,
       { method: "PATCH", headers: { "If-Match": etag }, body: JSON.stringify(metadata) },
     );
   }
@@ -1525,7 +1552,11 @@ export class Todoist {
         matched = item;
       }
       const next = response.next_cursor;
-      if (next === undefined || next === null || next === "") return matched;
+      if (next === undefined || next === null || next === "")
+        // Membership in the completed-task endpoint is the provider's
+        // terminal signal. Normalize it for callers that share the active
+        // TodoistTask shape, while keeping the exact completion timestamp.
+        return matched ? { ...matched, is_completed: true } : undefined;
       if (typeof next !== "string" || cursorSet.has(next))
         throw new Error("Todoist completed-task inventory repeated an invalid cursor");
       cursorSet.add(next); cursor = next;
@@ -1797,7 +1828,7 @@ export class Todoist {
    * Compatibility surface used by existing synchronizer paths. Despite the
    * historical name this writes only project comments.
    */
-  async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string): Promise<{ id: string }> {
+  async upsertComment(taskId: string, content: string, existingId?: string, mappingDetails?: Mapping, migrateFromEventId?: string, observedMapping?: Mapping): Promise<{ id: string }> {
     const projectId = todoistProjectForToken(this.token);
     const profile = profileForTodoistProject(projectId);
     if (!projectId || !profile) throw new Error("Todoist mapping project is not configured for this token");
@@ -1821,6 +1852,11 @@ export class Todoist {
       }
       existing = oldCandidates[0];
     }
+    if (observedMapping?.projectCommentId && observedMapping.mappingRevision !== undefined
+      && (observedMapping.syncedTitle !== undefined || observedMapping.syncedDescription !== undefined)
+      && (!existing || existing.comment.id !== observedMapping.projectCommentId
+        || existing.payload.mappingRevision !== observedMapping.mappingRevision))
+      throw new Error("Observed project mapping revision or identity changed before metadata migration");
     const revision = Math.max(0, existing?.payload.mappingRevision || 0) + 1;
     const baseMapping: Mapping = {
       ...(mappingDetails || {}),
@@ -1836,9 +1872,13 @@ export class Todoist {
     const serialized = serializeMappingComment(mapping, projectId, calendarUrl, revision);
     // A failed migration must not fall back to creating a second mapping
     // comment; that would leave conflicting old/new task identities.
-    const projectComment = migrateFromEventId && existing?.payload.eventId === migrateFromEventId
-      ? await this.updateComment(existing.comment.id, serialized)
-      : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
+    const projectComment = existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)
+      ? await updateLegacyMetadataMappingComment(this, mapping, projectId, existing, serialized,
+        { observed: observedMapping ? { ...observedMapping, projectId } : mappingDetails?.projectCommentId
+          ? { ...mappingDetails, projectId } : mappingDetails ? { ...mappingDetails, projectId } : mappingFromProjectMappingComment(existing), initialIndex: index })
+      : migrateFromEventId && existing?.payload.eventId === migrateFromEventId
+        ? await this.updateComment(existing.comment.id, serialized)
+        : await this.upsertProjectComment(projectId, serialized, existing?.comment.id);
     return { id: projectComment.id };
   }
 

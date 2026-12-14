@@ -390,8 +390,6 @@ export class ProjectAwareSynchronizer {
     let mapping:Mapping|undefined=sameProjectDeletion
       ? await this.delegate.providerMappingByTask(delivery.profile,eventTask.id,localClients!.todoist)
       : await this.delegate.providerMappingByTaskAnyProfile(eventTask.id);
-    if(sameProjectDeletion&&!mapping)
-      mapping=await this.state.getMappingByTaskAnyProfile?.(eventTask.id);
     const retainedBeforeDeletion = deletion?.reason === "deleted"
       ? await this.completedProjectionsByTaskAnyProfile(eventTask.id) : [];
     if (!mapping && !retainedBeforeDeletion.length
@@ -445,8 +443,7 @@ export class ProjectAwareSynchronizer {
             // (including the direct recurring master read) immediately before
             // the conditional purge. Any changed or incomplete evidence fails
             // closed, including a new alias in a different managed calendar.
-            if (await this.state.getMappingByTaskAnyProfile?.(eventTask.id)
-              || !await this.state.mutationAllowed(cancelled.profile)
+            if (!await this.state.mutationAllowed(cancelled.profile)
               || await this.state.syncBlocked(cancelled.profile, { taskId: eventTask.id }))
               throw new Error("Cancelled series cleanup admission changed; retry or review");
             try {
@@ -617,12 +614,9 @@ export class ProjectAwareSynchronizer {
       const nativeSource = await this.phaseBNativeSource(task.id,
         [mapping?.profile, transition.fromProfile, ...nativeSourceProfiles]
           .filter((value): value is Profile => Boolean(value)));
-      const originalDue = rawPayload.event_data?.due?.date;
       const newNativeCandidate = Boolean(payload.event_name === "item:added" && !oldProjectId && !mapping
-        && originalDue && /^\d{4}-\d{2}-\d{2}$/.test(originalDue)
-        && todoistPhaseBCandidate(rawPayload.event_data, {
-          start: originalDue, source: "verified_original_schedule",
-        }).reason === "provider_readback_required");
+        && rawPayload.event_data?.due?.is_recurring);
+      const originalDue = rawPayload.event_data?.due?.date;
       const phaseBFamily = Boolean(task.due?.is_recurring && originalDue
         && todoistPhaseBCandidate(task, {
           start: originalDue, source: "verified_current_schedule",
@@ -708,32 +702,25 @@ export class ProjectAwareSynchronizer {
       const releaseMoveLeases = await acquireMoveWriterLeases(
         [transition.fromProfile, transition.toProfile, mapping?.profile], delivery.profile);
       try {
-      // New item:added tasks are normally handled by createDestinationProjection.
-      // That ordinary projection path bypassed the verified Phase B native
-      // writer entirely. Admit only the three proven all-day families to the
-      // final Synchronizer, which independently GETs the Todoist source,
-      // verifies timezones/provider identity, and owns all write/quarantine
-      // safeguards. Crucially this runs BEFORE the project-move version claim:
-      // the final writer must accept that version exactly once.
+      // New recurring item:added tasks must use the verified Phase B native
+      // writer. The ordinary project projection path cannot prove timed
+      // recurrence semantics from due.date alone and may reject or flatten a
+      // supported rule before the account-timezone evidence is read. The final
+      // Synchronizer independently GETs the source, verifies the complete
+      // Calendar inventory and both provider timezones, and leaves unsupported
+      // rules unchanged. Route every fresh recurring task through that path,
+      // before the project-move version claim so it can accept the version once.
       if (transition.action === "create_projection"
         && transition.toProfile && lifecycle.action === "upsert"
         && payload.event_name === "item:added" && !oldProjectId
-        && !mapping) {
-        const originalTask = rawPayload.event_data;
-        const due = originalTask?.due?.date;
-        const candidate = due && /^\d{4}-\d{2}-\d{2}$/.test(due)
-          ? todoistPhaseBCandidate(originalTask, {
-            start: due, source: "verified_original_schedule",
-          }) : undefined;
-        if (candidate?.reason === "provider_readback_required") {
-          return this.delegate.process({
-            ...delivery,
-            profile: transition.toProfile,
-            // Keep original source evidence; providerReadback must be a
-            // separate authenticated GET in Synchronizer.processTodoist.
-            body: JSON.stringify(rawPayload),
-          });
-        }
+        && !mapping && rawPayload.event_data?.due?.is_recurring) {
+        return this.delegate.process({
+          ...delivery,
+          profile: transition.toProfile,
+          // Keep original source evidence; providerReadback must be a
+          // separate authenticated GET in Synchronizer.processTodoist.
+          body: JSON.stringify(rawPayload),
+        });
       }
       const versionAccepted = await this.state.acceptTaskVersion(delivery.profile, task.id, task.updated_at, delivery.id);
       if (!versionAccepted && !explicitProjectChange) {

@@ -76,7 +76,7 @@ test('successful Slack outcome is concise, run-scoped and does not expose techni
   await deliverPendingReconciliationOutcome(state, service, await state.getReconciliationOutcome('home', 'old'));
   const message = calls.find(({ method }) => method === 'chat.postMessage').payload.text;
   assert.equal(message, [
-    '*Home — Reconciliation Successful*', 'Items already in sync: 51', 'Calendar items imported: 1',
+    '*Home — Reconciliation Successful*', 'Items already in sync: 51', 'Completed mappings retained: 7', 'Calendar items imported: 1',
     'Recurring tasks verified: 9', 'Conflicts: 0', 'Unresolved issues: 0',
     '*No action required for this run.*',
   ].join('\n'));
@@ -414,4 +414,33 @@ test("explicit exclusions are reported without unresolved issues", () => {
   assert.match(message, /Items already in sync: 3/);
   assert.match(message, /Unresolved issues: 0/);
   assert.doesNotMatch(message, /Blocked items|Action required/);
+});
+
+test('expected grace and successful bounded cleanup appear in durable successful outcome without action required', async t=>{
+  const calls=fakeSlack(t);
+  const state=new StateRepository();
+  const counts={noop:51,blocked:0,calendar_blocked:0,conflict:0,calendar_conflicts:0,
+    orphan_grace_pending:1,completed_retained:2,series_history_prune_pending:1};
+  const db=reconciliationDatabase(t,[run({slackDecisionId:undefined})]);
+  await state.completeReconciliation('home','old',0,counts);
+  const outcome=await state.getReconciliationOutcome('home','old');
+  assert.equal(outcome.status,'succeeded');
+  await deliverPendingReconciliationOutcome(state,new ManualInterventionService(new Store(),new SlackManualNotifier(new Store())),outcome);
+  const message=calls.find(c=>c.method==='chat.postMessage').payload.text;
+  for(const part of ['Reconciliation Successful','Awaiting automatic orphan retirement (grace period): 1',
+    'Completed mappings retained: 2','Series history cleanup progressing (next reconciliation): 1',
+    'Unresolved issues: 0','No action required for this run.'])assert.ok(message.includes(part),part);
+  assert.doesNotMatch(message,/Blocked items:|\*Action required:/);
+  assert.deepEqual(db.get('RECONCILE_OUTCOME#home','old').result,counts);
+});
+test('expected deferrals do not hide real blocked or failed outcomes',()=>{
+  for(const status of ['needs_review','failed']){
+    const message=formatReconciliationOutcome(run({status,pending:false,unresolved:2,lastError:'provider unavailable',
+      result:{orphan_grace_pending:1,series_history_prune_pending:1,blocked:1,calendar_conflicts:1}}));
+    assert.match(message,/Awaiting automatic orphan retirement/);
+    assert.match(message,/Blocked items: 1/);
+    assert.match(message,/Unresolved issues: 2/);
+    assert.match(message,/Action required/);
+    assert.doesNotMatch(message,/No action required/);
+  }
 });

@@ -28,6 +28,7 @@ test("completed-task lookup uses Todoist API v1 datetime window, id and every pa
   });
   const found = await new Todoist("test-token").findCompletedTaskById("expected", completedAt);
   assert.equal(found.id, "expected");
+  assert.equal(found.is_completed, true, "membership in Todoist's completed endpoint is explicit terminal evidence");
   assert.equal(urls.length, 2);
   assert.equal(urls[1].searchParams.get("cursor"), "second-page");
   assert.equal(urls[0].searchParams.get("since"), "2026-10-18T13:00:00.000Z");

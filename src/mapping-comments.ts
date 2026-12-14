@@ -1,4 +1,5 @@
-import type { Mapping, Profile, ProviderSyncBaseline } from "./types.js";
+import type { Mapping, MirroredMetadataBaseline, Profile, ProviderSyncBaseline } from "./types.js";
+import { mirroredMetadataBaseline } from "./provider-sync-baseline.js";
 
 export const MAPPING_COMMENT_MARKER = "todoist-calendar-sync:mapping:v2";
 export const LEGACY_MAPPING_COMMENT_MARKER_V1 = "todoist-calendar-sync:mapping:v1";
@@ -40,6 +41,7 @@ export interface ProjectMappingCommentPayload {
   todoistPhaseBVersion?: 1;
   syncedTitle?: string;
   syncedDescription?: string;
+  metadataBaseline?: MirroredMetadataBaseline;
   syncedDue?: string;
   syncBaseline?: ProviderSyncBaseline;
   baselineVersion?: 1;
@@ -87,6 +89,7 @@ export function mappingFromProjectMappingComment(parsed: ParsedMappingComment): 
     ...(payload.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(payload.syncedTitle !== undefined ? { syncedTitle: payload.syncedTitle } : {}),
     ...(payload.syncedDescription !== undefined ? { syncedDescription: payload.syncedDescription } : {}),
+    ...(payload.metadataBaseline ? { metadataBaseline: payload.metadataBaseline } : {}),
     ...(payload.syncedDue !== undefined ? { syncedDue: payload.syncedDue } : {}),
     ...(payload.syncBaseline ? { syncBaseline: payload.syncBaseline } : {}),
     updatedAt: payload.updatedAt,
@@ -132,6 +135,15 @@ function validDueBaseline(value: unknown): value is string {
   return /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
 }
 
+function validMetadataBaseline(value: unknown): value is MirroredMetadataBaseline {
+  if (!value || typeof value !== "object") return false;
+  const baseline = value as Partial<MirroredMetadataBaseline>;
+  const hash = (item: unknown) => typeof item === "string" && /^[a-f0-9]{64}$/.test(item);
+  return baseline.version === 1 && (baseline.title === undefined || hash(baseline.title))
+    && (baseline.description === undefined || hash(baseline.description))
+    && Boolean(baseline.title || baseline.description);
+}
+
 function validSyncBaseline(value: unknown): value is ProviderSyncBaseline {
   if (!value || typeof value !== "object") return false;
   const baseline = value as Partial<ProviderSyncBaseline>;
@@ -164,6 +176,7 @@ export function serializeMappingComment(
   calendarUrl?: string,
   revision = Math.max(1, mapping.mappingRevision || 1),
 ): string {
+  const metadataBaseline = mirroredMetadataBaseline(mapping);
   const payload: ProjectMappingCommentPayload = {
     schemaVersion: 2,
     profile: mapping.profile,
@@ -180,11 +193,26 @@ export function serializeMappingComment(
     ...(mapping.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
     ...(mapping.completedThroughOriginalStart ? { completedThroughOriginalStart: mapping.completedThroughOriginalStart } : {}),
     ...(mapping.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
-    ...(mapping.syncedTitle !== undefined ? { syncedTitle: mapping.syncedTitle } : {}),
-    ...(mapping.syncedDescription !== undefined ? { syncedDescription: mapping.syncedDescription } : {}),
+    ...(metadataBaseline ? { metadataBaseline } : {}),
     ...(mapping.syncedDue !== undefined ? { syncedDue: mapping.syncedDue } : {}),
-    ...(mapping.syncBaseline ? { syncBaseline: mapping.syncBaseline } : {}),
-    ...(mapping.syncedTitle !== undefined || mapping.syncedDescription !== undefined || mapping.syncedDue !== undefined ? { baselineVersion: 1 as const } : {}),
+    ...(mapping.syncBaseline ? { syncBaseline: {
+      version: mapping.syncBaseline.version,
+      todoist: {
+        content: mapping.syncBaseline.todoist.content,
+        description: mapping.syncBaseline.todoist.description,
+        due: mapping.syncBaseline.todoist.due,
+        ...(mapping.syncBaseline.todoist.recurrence !== undefined ? { recurrence: mapping.syncBaseline.todoist.recurrence } : {}),
+      },
+      calendar: {
+        status: mapping.syncBaseline.calendar.status,
+        summary: mapping.syncBaseline.calendar.summary,
+        description: mapping.syncBaseline.calendar.description,
+        start: mapping.syncBaseline.calendar.start,
+        ...(mapping.syncBaseline.calendar.recurrence !== undefined ? { recurrence: mapping.syncBaseline.calendar.recurrence } : {}),
+      },
+      updatedAt: mapping.syncBaseline.updatedAt,
+    } } : {}),
+    ...(mapping.syncedDue !== undefined ? { baselineVersion: 1 as const } : {}),
     mappingRevision: revision,
     updatedAt: mapping.updatedAt || new Date().toISOString(),
   };
@@ -304,6 +332,7 @@ export function parseMappingComment(comment: TodoistCommentRecord): ParsedMappin
     }
     if (value.syncedTitle !== undefined && typeof value.syncedTitle !== "string") throw new Error("invalid syncedTitle");
     if (value.syncedDescription !== undefined && typeof value.syncedDescription !== "string") throw new Error("invalid syncedDescription");
+    if (value.metadataBaseline !== undefined && !validMetadataBaseline(value.metadataBaseline)) throw new Error("invalid metadataBaseline");
     if (value.syncedDue !== undefined && !validDueBaseline(value.syncedDue)) throw new Error("invalid syncedDue");
     if (value.baselineVersion !== undefined && value.baselineVersion !== 1) throw new Error("invalid baselineVersion");
     if (value.syncBaseline !== undefined && !validSyncBaseline(value.syncBaseline)) throw new Error("invalid syncBaseline");
@@ -379,6 +408,14 @@ export function recoverMappingFromProjectComment(mapping: Mapping, parsed: Parse
   const seriesId = mapping.seriesId || payload.seriesId;
   const masterEventId = mapping.masterEventId || payload.masterEventId;
   const calendarSeries = Boolean(seriesId && seriesId !== mapping.taskId);
+  const currentMetadata = mirroredMetadataBaseline(mapping);
+  const priorMetadata = mirroredMetadataBaseline(payload);
+  const mergedMetadata = currentMetadata || priorMetadata ? { version: 1 as const,
+    ...(priorMetadata?.title !== undefined ? { title: priorMetadata.title } : {}),
+    ...(priorMetadata?.description !== undefined ? { description: priorMetadata.description } : {}),
+    ...(currentMetadata?.title !== undefined ? { title: currentMetadata.title } : {}),
+    ...(currentMetadata?.description !== undefined ? { description: currentMetadata.description } : {}),
+  } : undefined;
   const completedThroughOriginalStart = calendarSeries
     ? laterLogicalStart(mapping.completedThroughOriginalStart, payload.completedThroughOriginalStart)
     : undefined;
@@ -394,10 +431,7 @@ export function recoverMappingFromProjectComment(mapping: Mapping, parsed: Parse
       : {}),
     ...(completedThroughOriginalStart ? { completedThroughOriginalStart } : {}),
     ...(mapping.calendarId || payload.calendarId ? { calendarId: mapping.calendarId || payload.calendarId } : {}),
-    ...(mapping.syncedTitle !== undefined || payload.syncedTitle !== undefined
-      ? { syncedTitle: mapping.syncedTitle ?? payload.syncedTitle } : {}),
-    ...(mapping.syncedDescription !== undefined || payload.syncedDescription !== undefined
-      ? { syncedDescription: mapping.syncedDescription ?? payload.syncedDescription } : {}),
+    ...(mergedMetadata ? { metadataBaseline: mergedMetadata } : {}),
     ...(mapping.syncedDue !== undefined || payload.syncedDue !== undefined
       ? { syncedDue: mapping.syncedDue ?? payload.syncedDue } : {}),
   };
@@ -446,12 +480,136 @@ function semanticallyEqualMappingPayload(left: ProjectMappingCommentPayload, rig
   return JSON.stringify(stableMappingValue(left)) === JSON.stringify(stableMappingValue(right));
 }
 
+/** A pre-write refusal is safe to defer for optional metadata-only work.
+ * Provider errors and uncertain post-write readback are not deferrals. */
+export class MetadataMigrationDeferred extends Error {
+  constructor(reason: string) { super(reason); this.name = "MetadataMigrationDeferred"; }
+}
+
+function claimIds(mapping: Pick<Mapping, "taskId" | "eventId" | "seriesId" | "masterEventId" | "activeInstanceId">): string[] {
+  return [mapping.taskId, mapping.eventId, mapping.seriesId, mapping.masterEventId, mapping.activeInstanceId]
+    .filter((id): id is string => Boolean(id));
+}
+function exactActiveProjectComment(comment: TodoistCommentRecord, id: string, projectId: string, content: string | undefined): boolean {
+  return comment.id === id && comment.project_id === projectId && !comment.task_id
+    && !comment.is_deleted && comment.content === content;
+}
+function observedMappingMatches(observed: Mapping, existing: ParsedMappingComment, strictIdentity: boolean): boolean {
+  const current = mappingFromProjectMappingComment(existing);
+  return observed.projectCommentId === current.projectCommentId
+    && observed.mappingRevision === current.mappingRevision
+    && observed.profile === current.profile && observed.projectId === current.projectId
+    && observed.taskId === current.taskId
+    && (!strictIdentity || (observed.eventId === current.eventId && observed.seriesId === current.seriesId
+      && observed.masterEventId === current.masterEventId && observed.activeInstanceId === current.activeInstanceId
+      && observed.originalStart === current.originalStart && observed.activeEffectiveStart === current.activeEffectiveStart
+      && observed.completedThroughOriginalStart === current.completedThroughOriginalStart
+      && observed.calendarProgressVersion === current.calendarProgressVersion
+      && observed.todoistPhaseBVersion === current.todoistPhaseBVersion
+      && observed.calendarId === current.calendarId
+      && observed.syncedDue === current.syncedDue
+      && observed.updatedAt === current.updatedAt
+      && observed.syncedTitle === current.syncedTitle
+      && observed.syncedDescription === current.syncedDescription
+      && JSON.stringify(stableMappingValue(observed.metadataBaseline)) === JSON.stringify(stableMappingValue(current.metadataBaseline))
+      && JSON.stringify(observed.syncBaseline) === JSON.stringify(current.syncBaseline)));
+}
+
+/** Rewrite only a verified existing project comment. Ordinary provider updates
+ * may retire already-observed, strictly older same-task duplicates, but a
+ * metadata-only migration never changes or deletes any competing claim. */
+export async function updateLegacyMetadataMappingComment(
+  client: ProjectCommentClient, mapping: Mapping, projectId: string,
+  existing: ParsedMappingComment, content: string,
+  options: { observed: Mapping; metadataOnly?: boolean; initialIndex?: ProjectMappingIndex },
+): Promise<TodoistCommentRecord> {
+  const defer = (reason: string): never => { throw new MetadataMigrationDeferred(reason); };
+  if (!observedMappingMatches(options.observed, existing, Boolean(options.metadataOnly)))
+    return defer("Observed project mapping revision or identity changed before metadata migration");
+  const ids = new Set([...claimIds(mapping), ...claimIds(existing.payload), ...claimIds(options.observed)]);
+  const relatedClaims = (index: ProjectMappingIndex) => index.parsed.filter(entry =>
+    claimIds(entry.payload).some(id => ids.has(id)));
+  const malformed = (index: ProjectMappingIndex) => index.malformed.some(entry =>
+    [...ids].some(id => entry.comment.content?.includes(id)));
+  const initial = options.initialIndex;
+  const fresh = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
+  const related = relatedClaims(fresh);
+  const canonical = related.find(entry => entry.comment.id === existing.comment.id);
+  if (!canonical || canonical.comment.content !== existing.comment.content
+    || malformed(fresh) || related.some(entry => entry.payload.profile !== mapping.profile
+      || entry.payload.projectId !== projectId || entry.payload.taskId !== existing.payload.taskId
+      || (entry.comment.project_id !== undefined && entry.comment.project_id !== projectId)))
+    return defer("Legacy project mapping changed or is ambiguous before metadata migration");
+  const duplicates = related.filter(entry => entry.comment.id !== existing.comment.id);
+  if (duplicates.length && (options.metadataOnly || !initial || duplicates.some(entry =>
+    entry.payload.mappingRevision >= existing.payload.mappingRevision
+      || Date.parse(entry.payload.updatedAt) > Date.parse(existing.payload.updatedAt)
+      || !initial.parsed.some(old => old.comment.id === entry.comment.id && old.comment.content === entry.comment.content))))
+    return defer("Legacy project mapping changed or is ambiguous before metadata migration");
+  let direct: TodoistCommentRecord;
+  try { direct = await client.getComment(existing.comment.id); }
+  catch (error) {
+    if ([404, 410].includes(Number((error as {status?:number}).status))) return defer("Legacy project mapping disappeared before metadata migration");
+    throw error;
+  }
+  if (!exactActiveProjectComment(direct, existing.comment.id, projectId, existing.comment.content))
+    return defer("Legacy project mapping changed before metadata migration");
+  const comment = await client.updateComment(existing.comment.id, content);
+  if (comment.id !== existing.comment.id) throw new Error("Metadata migration replaced project mapping identity");
+  const verified = await client.getComment(existing.comment.id);
+  if (!exactActiveProjectComment(verified, existing.comment.id, projectId, content))
+    throw new Error("Migrated project mapping failed exact provider readback");
+  if (duplicates.length) {
+    const after = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
+    const afterClaims = relatedClaims(after);
+    if (malformed(after) || afterClaims.length !== duplicates.length + 1
+      || !afterClaims.some(entry => entry.comment.id === verified.id && entry.comment.content === content)
+      || duplicates.some(duplicate => !afterClaims.some(entry => entry.comment.id === duplicate.comment.id
+        && entry.comment.content === duplicate.comment.content)))
+      throw new Error("Project mapping claims changed after ordinary update; duplicate retirement deferred");
+    for (const duplicate of duplicates) {
+      const old = await client.getComment(duplicate.comment.id);
+      if (!exactActiveProjectComment(old, duplicate.comment.id, projectId, duplicate.comment.content))
+        throw new Error("Stale project mapping changed before duplicate retirement");
+      await client.deleteComment(old.id);
+    }
+    const final = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
+    const claims = relatedClaims(final);
+    if (malformed(final) || claims.length !== 1 || claims[0].comment.id !== verified.id
+      || claims[0].comment.content !== content) throw new Error("Project mapping duplicate retirement did not verify");
+  }
+  return verified;
+}
+
+/** Pure format migration. Never recompute either baseline from live provider
+ * state or touch Calendar/task metadata. Preserve the observed timestamp and
+ * all authority fields; advance only the comment revision. */
+export async function migrateLegacyMetadataComment(client: ProjectCommentClient, observed: Mapping): Promise<Mapping> {
+  if (!observed.projectId || !observed.projectCommentId || !observed.mappingRevision)
+    throw new MetadataMigrationDeferred("Legacy metadata migration lacks observed project identity");
+  const index = buildProjectMappingIndex(await client.listProjectComments(observed.projectId, true));
+  const existing = index.parsed.find(entry => entry.comment.id === observed.projectCommentId);
+  if (!existing || !observedMappingMatches(observed, existing, true))
+    throw new MetadataMigrationDeferred("Observed project mapping revision or identity changed before metadata migration");
+  if (existing.payload.syncedTitle === undefined && existing.payload.syncedDescription === undefined)
+    return mappingFromProjectMappingComment(existing);
+  const source = mappingFromProjectMappingComment(existing);
+  const content = serializeMappingComment(source, observed.projectId, existing.payload.calendarUrl,
+    existing.payload.mappingRevision + 1);
+  const verified = await updateLegacyMetadataMappingComment(client, source, observed.projectId, existing, content,
+    { observed, metadataOnly: true, initialIndex: index });
+  const parsed = parseMappingComment(verified);
+  if (!parsed || "error" in parsed) throw new Error("Migrated project mapping failed parsing");
+  return mappingFromProjectMappingComment(parsed);
+}
+
 export async function upsertProjectMappingComment(
   client: ProjectCommentClient,
   mapping: Mapping,
   projectId: string,
   calendarUrl?: string,
   index?: ProjectMappingIndex,
+  observed: Mapping = mapping,
 ): Promise<Mapping> {
   const projectIndex = index || await loadProjectMappingIndex(client, projectId);
   const stableSeries = mapping.seriesId || mapping.masterEventId;
@@ -468,6 +626,10 @@ export async function upsertProjectMappingComment(
   // when a recreated counterpart has a new Calendar ID. This replaces stale
   // machine metadata in place instead of leaving multiple apparent owners.
   const existing = seriesEntries[0] || taskEntries[0] || findProjectMappingComment(projectIndex, mapping);
+  if (observed.projectCommentId && observed.mappingRevision !== undefined
+    && (observed.syncedTitle !== undefined || observed.syncedDescription !== undefined)
+    && (!existing || existing.comment.id !== observed.projectCommentId || existing.payload.mappingRevision !== observed.mappingRevision))
+    throw new MetadataMigrationDeferred("Observed project mapping revision or identity changed before metadata migration");
   if (existing?.payload.schemaVersion === 2) {
     const desired = parseMappingComment({
       id: existing.comment.id,
@@ -481,7 +643,18 @@ export async function upsertProjectMappingComment(
   }
   const revision = Math.max(mapping.mappingRevision || 0, existing?.payload.mappingRevision || 0) + 1;
   const draft: Mapping = { ...mapping, projectId, mappingRevision: revision, updatedAt: new Date().toISOString() };
-  const comment = await client.upsertProjectComment(projectId, serializeMappingComment(draft, projectId, calendarUrl, revision), existing?.comment.id);
+  const content = serializeMappingComment(draft, projectId, calendarUrl, revision);
+  const validated = parseMappingComment({ id: existing?.comment.id || "candidate", project_id: projectId, content });
+  if (!validated || "error" in validated) throw new Error("Invalid project mapping payload before write");
+  let comment: TodoistCommentRecord;
+  if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined) && observed.projectCommentId) {
+    comment = await updateLegacyMetadataMappingComment(client, mapping, projectId, existing, content,
+      { observed: { ...observed, projectId }, initialIndex: projectIndex });
+  } else if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)) {
+    throw new MetadataMigrationDeferred("Legacy metadata rewrite lacks caller-observed revision");
+  } else {
+    comment = await client.upsertProjectComment(projectId, content, existing?.comment.id);
+  }
   const migrated = nextProjectCommentMapping(draft, projectId, comment.id, revision);
   const expected = parseMappingComment({
     id: comment.id,

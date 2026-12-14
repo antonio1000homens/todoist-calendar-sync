@@ -116,3 +116,35 @@ test("worker queues fresh same-generation budget continuation with only complete
   assert.deepEqual(await processReconciliation(queued[0],state,clients),{continuationRequired:false});
   assert.equal(aggregate.noop,5);assert.equal(completed.length,1);assert.deepEqual(failures,[]);
 });
+
+for(const realBlock of [false,true]){
+  test("worker aggregates expected deferrals across chunks without hiding real blockers: "+realBlock,async t=>{
+    const oldQueue=process.env.QUEUE_URL;process.env.QUEUE_URL="https://sqs.example.test/sync.fifo";
+    t.after(()=>{if(oldQueue===undefined)delete process.env.QUEUE_URL;else process.env.QUEUE_URL=oldQueue;});
+    const queued=[],aggregate={},completed=[],seen=new Set();
+    const generation="grace-gen";let expected="reconcile:home:grace-gen";
+    t.mock.method(SQSClient.prototype,"send",async command=>{queued.push(JSON.parse(command.input.MessageBody));return {};});
+    t.mock.method(SnapshotReconciler.prototype,"reconcile",async(_profile,continuation)=>{
+      if(!continuation)return {counts:{noop:1,orphan_grace_pending:1},processedCandidates:2,
+        continuation:{phase:"mapped",sequence:1,afterTaskId:"b"}};
+      return {counts:{orphan_grace_pending:1,series_history_prune_pending:1,completed_retained:1,blocked:realBlock?1:0},processedCandidates:4};
+    });
+    const state={
+      async beginReconciliation(_p,g,id){if(g!==generation||id!==expected||seen.has(id))return false;seen.add(id);return true;},
+      async mutationAllowed(){return true;},async markReconciliationEnqueued(_p,_g,id){expected=id;},
+      async audit(){},async addReconciliationProgress(_p,_g,counts){for(const [k,v] of Object.entries(counts))aggregate[k]=(aggregate[k]||0)+v;},
+      async getReconciliationState(){return {result:aggregate};},async completeReconciliation(...args){completed.push(args);},
+    };
+    const clients=async()=>({calendar:{async listDelta(){return {items:[]};}},todoist:{async listTasks(){return [];},async listProjectComments(){return [];}}});
+    const delivery={id:expected,kind:"reconcile",profile:"home",mode:"aws",headers:{},body:"",receivedAt:new Date().toISOString(),reconcile:{generation,reason:"manual"}};
+    assert.equal((await processReconciliation(delivery,state,clients)).continuationQueued,true);
+    assert.equal(aggregate.orphan_grace_pending,1);
+    await processReconciliation(delivery,state,clients);
+    assert.equal(aggregate.orphan_grace_pending,1);
+    assert.deepEqual(await processReconciliation(queued[0],state,clients),{continuationRequired:false});
+    assert.equal(aggregate.orphan_grace_pending,2);
+    assert.equal(aggregate.series_history_prune_pending,1);
+    assert.equal(completed.length,1);
+    assert.deepEqual(completed[0],["home",generation,realBlock?1:0,aggregate]);
+  });
+}

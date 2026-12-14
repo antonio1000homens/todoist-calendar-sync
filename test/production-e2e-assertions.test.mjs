@@ -2,14 +2,122 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   calendarResourceAbsent,
+  calendarSchedule,
   calendarOwnedRecurrenceCorrelationMatches,
+  nativeRecurringPairAfterReconciliation,
   sameProviderInstant,
-  recurringCompletionChecks,
   uniqueProjectEventMapping,
   uniqueProjectTaskMapping,
   uniqueProjectTaskMappingForEvent,
   unsupportedCalendarRecurrencePreserved,
+  reconciliationCanBeRecovered,
+  deleteCurrentOccurrenceWithRetry,
+  waitForReconciliationCompletion,
 } from "../scripts/production-e2e-assertions.mjs";
+
+test("unadmitted reconciliation requests recover immediately, while active runs observe the lease", () => {
+  const now = Date.parse("2026-12-14T14:00:00Z");
+  assert.equal(reconciliationCanBeRecovered(undefined, now), true);
+  assert.equal(reconciliationCanBeRecovered({ pending: false }, now), true);
+  assert.equal(reconciliationCanBeRecovered({ pending: true, lastProgressAt: "2026-12-14T13:59:59Z" }, now), true);
+  assert.equal(reconciliationCanBeRecovered({
+    pending: true, lastProgressAt: "2026-12-14T13:59:59Z", lastEnqueuedAt: "2026-12-14T13:59:59Z",
+  }, now), false);
+  assert.equal(reconciliationCanBeRecovered({
+    pending: true, lastProgressAt: "2026-12-14T13:44:59Z", lastEnqueuedAt: "2026-12-14T13:44:59Z",
+  }, now), true);
+  assert.equal(reconciliationCanBeRecovered({
+    pending: true, lastEnqueuedAt: now.toString(), lastFailedAt: "2026-12-14T13:59:59Z",
+  }, now), true);
+});
+
+test("post-completion reconciliation re-admits a stalled generation and waits for its terminal result", async () => {
+  let now = Date.parse("2026-12-14T14:00:00Z");
+  let current = { generation: "generation-1", pending: true, status: "running",
+    lastEnqueuedAt: new Date(now).toISOString(), lastProgressAt: new Date(now).toISOString() };
+  let requests = 0;
+  const recoveries = [];
+  const terminal = await waitForReconciliationCompletion({
+    state: { async getReconciliationState() { return structuredClone(current); } },
+    profile: "antonio",
+    initialRequest: { queued: true, generation: "generation-1" },
+    timeoutMs: 20 * 60_000,
+    pollIntervalMs: 60_000,
+    now: () => now,
+    sleep: async ms => {
+      now += ms;
+      if (requests > 0) current = { ...current, pending: false, status: "succeeded" };
+    },
+    async request() {
+      requests += 1;
+      current = { generation: "generation-2", pending: true, status: "queued",
+        lastEnqueuedAt: new Date(now).toISOString(), lastProgressAt: new Date(now).toISOString() };
+      return { queued: true, generation: current.generation };
+    },
+    onRecovery: (number, value) => recoveries.push([number, value.generation]),
+  });
+  assert.equal(terminal.status, "succeeded");
+  assert.equal(requests, 1);
+  assert.deepEqual(recoveries, [[1, "generation-2"]]);
+});
+
+test("post-completion reconciliation fails closed when another request supersedes its generation", async () => {
+  await assert.rejects(() => waitForReconciliationCompletion({
+    state: { async getReconciliationState() { return { generation: "generation-other", pending: false }; } },
+    profile: "antonio",
+    initialRequest: { queued: true, generation: "generation-1" },
+    timeoutMs: 1000,
+    now: () => 0,
+    sleep: async () => {},
+  }), /generation changed/);
+});
+
+test("Calendar current occurrence deletion retries a 412 only after revalidating live identity and mapping", async () => {
+  const due = "2026-12-16T14:00:00Z";
+  const event = {
+    id: "occurrence-1", recurringEventId: "master-1", etag: "etag-old",
+    originalStartTime: { dateTime: "2026-12-16T13:00:00Z" },
+    start: { dateTime: due },
+  };
+  let reads = 0;
+  const deletes = [];
+  let retries = 0;
+  const result = await deleteCurrentOccurrenceWithRetry({
+    calendar: {
+      async getEvent() { reads += 1; return { ...event, etag: reads === 1 ? "etag-old" : "etag-refreshed" }; },
+      async deleteEventIfUnchanged(id, etag) {
+        deletes.push([id, etag]);
+        if (deletes.length === 1) throw Object.assign(new Error("precondition"), { status: 412 });
+      },
+    },
+    todoist: { async getTask() { return { id: "task-1", due: { datetime: due } }; } },
+    getMapping: async () => ({ activeInstanceId: "occurrence-1" }),
+    taskId: "task-1", event, expectedDue: due,
+    onPreconditionRetry() { retries += 1; },
+  });
+  assert.equal(result, "deleted");
+  assert.equal(retries, 1);
+  assert.deepEqual(deletes, [["occurrence-1", "etag-old"], ["occurrence-1", "etag-refreshed"]]);
+});
+
+test("Calendar current occurrence deletion fails closed if its occurrence identity changes", async () => {
+  const event = {
+    id: "occurrence-1", recurringEventId: "master-1", etag: "etag-1",
+    originalStartTime: { dateTime: "2026-12-16T13:00:00Z" },
+    start: { dateTime: "2026-12-16T14:00:00Z" },
+  };
+  let deletes = 0;
+  await assert.rejects(() => deleteCurrentOccurrenceWithRetry({
+    calendar: {
+      async getEvent() { return { ...event, originalStartTime: { dateTime: "2026-12-17T13:00:00Z" } }; },
+      async deleteEventIfUnchanged() { deletes += 1; },
+    },
+    todoist: { async getTask() { return { due: { datetime: "2026-12-16T14:00:00Z" } }; } },
+    getMapping: async () => ({ activeInstanceId: "occurrence-1" }),
+    taskId: "task-1", event, expectedDue: "2026-12-16T14:00:00Z",
+  }), /changed before guarded acceptance deletion/);
+  assert.equal(deletes, 0);
+});
 
 test("Calendar cleanup treats cancelled resources as deleted", () => {
   assert.equal(calendarResourceAbsent(undefined), true);
@@ -22,6 +130,24 @@ test("provider due values compare by instant across serialization formats", () =
   assert.equal(sameProviderInstant("2026-11-30T15:00:00Z", "2026-11-30T16:00:00+01:00"), true);
   assert.equal(sameProviderInstant("2026-11-30T15:00:00Z", "2026-11-30T15:30:00Z"), false);
   assert.equal(sameProviderInstant(undefined, "2026-11-30T15:00:00Z"), false);
+});
+
+test("post-completion reconciliation requires one unchanged native recurring pair", () => {
+  const master = { id: "master-1", status: "confirmed", recurrence: ["RRULE:FREQ=DAILY"] };
+  const active = { id: "instance-2", status: "confirmed", recurringEventId: master.id,
+    originalStartTime: { date: "2026-12-15" }, start: { date: "2026-12-15" } };
+  const mapping = { taskId: "task-1", masterEventId: master.id, activeInstanceId: active.id };
+  const task = { id: "task-1", content: "Recurring fixture", due: { date: "2026-12-15", is_recurring: true } };
+  const input = { task, tasks: [task], mapping, master, instances: [active], taskId: task.id,
+    title: task.content, masterEventId: master.id, priorMaster: master, priorInstances: [active] };
+
+  assert.equal(nativeRecurringPairAfterReconciliation(input), true);
+  assert.equal(nativeRecurringPairAfterReconciliation({ ...input,
+    tasks: [...input.tasks, { ...task, id: "duplicate" }] }), false);
+  assert.equal(nativeRecurringPairAfterReconciliation({ ...input,
+    instances: [{ ...active, start: { date: "2026-12-16" } }] }), false);
+  assert.equal(nativeRecurringPairAfterReconciliation({ ...input,
+    priorInstances: [{ ...active, start: { date: "2026-12-14" } }] }), false);
 });
 
 test("Calendar recurrence correlation uses the active occurrence and explicit master link", () => {
@@ -107,65 +233,15 @@ test("live acceptance rejects multiple tasks claiming one Calendar event", () =>
   assert.throws(() => uniqueProjectEventMapping(index, "project-1", "event-1"), /found 2/);
 });
 
-const completionExpected = {
-  taskId: "task-1", masterEventId: "master-1", nextInstanceId: "moved-instance",
-  expectedDue: "2026-12-06T12:00:00Z", expectedTitle: "Moved occurrence",
-  expectedOriginalStart: "2026-12-05T10:00:00Z",
-  completedOriginalStart: "2026-12-04T10:00:00Z",
-};
-const convergedTask = {
-  id: "task-1", content: "Moved occurrence",
-  due: { is_recurring: true, datetime: "2026-12-06T12:00:00.000Z" },
-};
-const convergedMapping = {
-  taskId: "task-1", masterEventId: "master-1", eventId: "moved-instance",
-  activeInstanceId: "moved-instance", originalStart: "2026-12-05T10:00:00Z",
-  activeEffectiveStart: "2026-12-06T12:00:00Z", calendarProgressVersion: 1,
-  completedThroughOriginalStart: "2026-12-04T10:00:00Z",
-};
-const acceptedCompletion = (overrides = {}) => Object.values(recurringCompletionChecks({
-  ...completionExpected, task: convergedTask, mapping: convergedMapping, ...overrides,
-})).every(Boolean);
-
-test("recurring completion waits for exception projection and committed mapping, not native advance alone", () => {
-  const immediate = { ...convergedTask, content: "Series", due: {
-    is_recurring: true, datetime: "2026-12-05T10:00:00Z",
-  } };
-  assert.equal(acceptedCompletion({ task: immediate, mapping: undefined }), false);
-  assert.equal(acceptedCompletion({ task: immediate }), false);
-  assert.equal(acceptedCompletion({ mapping: undefined }), false);
-  assert.equal(acceptedCompletion({ mapping: { ...convergedMapping,
-    completedThroughOriginalStart: "2026-12-03T10:00:00Z" } }), false);
-  assert.equal(acceptedCompletion(), true);
-});
-
-test("recurring completion uses original occurrence progress, not the moved effective due", () => {
-  const next = {
-    ...completionExpected, nextInstanceId: "following-instance",
-    expectedDue: "2026-12-07T10:00:00Z", expectedTitle: undefined,
-    expectedOriginalStart: "2026-12-07T10:00:00Z",
-    completedOriginalStart: completionExpected.expectedOriginalStart,
-  };
-  const task = { ...convergedTask, due: { is_recurring: true, datetime: next.expectedDue } };
-  const mapping = { ...convergedMapping, activeInstanceId: next.nextInstanceId,
-    eventId: next.nextInstanceId, originalStart: next.expectedOriginalStart,
-    activeEffectiveStart: next.expectedDue, completedThroughOriginalStart: next.completedOriginalStart };
-  assert.equal(acceptedCompletion({ ...next, task, mapping }), true);
-  assert.equal(acceptedCompletion({ ...next, task, mapping: {
-    ...mapping, completedThroughOriginalStart: completionExpected.expectedDue,
-  } }), false);
-});
-
-test("recurring completion rejects wrong identities, flattened recurrence and wrong exception metadata", () => {
-  assert.equal(acceptedCompletion({ task: { ...convergedTask, id: "replacement" } }), false);
-  assert.equal(acceptedCompletion({ task: { ...convergedTask, content: "Series" } }), false);
-  assert.equal(acceptedCompletion({ task: { ...convergedTask, due: { ...convergedTask.due, is_recurring: false } } }), false);
-  for (const patch of [
-    { eventId: "master-1" }, { activeInstanceId: "cancelled-instance" },
-    { masterEventId: "wrong-master" }, { taskId: "replacement" },
-    { originalStart: completionExpected.expectedDue }, { activeEffectiveStart: completionExpected.expectedOriginalStart },
-    { calendarProgressVersion: 0 },
-  ]) {
-    assert.equal(acceptedCompletion({ mapping: { ...convergedMapping, ...patch } }), false);
-  }
+test("Todoist completion acceptance compares Calendar schedule and history, not transport metadata", () => {
+  const master = { id: "master", status: "confirmed", recurrence: ["RRULE:FREQ=DAILY"],
+    start: { dateTime: "2026-12-05T10:00:00Z" }, etag: "one" };
+  const instance = { id: "occurrence", recurringEventId: "master", status: "confirmed",
+    originalStartTime: { dateTime: "2026-12-06T10:00:00Z" },
+    start: { dateTime: "2026-12-06T12:00:00Z" }, end: { dateTime: "2026-12-06T12:30:00Z" } };
+  const before = calendarSchedule(master, [instance]);
+  assert.equal(calendarSchedule({ ...master, etag: "two", updated: "later" }, [instance]), before);
+  assert.notEqual(calendarSchedule(master, [{ ...instance, status: "cancelled" }]), before);
+  assert.notEqual(calendarSchedule(master, [{ ...instance, start: { dateTime: "2026-12-06T13:00:00Z" } }]), before);
+  assert.notEqual(calendarSchedule({ ...master, recurrence: ["RRULE:FREQ=WEEKLY"] }, [instance]), before);
 });

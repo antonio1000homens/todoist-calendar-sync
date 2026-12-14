@@ -3,37 +3,40 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { Synchronizer } from "../dist/sync.js";
 import { calendarOwnedTodoistRecurrence } from "../dist/calendar-owned-todoist-recurrence.js";
+import { mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 import { parseMappingComment, mappingFromProjectMappingComment, serializeMappingComment } from "../dist/mapping-comments.js";
 
 const profile = "home";
 const { calendarId, todoistProjectId: projectId } = profiles[profile];
-const taskId = "school-swim-task", oldId = "old-weekly-master", masterId = oldId + "_R20261117";
-const activeId = oldId + "_20261201";
+const taskId = "school-swim-task", oldId = "old-weekly-master", masterId = oldId + "_R20261229";
+const activeId = masterId + "_20261229";
 function fixture() {
   const old = { id: oldId, status: "confirmed", etag: "old-1", summary: "School swimming", description: "",
-    start: {date:"2026-11-10"}, end:{date:"2026-11-11"},
-    recurrence:["RRULE:FREQ=WEEKLY;UNTIL=20261116;BYDAY=TU"],
+    start: {date:"2026-12-01"}, end:{date:"2026-12-02"},
+    recurrence:["RRULE:FREQ=WEEKLY;UNTIL=20261228;BYDAY=TU"],
     extendedProperties:{shared:{taskId,syncTaskId:taskId,syncMasterEventId:oldId,humanKey:"preserve"}} };
   const master = { ...structuredClone(old), id: masterId, etag:"new-1", iCalUID:masterId+"@example.test",
-    start:{date:"2026-11-17"},end:{date:"2026-11-18"},
-    recurrence:["RRULE:FREQ=WEEKLY;BYDAY=TU"],description:"Weekly school swimming lesson" };
+    start:{date:"2026-12-29"},end:{date:"2026-12-30"},
+    recurrence:["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"],description:"Weekly school swimming lesson" };
   const active = {id:activeId,etag:"active-1",status:"confirmed",recurringEventId:masterId,
-    summary:master.summary,description:master.description,originalStartTime:{date:"2026-12-01"},
-    start:{date:"2026-12-01"},end:{date:"2026-12-02"}};
+    summary:master.summary,description:master.description,originalStartTime:{date:"2026-12-29"},
+    start:{date:"2026-12-29"},end:{date:"2026-12-30"}};
   const stale = {profile,calendarId,projectId,taskId,eventId:oldId,masterEventId:oldId,seriesId:taskId,
-    originalStart:"2026-11-24",activeEffectiveStart:"2026-11-24",syncedTitle:old.summary,syncedDue:"2026-11-10",
+    originalStart:"2026-12-08",activeEffectiveStart:"2026-12-08",syncedTitle:old.summary,syncedDue:"2026-12-08",
     mappingRevision:21,projectCommentId:"mapping-comment",updatedAt:"2026-11-26T09:09:07.553Z"};
   const f = {events:new Map([[oldId,old],[masterId,master],[activeId,active]]),
-    task:{id:taskId,project_id:projectId,content:old.summary,description:"",due:{date:"2026-12-01",is_recurring:true,string:"every Tue"}},
+    task:{id:taskId,project_id:projectId,content:old.summary,description:"",due:{date:"2026-12-29",is_recurring:true,string:"every Tue"}},
     comments:[{id:stale.projectCommentId,project_id:projectId,content:serializeMappingComment(stale,projectId)}],
-    writes:[],audits:[],exceptions:[],future:[],extraAliases:[],failAt:undefined,blocked:false};
+    writes:[],audits:[],exceptions:[],future:[],extraAliases:[],failAt:undefined,blocked:false,activeId};
   const state={async mutationAllowed(){return true},async syncBlocked(){return f.blocked},
+    async getSyncToken(){return "previous-token"},async putSyncToken(){},
     async getCompletedCalendarProjectionByEvent(){return undefined},async recordMutation(){},
     async audit(_p,action,detail){f.audits.push({action,detail})}};
   const calendar={
     async getEvent(id){return structuredClone(f.events.get(id))},
+    async listDelta(){return {items:[structuredClone(f.events.get(masterId))],nextSyncToken:"next-token"}},
     async listLinkedEventsByTodoistTaskId(){return [...f.events.values()].filter(e=>e.extendedProperties?.shared?.taskId===taskId).concat(f.extraAliases).map(e=>structuredClone(e))},
-    async listInstancesInWindow(id){return structuredClone(id===oldId?f.future:[f.events.get(activeId)])},
+    async listInstancesInWindow(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
     async listExplicitSeriesExceptions(id){return structuredClone(id===oldId?f.exceptions:[])},
     async updateSharedEventPropertiesIfUnchanged(id,etag,changes){
       const e=f.events.get(id);assert.equal(e.etag,etag);
@@ -46,27 +49,42 @@ function fixture() {
   };
   const todoist={
     async getTask(){return structuredClone(f.task)},
+    async listTasks(){return [structuredClone(f.task)]},
     async listProjectComments(){return structuredClone(f.comments)},
     async updateTaskMetadata(id,metadata){assert.equal(id,taskId);f.task={...f.task,...metadata};f.writes.push("task");return structuredClone(f.task)},
     async updateComment(id,content){assert.equal(id,stale.projectCommentId);if(f.failAt==="comment")throw new Error("simulated provider failure");
       f.comments[0]={...f.comments[0],content};f.writes.push("comment");return structuredClone(f.comments[0]);}
   };
   const sync=new Synchronizer(state,undefined,async()=>({calendar,todoist}));
+  sync.verifiedCalendarRecurrenceTimeZone=async()=>"Europe/London";
   const mapped=()=>mappingFromProjectMappingComment(parseMappingComment(f.comments[0]));
+  let observedMapping=mapped();
   sync.providerMappingByTaskAnyProfile=async()=>mapped();
+  sync.providerMappingByTask=async()=>mapped();
+  sync.providerMappingByEvent=async()=>undefined;
+  sync.providerSeriesMapping=async()=>undefined;
   sync.providerMappingsForCalendarIdentity=async()=>[mapped()];
   const delivery={id:"test-split",kind:"calendar",profile,mode:"aws",receivedAt:"2026-11-26T20:47:31Z",headers:{},body:""};
   f.run=async()=> {
-    const next=await calendar.getEvent(masterId),instance=await calendar.getEvent(activeId);
-    const recurrence=calendarOwnedTodoistRecurrence(next,[instance],"Europe/London");
+    const next=await calendar.getEvent(masterId),instance=await calendar.getEvent(f.activeId);
+    // Compare Todoist cadence only. The actual Calendar series remains bounded.
+    const cadenceOnly={...next,recurrence:[next.recurrence[0].replace(/;UNTIL=\d{8}/,"")]};
+    const recurrence=calendarOwnedTodoistRecurrence(cadenceOnly,[instance],"Europe/London");
     assert.ok(recurrence);
-    return sync.repairStaleWeeklySplit(delivery,stale,next,instance,await todoist.getTask(taskId),recurrence,"Europe/London",calendar,todoist);
+    return sync.repairStaleWeeklySplit(delivery,observedMapping,next,instance,await todoist.getTask(taskId),recurrence,"Europe/London",calendar,todoist);
+  };
+  f.refreshObservedMapping=()=>{observedMapping=mapped();};
+  f.setActiveDate=date=>{
+    f.events.delete(f.activeId);
+    f.activeId=`${masterId}_${date.replace(/-/g,"")}`;
+    f.events.set(f.activeId,{...active,id:f.activeId,originalStartTime:{date},start:{date},
+      end:{date:new Date(Date.parse(`${date}T00:00:00Z`)+86_400_000).toISOString().slice(0,10)}});
   };
   f.mapped=mapped;
   f.sync=sync;
   return f;
 }
-test("verified Google weekly split repairs the same comment and recurring task without changing history or dates",async()=>{
+test("verified bounded Google continuation repairs the same mapping without changing Calendar bounds or Todoist due",async()=>{
   const f=fixture(),old=structuredClone(f.events.get(oldId)),due=structuredClone(f.task.due);
   assert.equal(await f.run(),true);
   assert.deepEqual(f.writes,[masterId,oldId,"task","comment"]);
@@ -80,11 +98,35 @@ test("verified Google weekly split repairs the same comment and recurring task w
   assert.deepEqual(f.events.get(oldId).start,old.start);
   assert.deepEqual(f.events.get(oldId).end,old.end);
   assert.equal(f.events.get(masterId).extendedProperties.shared.syncHistoryMasterId,oldId);
-  assert.equal(f.mapped().masterEventId,masterId);
+  assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
+  assert.equal(f.mapped().masterEventId,masterId,JSON.stringify(f.audits));
   assert.equal(f.mapped().activeInstanceId,activeId);
   assert.equal(f.mapped().mappingRevision,22);
   assert.equal(f.comments.length,1);
   assert.equal(f.audits.at(-1).action,"calendar_split_mapping_repaired");
+});
+test("normal incremental Calendar processing uses the bounded continuation guard",async()=>{
+  const f=fixture();
+  await f.sync.process({id:"incremental",kind:"calendar",profile,mode:"aws",receivedAt:"2026-12-06T00:00:00Z",
+    headers:{},body:"{}"});
+  assert.equal(f.mapped().masterEventId,masterId,JSON.stringify(f.audits));
+  assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
+  assert.equal(f.task.due.date,"2026-12-29");
+});
+test("scheduled reconciliation finds and guards a bounded continuation linked to the mapped task",async()=>{
+  const f=fixture();
+  const summary=await f.sync.reconcile(profile);
+  assert.equal(summary.repaired,1);
+  assert.equal(f.mapped().masterEventId,masterId);
+  assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
+  assert.equal(f.task.due.date,"2026-12-29");
+});
+test("bounded future successor does not rebind before Todoist naturally reaches its first occurrence",async()=>{
+  const f=fixture();
+  f.task={...f.task,due:{...f.task.due,date:"2026-12-08"}};
+  assert.equal(await f.run(),false);
+  assert.deepEqual(f.writes,[]);
+  assert.equal(f.mapped().masterEventId,oldId);
 });
 test("partial successor patch and lost comment write can resume without repeating successful writes",async()=>{
   const f=fixture();
@@ -100,8 +142,44 @@ test("partial successor patch and lost comment write can resume without repeatin
   assert.equal(f.comments.length,1);
   assert.equal(f.mapped().masterEventId,masterId);
 });
+test("bounded continuation refuses an active occurrence beyond its UNTIL",async()=>{
+  const f=fixture();
+  f.setActiveDate("2027-03-23");
+  f.task={...f.task,due:{...f.task.due,date:"2027-03-23"}};
+  assert.equal(await f.run(),false);
+  assert.deepEqual(f.writes,[]);
+});
+test("bounded continuation accepts the final in-range Tuesday and preserves its due date",async()=>{
+  const f=fixture();
+  f.setActiveDate("2027-03-16");
+  f.task={...f.task,due:{...f.task.due,date:"2027-03-16"}};
+  const due=structuredClone(f.task.due);
+  assert.equal(await f.run(),true);
+  assert.deepEqual(f.task.due,due);
+  assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
+});
+for (const format of ["legacy-raw", "hash-only-v2"]) {
+  test(`bounded continuation accepts the exact ${format} project comment without creating another comment`,async()=>{
+    const f=fixture();
+    if(format==="legacy-raw") {
+      f.comments[0].content=f.comments[0].content.replace("todoist-calendar-sync:mapping:v2","todoist-calendar-sync:mapping:v1");
+    } else {
+      const payload=JSON.parse(f.comments[0].content.split("\n")[1]);
+      delete payload.syncedTitle;
+      delete payload.syncedDescription;
+      payload.metadataBaseline={version:1,title:mirroredMetadataHash("title","School swimming"),
+        description:mirroredMetadataHash("description","")};
+      f.comments[0].content=`todoist-calendar-sync:mapping:v2\n${JSON.stringify(payload)}`;
+    }
+    f.refreshObservedMapping();
+    assert.equal(await f.run(),true);
+    assert.equal(f.comments.length,1);
+    assert.equal(f.mapped().masterEventId,masterId);
+  });
+}
 for(const [label,change] of [
   ["no independent split identity",f=>{delete f.events.get(masterId).extendedProperties.shared.taskId;delete f.events.get(masterId).extendedProperties.shared.syncTaskId;}],
+  ["unbounded successor recurrence",f=>{f.events.get(masterId).recurrence=["RRULE:FREQ=WEEKLY;BYDAY=TU"]; }],
   ["overlapping old recurrence",f=>{f.events.get(oldId).recurrence=["RRULE:FREQ=WEEKLY;UNTIL=20261201;BYDAY=TU"];}],
   ["foreign task link",f=>{f.events.get(masterId).extendedProperties.shared.syncTaskId="another-task";}],
   ["conflicting alias",f=>{f.extraAliases.push({id:"unrelated-master",status:"confirmed"});}],
@@ -109,7 +187,7 @@ for(const [label,change] of [
   ["mapping revision changed",f=>{const m=f.mapped();f.comments[0].content=serializeMappingComment({...m,mappingRevision:22},projectId);}],
   ["concurrent Todoist description edit",f=>{f.task.description="Independent Todoist edit";}],
   ["sync control",f=>{f.blocked=true;}],
-  ["old future exception",f=>{f.exceptions.push({id:"late-old-instance",status:"confirmed",recurringEventId:oldId,originalStartTime:{date:"2026-11-10"},start:{date:"2026-12-01"}});}],
+  ["old future exception",f=>{f.exceptions.push({id:"late-old-instance",status:"confirmed",recurringEventId:oldId,originalStartTime:{date:"2026-12-22"},start:{date:"2026-12-29"}});}],
 ]){
   test("weekly split repair refuses "+label,async()=>{const f=fixture();change(f);assert.equal(await f.run(),false);assert.deepEqual(f.writes,[]);});
 }

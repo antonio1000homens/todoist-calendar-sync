@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { calendarOwnedMetadataResolution } from "../dist/sync.js";
+import { mirroredMetadataBaseline } from "../dist/provider-sync-baseline.js";
 
 const original = { syncedTitle: "Weekly test", syncedDescription: "Old notes" };
 const master = (summary, description = "Old notes") => ({ id: "master", summary, description });
@@ -107,4 +108,24 @@ test("description-only line break edits are not silently considered equal", () =
   );
   assert.equal(result.todoistChanged, true);
   assert.equal(result.description, "first line\nsecond line");
+});
+
+
+test("hash-only metadata baseline preserves legacy recurring edit and collision decisions", () => {
+  const prior = { syncedTitle: "Weekly test", syncedDescription: "first line\nsecond line" };
+  const hashed = { metadataBaseline: mirroredMetadataBaseline(prior) };
+  const cases = [
+    [master("Weekly test","first line\nsecond line"),task("Weekly test","first line\nsecond line")],
+    [master("Calendar title","first line\nsecond line"),task("Weekly test","Todoist notes")],
+    [master("Weekly test","first line second line"),task("Weekly test","first line\nsecond line")],
+    [master("Weekly test","first line\r\nsecond line"),task("Weekly test","first line\nsecond line")],
+    [{...master("Calendar title","Calendar description"),updated:"2026-11-26T10:00:00Z"},
+      {...task("Todoist title","Todoist description"),updated_at:"2026-11-26T10:01:00Z"}],
+    [{...master("Calendar title"),updated:"2026-11-26T10:00:00Z"},
+      {...task("Todoist title"),updated_at:"2026-11-26T10:00:00Z"}],
+  ];
+  for (const [calendar,todoist] of cases) {
+    assert.deepEqual(calendarOwnedMetadataResolution(hashed,calendar,todoist),
+      calendarOwnedMetadataResolution(prior,calendar,todoist));
+  }
 });

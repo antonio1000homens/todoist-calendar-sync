@@ -47,6 +47,14 @@ const deletionCleanupMessages: Record<DeletionCleanupConflict, string> = {
   transaction_conflict: "verified deletion cleanup hit a transaction conflict; retry with fresh evidence",
 };
 
+/** A projected start-type change must not discard Calendar-owned multi-day duration. */
+export class CalendarDurationConflictError extends Error {
+  constructor() {
+    super("Calendar multi-day duration requires review before changing to a timed event");
+    this.name = "CalendarDurationConflictError";
+  }
+}
+
 export class VerifiedDeletionCleanupError extends Error {
   constructor(readonly cleanupConflict: DeletionCleanupConflict) {
     super(deletionCleanupMessages[cleanupConflict]);

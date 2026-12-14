@@ -15,7 +15,8 @@ import {
 import { todoistRecurrenceKey } from "./todoist-recurrence.js";
 import type { CalendarEvent, TodoistTask } from "./types.js";
 
-export type TodoistPhaseBFamily = "multi_month_day" | "alternate_weekday" | "quarterly" | "fixed_annual_date";
+export type TodoistPhaseBFamily = "daily_interval" | "weekly_days" | "monthly_fixed_day"
+  | "monthly_ordinal_weekday" | "multi_month_day" | "alternate_weekday" | "quarterly" | "fixed_annual_date";
 export type TodoistPhaseBDisposition = "unsupported" | "rolling_required" | "native_exact";
 
 export interface TodoistPhaseBAnchor {
@@ -49,12 +50,27 @@ export interface TodoistPhaseBProviderReadback {
 }
 
 function familyFor(semantic: RecurrenceSemantics): TodoistPhaseBFamily | undefined {
+  if (semantic.frequency === "DAILY" && !semantic.byDay?.length
+    && !semantic.byMonthDay?.length && !semantic.byMonth?.length) return "daily_interval";
   if (semantic.frequency === "MONTHLY" && (semantic.byMonthDay?.length || 0) > 1) return "multi_month_day";
   if (semantic.frequency === "WEEKLY" && semantic.interval === 2 && semantic.byDay?.length === 1) return "alternate_weekday";
+  if (semantic.frequency === "WEEKLY" && !semantic.byMonthDay?.length && !semantic.byMonth?.length
+    && (!semantic.byDay?.length || semantic.byDay.every(day => day.length === 2))) return "weekly_days";
   if (semantic.frequency === "MONTHLY" && semantic.interval === 3
     && !semantic.byMonthDay?.length && !semantic.byDay?.length) return "quarterly";
-  if (semantic.frequency === "YEARLY" && semantic.byMonth?.length === 1
-    && semantic.byMonthDay?.length === 1) return "fixed_annual_date";
+  if (semantic.frequency === "MONTHLY" && semantic.byMonthDay?.length === 1
+    && semantic.byMonthDay[0] <= 28 && !semantic.byDay?.length) return "monthly_fixed_day";
+  if (semantic.frequency === "MONTHLY" && semantic.byDay?.length === 1
+    && semantic.byDay[0].length > 2 && !semantic.byMonthDay?.length) return "monthly_ordinal_weekday";
+  if (semantic.frequency === "YEARLY") {
+    const month = Number(semantic.startDate.slice(5, 7));
+    const day = Number(semantic.startDate.slice(8, 10));
+    const leapDay = month === 2 && day === 29;
+    const anchoredDate = !semantic.byMonth?.length && !semantic.byMonthDay?.length;
+    const explicitDate = semantic.byMonth?.length === 1 && semantic.byMonthDay?.length === 1
+      && semantic.byMonth[0] === month && semantic.byMonthDay[0] === day;
+    if (!leapDay && (anchoredDate || explicitDate)) return "fixed_annual_date";
+  }
   return undefined;
 }
 
@@ -87,7 +103,11 @@ function candidate(task: TodoistTask, anchor?: TodoistPhaseBAnchor): TodoistPhas
   const key = todoistRecurrenceKey(task);
   if (!key) return { disposition: "unsupported", reason: "not_recurring" };
   const due = localDue(task, anchor?.timeZone || task.due?.timezone,
-    Boolean(anchor?.timeZone && anchor.timeZone === task.due?.timezone));
+    // A verified recurrence anchor carries the independently confirmed
+    // provider/account timezone. Todoist may omit `due.timezone` for a
+    // floating due.date, which is still unambiguous once that account zone
+    // has been read and matched by the caller.
+    Boolean(anchor?.timeZone));
   if (!due) return { disposition: "rolling_required", reason: "invalid_or_unverified_due" };
   // A current Todoist due date is only a parser hint, never the original
   // DTSTART for a newly promoted recurrence.
@@ -133,7 +153,7 @@ function matchingLocalTime(value: { date?: string; dateTime?: string; timeZone?:
   } }, semantic.timeZone, Boolean(semantic.timeZone))?.date : undefined;
 }
 
-function sameLocalOccurrence(value: { date?: string; dateTime?: string; timeZone?: string } | undefined,
+export function sameLocalOccurrence(value: { date?: string; dateTime?: string; timeZone?: string } | undefined,
   semantic: RecurrenceSemantics, expectedDate: string): boolean {
   if (!value) return false;
   const actual = localDue({ id: "calendar", content: "", due: {
