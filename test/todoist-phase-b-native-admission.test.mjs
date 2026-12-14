@@ -137,6 +137,11 @@ test("timed weekly creation requires timezone agreement and verifies occurrences
   assert.equal(plan.anchor.timeZone, "Europe/London");
   assert.equal(plan.readbackWindowStart, "2027-03-25T00:00:00Z");
   assert.equal(plan.readbackWindowEnd, "2027-04-11T00:00:00Z");
+  const accountZoneTask = structuredClone(source);
+  delete accountZoneTask.due.timezone;
+  const accountZonePlan = admitNewTodoistPhaseBNative(evidence(accountZoneTask));
+  assert.equal(accountZonePlan.admitted, true, JSON.stringify(accountZonePlan));
+  assert.equal(accountZonePlan.anchor.timeZone, "Europe/London");
   const master = {
     id: "timed-master", etag: "timed-etag", status: "confirmed",
     start: { dateTime: "2027-03-26T09:00:00Z", timeZone: "Europe/London" },
