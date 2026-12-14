@@ -82,6 +82,20 @@ test("a one-off task matching a recurring Calendar occurrence is a conflict, not
   assert.equal(await hasConflictingCalendarCandidate(task, [master], calendar), true);
 });
 
+test("recurring conflict discovery checks the current exception, not historical master text", async () => {
+  const date = new Date(Date.now() + 40 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+  const task = { id: "recurring-task", content: "Renamed occurrence", description: "current details",
+    due: { date, string: "every day", is_recurring: true } };
+  const master = { id: "series", status: "confirmed", summary: "Historical series title", description: "old details",
+    start: { date: "2020-01-01" }, recurrence: ["RRULE:FREQ=WEEKLY"] };
+  const active = { id: "series-instance", status: "confirmed", recurringEventId: master.id,
+    summary: task.content, description: task.description, originalStartTime: { date }, start: { date } };
+  const calendar = { async getEvent(id) { return id === master.id ? master : active; },
+    async listInstancesInWindow() { return [active]; } };
+
+  assert.equal(await hasConflictingCalendarCandidate(task, [master], calendar), true);
+});
+
 test("candidate ownership checks include a comment-only link on any series alias", () => {
   const master = { id: "series-master", status: "confirmed", recurrence: ["RRULE:FREQ=DAILY"] };
   const active = { id: "active-instance", recurringEventId: master.id, status: "confirmed" };
@@ -262,7 +276,7 @@ test("mapping persistence writes provider correlation and a minimal shared-field
   assert.equal(JSON.parse(serialized.split("\n")[1]).calendarId,profiles.home.calendarId);
 });
 
-test("provider mapping reads prefer Todoist comments and retain legacy DynamoDB-only links", async () => {
+test("legacy test mapping reads prefer provider comments over seeded legacy rows", async () => {
   const providerMapping = { profile: "home", eventId: "event-current", taskId: "task-current",
     projectId: profiles.home.todoistProjectId, updatedAt: "2099-01-01T00:00:00Z" };
   const legacyOnly = { profile: "home", eventId: "event-legacy", taskId: "task-legacy",
@@ -280,7 +294,7 @@ test("provider mapping reads prefer Todoist comments and retain legacy DynamoDB-
   assert.deepEqual(mappings.map(mapping => mapping.taskId).sort(), ["task-current", "task-legacy"]);
 });
 
-test("normal provider mapping lookups use exact DynamoDB fallback only after comment lookup misses", async () => {
+test("legacy test adapters retain exact mapping fallback after comment lookup misses", async () => {
   const provider = { profile: "home", eventId: "event-provider", taskId: "task-provider",
     projectId: profiles.home.todoistProjectId, updatedAt: "2099-01-01T00:00:00Z" };
   const legacy = { profile: "home", eventId: "event-legacy", taskId: "task-legacy",
@@ -307,6 +321,32 @@ test("normal provider mapping lookups use exact DynamoDB fallback only after com
   assert.equal(listReads, 0, "ordinary task/event lookups do not enumerate the legacy mapping table");
   assert.deepEqual(commentRefreshFlags, [undefined, undefined, undefined],
     "ordinary mapping reads reuse the Todoist client's per-project comment cache");
+});
+
+test("runtime Todoist mapping lookups never fall back to DynamoDB correlation rows", async () => {
+  let legacyReads = 0;
+  const legacy = { profile: "home", eventId: "legacy-event", taskId: "legacy-task",
+    projectId: profiles.home.todoistProjectId, updatedAt: "2098-01-01T00:00:00Z" };
+  const state = {
+    async getMappingByTask() { legacyReads++; return legacy; },
+    async getMappingByEvent() { legacyReads++; return legacy; },
+    async getMappingByTaskAnyProfile() { legacyReads++; return legacy; },
+    async listMappings() { legacyReads++; return [legacy]; },
+    async listMappingsForOwnership() { legacyReads++; return [legacy]; },
+    async getRecurrenceLink() { legacyReads++; return undefined; },
+  };
+  const todoist = Object.assign(new Todoist("test-token"), {
+    async listProjectComments() { return []; },
+  });
+  const sync = new Synchronizer(state, undefined, async () => ({ todoist, calendar: {} }));
+
+  assert.deepEqual(await sync.providerMappings("home", todoist), []);
+  assert.equal(await sync.providerMappingByTask("home", legacy.taskId, todoist), undefined);
+  assert.equal(await sync.providerMappingByEvent("home", legacy.eventId, todoist), undefined);
+  assert.equal(await sync.providerSeriesMapping("home", legacy.taskId, todoist), undefined);
+  assert.equal(await sync.providerMappingByTaskAnyProfile(legacy.taskId), undefined);
+  assert.deepEqual(await sync.providerMappingsForCalendarIdentity("home", [legacy.eventId], todoist), []);
+  assert.equal(legacyReads, 0);
 });
 
 test("multi-day Calendar events use only their first day as the Todoist due date", () => {

@@ -1134,12 +1134,12 @@ test("native outstanding correlation fails closed for ambiguous, cancelled and f
   assert.equal(selectNativeOutstandingSuccessor([current], { ...task, due: { ...task.due, is_recurring: false } }, mapping), undefined);
 });
 
-function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, sharedOverride = {}, scenario } = {}) {
+function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, sharedOverride = {}, scenario, watermark } = {}) {
   const previous = scenario?.previous || { ...instance("previous", "2026-01-01", "2026-01-02"), etag: "previous-1" };
   const next = scenario?.next || { ...instance("outstanding", "2026-01-02", "2026-01-03"), etag: "outstanding-1" };
   const link = linkFor(previous, todoistOrigin ? {
     seriesId: "task-current", eventId: MASTER, owner: "todoist",
-  } : { calendarProgressVersion: legacy ? undefined : 1 });
+  } : { calendarProgressVersion: legacy ? undefined : 1, ...(watermark ? { completedThroughOriginalStart: watermark } : {}) });
   const projectId = profiles[PROFILE].todoistProjectId;
   const calendarId = profiles[PROFILE].calendarId;
   const master = {
@@ -1152,6 +1152,7 @@ function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, share
       taskId: link.taskId, syncTaskId: link.taskId, syncActiveInstanceId: previous.id,
       syncOriginalStart: link.originalStart, syncActiveEffectiveStart: link.activeEffectiveStart,
       ...(link.calendarProgressVersion === 1 ? { syncProgressVersion: "1" } : {}),
+      ...(link.completedThroughOriginalStart ? { syncCompletedThrough: link.completedThroughOriginalStart } : {}),
       ...sharedOverride,
     } },
   };
@@ -1186,10 +1187,12 @@ function nativeOutstandingFixture({ legacy = false, todoistOrigin = false, share
     if (clients.failures.masterRace) master.etag = "raced-etag";
     if (master.etag !== expectedEtag) throw Object.assign(new Error("master version changed"), { status: 412 });
     const shared = master.extendedProperties.shared;
-    if (shared.syncActiveInstanceId !== mapping.activeInstanceId) {
+    if (shared.syncActiveInstanceId !== mapping.activeInstanceId
+      || mapping.completedThroughOriginalStart === undefined && shared.syncCompletedThrough !== undefined) {
       calendarWrites += 1;
       Object.assign(shared, { syncActiveInstanceId: mapping.activeInstanceId,
         syncOriginalStart: mapping.originalStart, syncActiveEffectiveStart: mapping.activeEffectiveStart });
+      if (mapping.completedThroughOriginalStart === undefined) delete shared.syncCompletedThrough;
       master.etag = "master-" + (calendarWrites + 1);
       master.updated = "2026-01-02T00:00:00Z";
     }
@@ -1257,6 +1260,21 @@ test("annual native due readback recovers a missed completion without rewriting 
   assert.equal(f.state.completedProjections.length, 0, "a missed webhook must not fabricate completion history");
   assert.equal(f.clients.calendarUpserts.length, 0);
   assert.equal(f.clients.todoistUpserts.length, 0);
+  assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
+});
+
+test("current Todoist due reconciles and retires a legacy completion watermark", async () => {
+  const watermark = "2025-12-31";
+  const f = nativeOutstandingFixture({ watermark });
+  const beforeRule = structuredClone(f.master.recurrence);
+  const result = await f.sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 1);
+  assert.equal(f.readMapping().activeInstanceId, f.next.id);
+  assert.equal(f.readMapping().completedThroughOriginalStart, undefined);
+  assert.equal(f.master.extendedProperties.shared.syncCompletedThrough, undefined);
+  assert.deepEqual(f.master.recurrence, beforeRule);
+  assert.equal(f.calendarWrites(), 1);
+  assert.equal(f.state.completedProjections.length, 0);
   assert.equal((await f.sync.reconcile(PROFILE)).converged, 1);
 });
 

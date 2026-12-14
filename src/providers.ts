@@ -482,6 +482,8 @@ export class GoogleCalendar {
     const correlated = this.correlate(candidate, mapping);
     const desired = correlated.extendedProperties?.shared || {};
     const changes = { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => shared[key] !== value)),
+      ...(mapping && mapping.completedThroughOriginalStart === undefined && shared.syncCompletedThrough !== undefined
+        ? { syncCompletedThrough: null } : {}),
       ...(shared.syncSource !== undefined ? { syncSource: null } : {}),
       ...(shared.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}),
       ...(shared.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}) };
