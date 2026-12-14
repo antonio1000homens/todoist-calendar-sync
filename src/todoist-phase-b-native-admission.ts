@@ -89,7 +89,11 @@ export function admitNewTodoistPhaseBNative(
     || !todoistRecurrenceKey(task) || todoistRecurrenceKey(task) !== todoistRecurrenceKey(current))
     return reject("todoist_source_rule_or_due_changed");
   const allDay = /^\d{4}-\d{2}-\d{2}$/.test(due);
-  if (!allDay && (!task.due?.timezone || task.due.timezone !== e.calendarTimeZone))
+  // An omitted due timezone means the task uses the Todoist account timezone.
+  // The caller has independently read that timezone above and proved it
+  // matches the Calendar; explicit fixed-zone dues must match it directly.
+  const effectiveDueTimeZone = task.due?.timezone || e.todoistTimeZone;
+  if (!allDay && (!effectiveDueTimeZone || effectiveDueTimeZone !== e.calendarTimeZone))
     return reject("timezone_not_verified");
   const anchorDate = candidateAnchorDate(due, e.calendarTimeZone);
   if (!anchorDate) return reject("invalid_or_unverified_due");

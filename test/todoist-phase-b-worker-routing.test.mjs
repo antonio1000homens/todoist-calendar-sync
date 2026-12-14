@@ -21,6 +21,11 @@ const fixtures = [
   { name: "quarterly", phrase: "every quarter", due: "2027-01-10",
     rrule: "RRULE:FREQ=MONTHLY;INTERVAL=3",
     dates: ["2027-01-10", "2027-04-10", "2027-07-10"] },
+  { name: "timed weekly Friday", phrase: "every Friday at 9am", due: "2027-01-08T09:00:00Z",
+    todoistDue: { date: "2027-01-08T09:00:00Z", datetime: "2027-01-08T09:00:00Z",
+      string: "every Friday at 9am", is_recurring: true },
+    rrule: "RRULE:FREQ=WEEKLY;BYDAY=FR",
+    dates: ["2027-01-08T09:00:00Z", "2027-01-15T09:00:00Z", "2027-01-22T09:00:00Z"] },
 ];
 
 class State {
@@ -43,7 +48,7 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
   conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false, foreignAliases=[]}={}) {
   const task={id:`worker-route-${family.name.replaceAll(" ","-")}`,
     content:`Verify ${family.name}`,description:"",project_id:projectId,
-    updated_at:updatedAt,due:{date:family.due,string:family.phrase,is_recurring:true}};
+    updated_at:updatedAt,due:family.todoistDue || {date:family.due,string:family.phrase,is_recurring:true}};
   const current=structuredClone(task);
   if(currentDue)current.due.date=currentDue;
   const events=new Map(),writes=[],normal=[],reads=[],state=new State();
@@ -58,10 +63,14 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
   });
   const projectComments=[];
   let instanceReadCount=0,commentWriteCount=0;
-  const instances=family.dates.map((date,index)=>{
-    const end=new Date(date+"T00:00:00Z");end.setUTCDate(end.getUTCDate()+1);
+  const instances=family.dates.map((value,index)=>{
+    const allDay=/^\d{4}-\d{2}-\d{2}$/.test(value);
+    const end=new Date(allDay ? value+"T00:00:00Z" : value);
+    if(allDay)end.setUTCDate(end.getUTCDate()+1);else end.setTime(end.getTime()+30*60_000);
+    const start=allDay?{date:value}:{dateTime:value,timeZone:"Europe/London"};
+    const finish=allDay?{date:end.toISOString().slice(0,10)}:{dateTime:end.toISOString(),timeZone:"Europe/London"};
     return {id:`instance-${index}`,status:"confirmed",summary:task.content,description:task.description,recurringEventId:"",
-      originalStartTime:{date},start:{date},end:{date:end.toISOString().slice(0,10)}};
+      originalStartTime:start,start,end:finish};
   });
   const calendar={
     ...(incompleteInventory?{}:{async listDelta(){return {items:[...events.values()]};}}),
@@ -166,6 +175,17 @@ for(const family of fixtures){
     assert.equal(f.normal.length,0);
   }));
 }
+test("fresh timed recurring item routes through timezone-aware Phase B admission",()=>withGate(true,async()=>{
+  const family=fixtures.find(item=>item.name==="timed weekly Friday");
+  const f=setup(family);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,1,JSON.stringify(f.state.audits));
+  assert.equal(f.normal.length,0,"timed recurrence must bypass the ordinary project writer");
+  assert.deepEqual(f.writes[0].recurrence,[family.rrule]);
+  assert.equal(f.writes[0].start.timeZone,"Europe/London");
+  assert.equal(f.state.mapping.todoistPhaseBVersion,1);
+  assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_native_calendar_created");
+}));
 test("supported new recurrence is admitted without a deployment feature flag",()=>withGate(false,async()=>{
   const f=setup(fixtures[2]);
   await f.sync.process(f.delivery);
