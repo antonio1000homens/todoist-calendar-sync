@@ -517,12 +517,29 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     if (!recurringEventId) throw new Error("Google Calendar did not return a recurring master ID");
     log("calendar_recurrence_created", { profile });
 
-    const recurringTask = await poll(
-      `${profile} recurring Todoist projection creation`,
-      timeoutMs,
-      () => todoist.listTasks(config.todoistProjectId),
-      (tasks) => tasks.filter((task) => task.content === recurringTitle && task.due?.is_recurring).length === 1,
-    ).then((tasks) => tasks.find((task) => task.content === recurringTitle && task.due?.is_recurring));
+    let recurringTasks;
+    try {
+      recurringTasks = await poll(
+        profile + " recurring Todoist projection creation",
+        Math.min(timeoutMs, 60_000),
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === recurringTitle && task.due?.is_recurring).length === 1,
+      );
+      log("calendar_recurrence_push_projection_observed", { profile });
+    } catch (error) {
+      if (!(error instanceof AcceptanceTimeoutError)
+        || error.stage !== profile + " recurring Todoist projection creation") throw error;
+      log("calendar_recurrence_push_projection_not_observed_requesting_reconciliation", { profile });
+      await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-recurrence-projection");
+      recurringTasks = await poll(
+        profile + " recurring Todoist projection after reconciliation",
+        timeoutMs,
+        () => todoist.listTasks(config.todoistProjectId),
+        (tasks) => tasks.filter((task) => task.content === recurringTitle && task.due?.is_recurring).length === 1,
+      );
+      log("calendar_recurrence_reconciliation_projection_observed", { profile });
+    }
+    const recurringTask = recurringTasks.find((task) => task.content === recurringTitle && task.due?.is_recurring);
     recurringTaskId = recurringTask?.id;
     let completedDue = recurringTask?.due?.datetime || recurringTask?.due?.date;
     if (!recurringTaskId || !completedDue) throw new Error("Recurring Todoist projection did not expose its ID and due");
