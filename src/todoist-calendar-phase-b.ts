@@ -103,7 +103,11 @@ function candidate(task: TodoistTask, anchor?: TodoistPhaseBAnchor): TodoistPhas
   const key = todoistRecurrenceKey(task);
   if (!key) return { disposition: "unsupported", reason: "not_recurring" };
   const due = localDue(task, anchor?.timeZone || task.due?.timezone,
-    Boolean(anchor?.timeZone && anchor.timeZone === task.due?.timezone));
+    // A verified recurrence anchor carries the independently confirmed
+    // provider/account timezone. Todoist may omit `due.timezone` for a
+    // floating due.date, which is still unambiguous once that account zone
+    // has been read and matched by the caller.
+    Boolean(anchor?.timeZone));
   if (!due) return { disposition: "rolling_required", reason: "invalid_or_unverified_due" };
   // A current Todoist due date is only a parser hint, never the original
   // DTSTART for a newly promoted recurrence.
