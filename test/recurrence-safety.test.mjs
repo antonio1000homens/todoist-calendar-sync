@@ -772,7 +772,7 @@ test("a newer Todoist recurrence removal wins against the legacy Calendar baseli
     extendedProperties: { shared: { taskId } } };
   const recurringBaselineTask = { id: taskId, content: master.summary,
     description: master.description, project_id: profiles[PROFILE].todoistProjectId,
-    due: { date: "2027-03-15", string: "every 15 Mar starting 15 Mar 2027", is_recurring: true } };
+    due: { date: "2027-03-15", string: "every year starting 15 Mar 2027", is_recurring: true } };
   const task = { ...recurringBaselineTask, updated_at: "2026-12-15T09:19:00Z",
     due: { date: "2027-03-15", is_recurring: false } };
   const state = new FakeState({ profile: PROFILE, owner: "calendar", seriesId: SERIES,
@@ -847,9 +847,9 @@ test("failed past-start annual conversion records its exact due payload and does
 
   assert.equal(outcome, undefined);
   assert.equal(clients.todoistUpserts.length, 2, "failed conversion causes one attempted write and one rollback");
-  assert.equal(clients.todoistUpserts[0].payload.due.string, "every 15 Mar starting 15 Mar 2027");
+  assert.equal(clients.todoistUpserts[0].payload.due.string, "every year starting 15 Mar 2027");
   const mismatch = state.audits.find(entry => entry.action === "calendar_recurrence_todoist_readback_mismatch");
-  assert.equal(mismatch.detail.attemptedDueString, "every 15 Mar starting 15 Mar 2027");
+  assert.equal(mismatch.detail.attemptedDueString, "every year starting 15 Mar 2027");
   assert.deepEqual(mismatch.detail.observed, { recurring: false, dueDate: "2027-03-16", recurrenceParsed: false });
   assert.deepEqual(mismatch.detail.writeResponse, mismatch.detail.observed);
   assert.equal(tasks.get(taskId).id, taskId);
@@ -912,7 +912,7 @@ test("failed annual conversion retains an existing legacy mapping comment", asyn
   master, clients.calendar, clients.todoist, () => {});
 
   assert.equal(clients.todoistUpserts.length, 2, "one conversion attempt and one rollback");
-  assert.equal(clients.todoistUpserts[0].payload.due.string, "every 15 Mar starting 15 Mar 2027");
+  assert.equal(clients.todoistUpserts[0].payload.due.string, "every year starting 15 Mar 2027");
   assert.equal(clients.projectComments[0].content, originalComment,
     "a failed conversion leaves the pre-existing legacy mapping unchanged");
   assert.equal(clients.calendarDeletes.length, 0);
@@ -2255,7 +2255,7 @@ test("an explicit annual Todoist cadence edit creates a Calendar-owned future su
   clients.calendar.listDelta = async () => ({ items: [structuredClone(calendarEditBack)], nextSyncToken: "sync-next" });
   await sync.process({ ...delivery, id: "calendar-edit-back", kind: "calendar", body: "",
     receivedAt: "2026-11-28T10:03:00Z" });
-  assert.equal(tasks.get(task.id).due.string, "every 1 Jan starting 1 Jan 2027");
+  assert.equal(tasks.get(task.id).due.string, "every year starting 1 Jan 2027");
   assert.deepEqual(tasks.get(task.id).labels, ["annual", "work"]);
   assert.equal(tasks.get(task.id).priority, 3);
   assert.equal(state.mappingsByTask.get(task.id).masterEventId, newMaster.id);

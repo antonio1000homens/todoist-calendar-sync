@@ -5,8 +5,8 @@ import { profiles } from "../dist/config.js";
 
 const PROFILE_NAMES = ["antonio"];
 const TASK_MARKER = "Codex #510 Todoist REST adapter probe ";
-const TARGET_DUE = "every 15 Mar starting 15 Mar 2027";
-const EQUIVALENT_DUE = "every year starting 15 Mar 2027";
+const TARGET_DUE = "every year starting 15 Mar 2027";
+const PREVIOUS_DUE = "every 15 Mar starting 15 Mar 2027";
 const EXPECTED_DATE = "2027-03-15";
 
 function dueSummary(task) {
@@ -29,7 +29,7 @@ function isExpectedAnnualDue(task) {
     && typeof task.due.string === "string" && task.due.string.length > 0;
 }
 
-async function writeAnnualRule(todoist, task, dueString) {
+async function writeAnnualRule(todoist, task, dueString, expectedAccepted) {
   let write = null;
   let writeError = null;
   try {
@@ -57,6 +57,7 @@ async function writeAnnualRule(todoist, task, dueString) {
     freshReadback: dueSummary(readback),
     readbackError,
     accepted: isExpectedAnnualDue(readback),
+    expectedAccepted,
   };
 }
 
@@ -86,10 +87,10 @@ export async function runTodoistRecurrenceAdapterProbe({ todoist, taskId, profil
       throw new Error("Exact probe task failed marker, non-sync project, active one-off, or due-date validation");
     }
 
-    for (const dueString of [TARGET_DUE, EQUIVALENT_DUE]) {
-      const attempt = await writeAnnualRule(todoist, task, dueString);
+    for (const [dueString, expectedAccepted] of [[TARGET_DUE, true], [PREVIOUS_DUE, false], [TARGET_DUE, true]]) {
+      const attempt = await writeAnnualRule(todoist, task, dueString, expectedAccepted);
       attempts.push(attempt);
-      if (!attempt.accepted) failures.push(`annual_rule_not_verified:${dueString}`);
+      if (attempt.accepted !== expectedAccepted) failures.push(`annual_rule_readback_unexpected:${dueString}`);
     }
   } catch (error) {
     failures.push(error?.message || "probe_failed");
@@ -118,7 +119,7 @@ export async function runTodoistRecurrenceAdapterProbe({ todoist, taskId, profil
   }
 
   return {
-    status: failures.length === 0 && attempts.length === 2 && cleanup.verified ? "passed" : "failed",
+    status: failures.length === 0 && attempts.length === 3 && cleanup.verified ? "passed" : "failed",
     profile,
     attempts,
     cleanup,

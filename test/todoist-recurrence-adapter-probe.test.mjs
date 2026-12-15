@@ -4,10 +4,10 @@ import { profiles } from "../dist/config.js";
 import { runTodoistRecurrenceAdapterProbe } from "../scripts/todoist-recurrence-adapter-probe.mjs";
 
 const MARKER = "Codex #510 Todoist REST adapter probe unit-test";
-const TARGET = "every 15 Mar starting 15 Mar 2027";
-const EQUIVALENT = "every year starting 15 Mar 2027";
+const TARGET = "every year starting 15 Mar 2027";
+const PREVIOUS = "every 15 Mar starting 15 Mar 2027";
 
-function fixture({ rejectRules = false, projectId = "inbox-project" } = {}) {
+function fixture({ rejectRules = false, rejectPreviousPhrase = true, projectId = "inbox-project" } = {}) {
   const task = { id: "probe-task", project_id: projectId, content: MARKER, description: "Disposable probe fixture",
     due: { date: "2027-03-15", string: "15 Mar 2027", is_recurring: false } };
   let current = structuredClone(task);
@@ -20,7 +20,7 @@ function fixture({ rejectRules = false, projectId = "inbox-project" } = {}) {
     },
     async upsertTask(payload, id) {
       calls.push({ method: "upsertTask", id, dueString: payload.due.string });
-      if (rejectRules) {
+      if (rejectRules || (rejectPreviousPhrase && payload.due.string === PREVIOUS)) {
         current = { ...current, due: { date: "2027-03-15", is_recurring: false } };
       } else {
         current = { ...current, due: { date: "2027-03-15", string: payload.due.string,
@@ -43,11 +43,11 @@ test("annual REST adapter probe checks both exact phrases and removes its non-sy
   const result = await runTodoistRecurrenceAdapterProbe({ todoist: f.todoist, taskId: f.task.id });
 
   assert.equal(result.status, "passed");
-  assert.deepEqual(result.attempts.map(attempt => attempt.requestedDueString), [TARGET, EQUIVALENT]);
-  assert.ok(result.attempts.every(attempt => attempt.accepted));
+  assert.deepEqual(result.attempts.map(attempt => attempt.requestedDueString), [TARGET, PREVIOUS, TARGET]);
+  assert.deepEqual(result.attempts.map(attempt => attempt.accepted), [true, false, true]);
   assert.equal(result.cleanup.verified, true);
   assert.equal(f.current, undefined);
-  assert.deepEqual(f.calls.filter(call => call.method === "upsertTask").map(call => call.dueString), [TARGET, EQUIVALENT]);
+  assert.deepEqual(f.calls.filter(call => call.method === "upsertTask").map(call => call.dueString), [TARGET, PREVIOUS, TARGET]);
 });
 
 test("persistent annual conversion failure is reported and still cleans the exact disposable task", async () => {
@@ -55,8 +55,8 @@ test("persistent annual conversion failure is reported and still cleans the exac
   const result = await runTodoistRecurrenceAdapterProbe({ todoist: f.todoist, taskId: f.task.id });
 
   assert.equal(result.status, "failed");
-  assert.equal(result.attempts.length, 2);
-  assert.ok(result.attempts.every(attempt => !attempt.accepted));
+  assert.equal(result.attempts.length, 3);
+  assert.deepEqual(result.attempts.map(attempt => attempt.accepted), [false, false, false]);
   assert.equal(result.cleanup.verified, true);
   assert.equal(f.current, undefined);
 });
