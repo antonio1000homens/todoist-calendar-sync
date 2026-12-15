@@ -190,6 +190,27 @@ test("snapshot recovery imports one future unmapped Calendar event and binds it"
   assert.equal(state.mutations, 2);
 });
 
+test("incomplete cross-profile inventory blocks its candidate and continues unrelated Calendar items",async()=>{
+  const events=[futureEvent("candidate-event",10,"Known task"),futureEvent("unrelated-event",11,"No matching task")];
+  const candidate={id:"candidate-task",content:"Known task",description:"",project_id:profiles.home.todoistProjectId,due:{date:"2099-01-10"}};
+  const state=fakeState();
+  const clients=fakeClients(events,[candidate]);
+  const requested=[];
+  const factory=async profile=>{
+    requested.push(profile);
+    if(profile==="antonio")return {calendar:{},todoist:{async listProjectComments(){throw Object.assign(new Error("inaccessible project"),{status:404});}}};
+    return clients.pair;
+  };
+  const summary=await reconcileUnmappedCalendar("home",state,factory);
+  assert.equal(summary.scanned,2);
+  assert.equal(summary.blocked,1,JSON.stringify({summary,requested,audits:state.audits}));
+  assert.equal(summary.imported,1);
+  assert.ok(requested.includes("antonio"));
+  assert.equal(clients.created,1);
+  assert.ok(state.audits.some(entry=>entry.action==="calendar_snapshot_reconcile_item_failed"
+    &&entry.detail.provider==="todoist"&&entry.detail.profile==="antonio"));
+});
+
 test("snapshot recovery skips an accepted copy of another profile's recurrence before reading instances", async () => {
   const master = {
     ...futureEvent("home-master", 10, "Shared recurring reminder"),
