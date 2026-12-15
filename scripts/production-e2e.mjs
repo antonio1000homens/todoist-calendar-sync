@@ -375,8 +375,33 @@ async function runPhaseBMetadataCorrelationRecovery({ profile, config, calendar,
     log("correlation_recovery_timeout_diagnostics", { ...diagnostics, baselineDescriptionMatchesTodoist:
       diagnostics.mapping.metadataBaselineMatchesTodoist, baselineDescriptionMatchesCalendar:
       diagnostics.mapping.metadataBaselineMatchesCalendar, observedChecks });
-    await reconcileAfterProviderEdit(profile, timeoutMs, requester);
-    await poll(`${profile} Phase B scheduled reconciliation full convergence`, timeoutMs, read, value => value.checks.allRequired);
+    const reconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, requester);
+    log("correlation_recovery_scheduled_reconciliation_completed", { profile, taskId, eventId,
+      status: reconciliation.status, counts: reconciliation.counts || {} });
+    try {
+      await poll(`${profile} Phase B scheduled reconciliation full convergence`, timeoutMs, read,
+        value => value.checks.allRequired);
+    } catch (recoveryError) {
+      if (!(recoveryError instanceof AcceptanceTimeoutError)) throw recoveryError;
+      let afterReconciliationChecks;
+      try { afterReconciliationChecks = (await read()).checks; }
+      catch { afterReconciliationChecks = { readbackAvailable: false }; }
+      let afterReconciliationDiagnostics;
+      try { afterReconciliationDiagnostics = await correlationRecoveryDiagnostics({
+        profile, config, calendar, todoist, taskId, eventId, latestDescription,
+      }); } catch { afterReconciliationDiagnostics = { readbackAvailable: false }; }
+      log("correlation_recovery_after_reconciliation_timeout", {
+        checks: afterReconciliationChecks,
+        taskDescriptionLatest: afterReconciliationDiagnostics.task?.latestDescription,
+        calendarDescriptionLatest: afterReconciliationDiagnostics.calendar?.latestDescription,
+        metadataBaselineMatchesTodoist: afterReconciliationDiagnostics.mapping?.metadataBaselineMatchesTodoist,
+        metadataBaselineMatchesCalendar: afterReconciliationDiagnostics.mapping?.metadataBaselineMatchesCalendar,
+        mappingPresent: afterReconciliationDiagnostics.mapping?.present,
+        calendarIdentityMatches: afterReconciliationDiagnostics.calendar?.taskIdMatches
+          && afterReconciliationDiagnostics.calendar?.syncTaskIdMatches,
+      });
+      throw recoveryError;
+    }
   }
   const final = await read();
   if (!final.checks.allRequired) throw new Error("Phase B recovery full convergence checks failed");
