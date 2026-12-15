@@ -647,6 +647,51 @@ test("migration rejects competing claims across all event identity fields and st
   assert.equal(stale.writes,0);
 });
 
+test("legacy occurrence mapping recovery observes its revision, migrates to the master, and retries idempotently", async () => {
+  const f = legacyMigrationFixture({ eventId: "annual-next-instance", masterEventId: undefined,
+    seriesId: undefined, activeInstanceId: undefined, activeEffectiveStart: undefined,
+    originalStart: "2026-12-31", mappingRevision: 15 });
+  const recovered = { ...f.raw, eventId: "annual-master", masterEventId: "annual-master",
+    seriesId: "annual-series", activeInstanceId: undefined, activeEffectiveStart: undefined,
+    projectCommentId: undefined, mappingRevision: undefined,
+    originalStart: "2026-12-31", updatedAt: "2026-12-15T18:39:00.000Z" };
+  f.onWrite(() => { throw new Error("connection dropped after provider write"); });
+  await assert.rejects(upsertProjectMappingComment(f.client, recovered, "project-home"), /connection dropped/);
+  const firstRead = parseMappingComment(f.records.get("legacy"));
+  assert.ok(firstRead && !("error" in firstRead));
+  assert.equal(firstRead.payload.eventId, "annual-master");
+  assert.equal(firstRead.payload.eventId === "annual-next-instance", false,
+    "the recovered mapping targets the master, never the occurrence");
+  assert.equal(firstRead.payload.seriesId, "annual-series");
+  assert.equal(firstRead.payload.masterEventId, "annual-master");
+  assert.equal(firstRead.payload.originalStart, "2026-12-31");
+  assert.equal(firstRead.payload.mappingRevision, 16);
+  assert.equal(f.records.size, 1, "recovery rewrites the existing comment without creating a duplicate");
+  f.onWrite(undefined);
+  const retried = await upsertProjectMappingComment(f.client, recovered, "project-home");
+  assert.equal(retried.eventId, "annual-master");
+  assert.equal(retried.seriesId, "annual-series");
+  assert.equal(retried.masterEventId, "annual-master");
+  assert.equal(retried.mappingRevision, 16);
+  assert.equal(f.writes, 1, "retry adopts the already written mapping without another comment write");
+});
+
+test("legacy recovery defers if its authoritative project-comment revision changes before rewrite", async () => {
+  const f = legacyMigrationFixture({ eventId: "annual-next-instance", masterEventId: undefined,
+    seriesId: undefined, activeInstanceId: undefined, activeEffectiveStart: undefined,
+    originalStart: "2026-12-31", mappingRevision: 15 });
+  const recovered = { ...f.raw, eventId: "annual-master", masterEventId: "annual-master",
+    seriesId: "annual-series", activeInstanceId: undefined, activeEffectiveStart: undefined,
+    projectCommentId: undefined, mappingRevision: undefined, originalStart: "2026-12-31" };
+  f.onInventory(n => {
+    if (n === 3) f.records.set("legacy", f.make("legacy", {
+      ...f.raw, eventId: "concurrent-event", mappingRevision: 16,
+    }));
+  });
+  await assert.rejects(upsertProjectMappingComment(f.client, recovered, "project-home"), MetadataMigrationDeferred);
+  assert.equal(f.writes, 0);
+});
+
 test("ordinary legacy update can retire an observed older duplicate but pure migration cannot",async()=>{
   const f=legacyMigrationFixture();
   f.records.set("older",f.make("older",{...f.raw,eventId:"old-event",mappingRevision:2}));
