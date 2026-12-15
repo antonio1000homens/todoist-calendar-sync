@@ -2424,6 +2424,29 @@ export class Synchronizer {
     const recurrenceMappings = providerMappings.map(mappingFromProjectMappingComment)
       .filter(mapping => mapping.seriesId && mapping.masterEventId);
     const masterIds = [...new Set(recurrenceMappings.map(mapping => mapping.masterEventId!))].sort();
+    let linkedTaskInventory: Map<string, CalendarEvent[]> | undefined;
+    const linkedCalendarEvents = async (taskId: string): Promise<CalendarEvent[]> => {
+      if (typeof calendar.listTaskLinkInventory !== "function") {
+        if (typeof calendar.listLinkedEventsByTodoistTaskId !== "function") return [];
+        return calendar.listLinkedEventsByTodoistTaskId(taskId);
+      }
+      if (!linkedTaskInventory) {
+        // One complete provider inventory serves all missing-link checks in
+        // this reconciliation. Per-task Calendar searches amplify load on
+        // projects with many recurring tasks and can observe mixed snapshots.
+        const inventory = await calendar.listTaskLinkInventory();
+        linkedTaskInventory = new Map();
+        for (const event of inventory) {
+          const shared = event.extendedProperties?.shared || {};
+          for (const id of new Set([shared.taskId, shared.syncTaskId].filter((value): value is string => Boolean(value)))) {
+            const events = linkedTaskInventory.get(id) || [];
+            events.push(event);
+            linkedTaskInventory.set(id, events);
+          }
+        }
+      }
+      return (linkedTaskInventory.get(taskId) || []).map(event => structuredClone(event));
+    };
     for (const masterEventId of masterIds) {
       let master: CalendarEvent;
       try { master = await calendar.getEvent(masterEventId); }
@@ -2589,7 +2612,7 @@ export class Synchronizer {
     if (typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
       const checked = new Set(masterIds);
       for (const mapping of recurrenceMappings) {
-        const linked = await calendar.listLinkedEventsByTodoistTaskId(mapping.taskId);
+        const linked = await linkedCalendarEvents(mapping.taskId);
         const linkedMasterIds = [...new Set(linked.filter(event => event.status !== "cancelled"
           && (event.extendedProperties?.shared?.taskId === mapping.taskId
             || event.extendedProperties?.shared?.syncTaskId === mapping.taskId))
@@ -2622,13 +2645,13 @@ export class Synchronizer {
     // by provider ID, never by title or date. The live Calendar master tells
     // us which normal provider path to run; the source/owner label is not
     // consulted or recreated.
-    if (typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
+    if (typeof calendar.listLinkedEventsByTodoistTaskId === "function" || typeof calendar.listTaskLinkInventory === "function") {
       const tasks = await todoist.listTasks(projectId);
       for (const task of tasks) {
-        if ((!task.due?.is_recurring && !task.due?.date && !task.due?.datetime)
+        if (!task.due?.is_recurring
           || task.is_deleted || task.is_completed || task.completed_at
           || profileForTodoistProject(task.project_id) !== profile || mappedTaskIds.has(task.id)) continue;
-        const linked = await calendar.listLinkedEventsByTodoistTaskId(task.id);
+        const linked = await linkedCalendarEvents(task.id);
         // The native recurrence pass must use the same proof as the ordinary
         // linked-event lookup, including cancelled aliases: never discard an
         // independent cancelled projection merely to make a live one unique.
@@ -4046,7 +4069,7 @@ export class Synchronizer {
       || master.status !== "confirmed" || !master.recurrence?.length || master.recurringEventId
       || !sameCalendarDeltaTaskEvidence(observedTask, task)
       || task.project_id !== profiles[profile].todoistProjectId
-      || (!task.due?.is_recurring && !task.due?.date && !task.due?.datetime)
+      || !task.due?.is_recurring
       || task.is_completed || task.completed_at || task.is_deleted)
       return decline("native_recovery_provider_changed");
     for (const other of (Object.keys(profiles) as Profile[]).filter(p => p !== profile)) {
@@ -4083,16 +4106,8 @@ export class Synchronizer {
     });
     const rule = zone && await verifiedCalendarOwnedRecurrence(master, instances, zone,
       calendar.listExplicitSeriesExceptions?.bind(calendar));
-    if (!rule || (task.due?.is_recurring
-      ? !matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, rule, zone!)
-      : !startsMatch(active, task)))
+    if (!rule || !matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, rule, zone!))
       return decline("native_recovery_rule_unverified");
-    if (!task.due?.is_recurring) {
-      // The exact due date, task ID and metadata still identify this active
-      // occurrence. Apply the ordinary conversion/readback path and persist
-      // the mapping only after the Todoist recurrence verifies.
-      return this.applyCalendarSeries(delivery, master, todoist);
-    }
     const claims = await this.providerMappingsForCalendarIdentity(profile, [master.id, active.id], todoist);
     const byTask = await this.providerMappingByTaskAnyProfile(task.id);
     const sameLegacy = (m: Mapping) => m.profile === profile && m.taskId === task.id
@@ -4560,13 +4575,32 @@ export class Synchronizer {
       }
       await verifyCalendarDeltaTaskUnchanged(todoist, task);
     }
-    const nextTask = task?.due?.is_recurring && calendarRecurrence
-      && matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, calendarRecurrence, calendarTimeZone)
-      ? await todoist.updateRecurringOccurrence(task, toTodoistTask(active))
-      : await todoist.upsertTask(
-        calendarOwnedRecurringTaskPayload(active, calendarRecurrence, calendarTimeZone), task?.id,
-        calendarReplaySourceIds(active, master.id),
-      );
+    const conversionPayload = calendarOwnedRecurringTaskPayload(active, calendarRecurrence, calendarTimeZone);
+    let writeResponse: TodoistTask;
+    try {
+      writeResponse = task?.due?.is_recurring && calendarRecurrence
+        && matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, calendarRecurrence, calendarTimeZone)
+        ? await todoist.updateRecurringOccurrence(task, toTodoistTask(active))
+        : await todoist.upsertTask(conversionPayload, task?.id, calendarReplaySourceIds(active, master.id));
+    } catch (error) {
+      await this.state.audit(delivery.profile, "calendar_recurrence_todoist_write_failed", {
+        seriesId, masterEventId: master.id, eventId: active.id, taskId: task?.id,
+        attemptedDueString: conversionPayload.due?.string,
+        providerStatus: Number((error as { status?: number }).status) || undefined,
+      });
+      throw error;
+    }
+    let nextTask: TodoistTask;
+    try { nextTask = await todoist.getTask(writeResponse.id); }
+    catch (error) {
+      await this.state.audit(delivery.profile, "calendar_recurrence_todoist_readback_unavailable", {
+        seriesId, masterEventId: master.id, eventId: active.id, taskId: writeResponse.id,
+        attemptedDueString: conversionPayload.due?.string,
+        providerStatus: Number((error as { status?: number }).status) || undefined,
+      });
+      throw new SafeProviderReplayError(`Todoist recurrence readback needs retry for ${writeResponse.id}`, { cause: error });
+    }
+    const responseReadback = calendarOwnedRecurringTaskReadback(writeResponse, active, calendarRecurrence, calendarTimeZone);
     const readback = calendarOwnedRecurringTaskReadback(nextTask, active, calendarRecurrence, calendarTimeZone);
     if (!readback.matches) {
       if (!task) {
@@ -4580,6 +4614,9 @@ export class Synchronizer {
       }
       await this.state.audit(delivery.profile, "calendar_recurrence_todoist_readback_mismatch", {
         seriesId, masterEventId: master.id, eventId: active.id, taskId: nextTask.id,
+        attemptedDueString: conversionPayload.due?.string,
+        taskIdPreserved: nextTask.id === task?.id,
+        writeResponse: responseReadback.observed,
         expected: readback.expected,
         observed: readback.observed,
       });
@@ -5524,20 +5561,27 @@ export class Synchronizer {
       }
     }
     if (!mapping && !pendingAnnualRecovery) {
-      // A failed Calendar-to-Todoist recurrence conversion can leave the
-      // exact linked task as a one-off. Resolve the master from its complete
-      // task-ID alias set and let ordinary Calendar-series reconciliation
-      // retry the conversion; never select one of the aliases by title/date.
-      if (lifecycle.action === "upsert" && !task.due?.is_recurring
-        && (task.due?.date || task.due?.datetime)
+      let linkedEvent = nativeDeleteAlias;
+      if (!linkedEvent && lifecycle.action === "upsert" && !task.due?.is_recurring
         && typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
         const aliases = await calendar.listLinkedEventsByTodoistTaskId(task.id);
-        if (aliases.some(event => event.recurringEventId
-          || event.recurrence?.length && event.status === "confirmed")) {
-          let linkedMaster: CalendarEvent | undefined;
+        const hasRecurringAlias = aliases.some(event => event.recurringEventId || event.recurrence?.length);
+        if (hasRecurringAlias) {
+          const liveRecurringAlias = aliases.some(event => event.status === "confirmed"
+            && (event.recurringEventId || event.recurrence?.length && !event.recurringEventId));
+          if (!liveRecurringAlias) return this.state.audit(delivery.profile, "calendar_recurrence_one_off_task_alias_preserved", {
+            taskId: task.id, reason: "cancelled_only_recurring_aliases",
+          });
           try {
-            linkedMaster = await resolveLiveRecurringCalendarAlias(task.id, aliases,
+            const master = await resolveLiveRecurringCalendarAlias(task.id, aliases,
               delivery.profile, id => calendar.getEvent(id));
+            if (!master) return this.state.audit(delivery.profile, "calendar_recurrence_one_off_task_alias_preserved", {
+              taskId: task.id, reason: "recurring_alias_not_live_or_exact",
+            });
+            return this.state.audit(delivery.profile, "calendar_recurrence_one_off_task_alias_preserved", {
+              taskId: task.id, masterEventId: master.id,
+              reason: "one_off_recurrence_intent_requires_calendar_edit_evidence",
+            });
           } catch (error) {
             if (!(error instanceof AmbiguousCalendarLinkError)) throw error;
             return this.state.audit(delivery.profile, "calendar_recurrence_provider_correlation_ambiguous", {
@@ -5545,15 +5589,13 @@ export class Synchronizer {
               reason: "one_off_task_exact_recurring_alias_conflict",
             });
           }
-          if (linkedMaster) {
-            await this.recoverUnmappedLinkedCalendarSeries(delivery.profile,
-              linkedMaster, task, calendar, todoist, delivery);
-            return;
-          }
         }
+        if (aliases.length > 1) throw new AmbiguousCalendarLinkError(task.id, aliases);
+        linkedEvent = aliases[0];
+      } else if (!linkedEvent) {
+        linkedEvent = await calendar.findByTodoistTaskId(task.id,
+          lifecycle.action === "upsert" && task.due?.is_recurring ? delivery.profile : undefined);
       }
-      const linkedEvent = nativeDeleteAlias || await calendar.findByTodoistTaskId(task.id,
-        lifecycle.action === "upsert" && task.due?.is_recurring ? delivery.profile : undefined);
       // A linked live series with no project comment belongs to the native
       // recurrence recovery path, never the ordinary one-off writer.
       if (lifecycle.action === "upsert" && task.due?.is_recurring

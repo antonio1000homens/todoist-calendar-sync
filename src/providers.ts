@@ -584,6 +584,11 @@ export class GoogleCalendar {
     } while (true);
   }
 
+  /** Complete one-snapshot event inventory for exact task-ID alias recovery. */
+  async listTaskLinkInventory(): Promise<CalendarEvent[]> {
+    return (await this.listDelta()).items;
+  }
+
   /**
    * Return every Calendar event tagged with an exact Todoist task ID, including
    * cancelled records and explicit recurrence overrides. This is OBSERVATION,
