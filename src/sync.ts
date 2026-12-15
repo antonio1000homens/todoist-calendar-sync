@@ -1671,7 +1671,7 @@ export class Synchronizer {
       reasons.push("recurrence_object_not_live");
     let recurrenceMatches = calendarRecurrenceMatchesTodoist(master, task);
     let finiteBoundaryMismatch = false;
-    if (!recurrenceMatches && expectedRule && task.due?.is_recurring
+    if (!recurrenceMatches && (expectedRule || finiteWeeklyCalendarRuleCandidate(master)) && task.due?.is_recurring
       && typeof calendar.listInstancesInWindow === "function") {
       // The task due may be the effective date of a moved Calendar exception,
       // while recurrence identity remains its historical originalStartTime.
@@ -2836,6 +2836,30 @@ export class Synchronizer {
           continue;
         }
         const changes = providerRecurrenceChanges(exactTask, master, exactMapping?.syncBaseline, exactMapping);
+        // A finite Calendar weekly rule carries an explicit terminal boundary.
+        // If the exact mapped Todoist task still has the same weekly cadence
+        // but no end condition, let the guarded common series writer mirror
+        // that boundary before due-advance recovery considers the old due.
+        const exactFiniteBoundaryPair = Boolean(finiteWeeklyCalendarRuleCandidate(master)
+          && exactMapping?.profile === profile && exactMapping.projectId === projectId
+          && exactMapping.calendarId === profiles[profile].calendarId
+          && exactMapping.taskId === exactTask.id && exactMapping.masterEventId === master.id
+          && exactMapping.seriesId && exactMapping.seriesId !== exactTask.id
+          && exactMapping.eventId === master.id && exactMapping.syncBaseline
+          && changes && !changes.todoistChanged && !changes.calendarChanged
+          && exactTask.due?.is_recurring && !/\b(?:ending|until)\b/i.test(exactTask.due.string || ""));
+        if (exactFiniteBoundaryPair) {
+          const delivery: Delivery = {
+            id: `snapshot-reconcile:${profile}:finite-weekly-boundary:${master.id}:${exactTask.id}:${receivedAt}`,
+            kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
+            body: JSON.stringify({ kind: "calendar", event: master }),
+          };
+          try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist)); }
+          catch (error) {
+            throw new ReconciliationItemError(error, { stage: "recurrence", taskId: exactTask.id, eventId: master.id });
+          }
+          continue;
+        }
         // Resolve a uniquely baselined moved exception before comparing a
         // native recurring due whose anchor may have advanced from the moved
         // effective date. The transient exception identity lets the due-only
@@ -4670,7 +4694,7 @@ export class Synchronizer {
         return "stale";
       }
     }
-    const outstanding = nativeRecurrence
+    const outstanding = nativeRecurrence || finiteWeekly
       ? selectMappedOutstandingOccurrence(instances, task, existing, master, delivery.profile) : undefined;
     if (outstanding) active = outstanding;
     if (active && await this.state.syncBlocked(delivery.profile, { eventId: active.id }, true)) {
@@ -4828,13 +4852,30 @@ export class Synchronizer {
         });
         return "blocked";
       }
-      const updated = await todoist.upsertTask(
-        calendarOwnedRecurringTaskPayload(active, calendarRecurrence!, calendarTimeZone), task.id,
-      );
+      const recurrencePayload = calendarOwnedRecurringTaskPayload(active, calendarRecurrence!, calendarTimeZone);
+      // A finite boundary-only repair must not advance the outstanding due.
+      // Keep its exact due fields while changing only the recurrence text.
+      const preserveDueProgress = finiteWeekly
+        && matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(priorTask, active, calendarRecurrence!, calendarTimeZone);
+      if (preserveDueProgress) {
+        const { date: _payloadDate, datetime: _payloadDatetime, timezone: _payloadTimezone, ...ruleDue } = recurrencePayload.due || {};
+        recurrencePayload.due = {
+          ...ruleDue,
+          ...(priorTask.due?.date ? { date: priorTask.due.date } : {}),
+          ...(priorTask.due?.datetime ? { datetime: priorTask.due.datetime } : {}),
+          ...(priorTask.due?.timezone ? { timezone: priorTask.due.timezone } : {}),
+        };
+      }
+      const dueProgress = (value: TodoistTask) => JSON.stringify({
+        date: value.due?.date, datetime: value.due?.datetime, timezone: value.due?.timezone,
+      });
+      const priorDueProgress = dueProgress(priorTask);
+      const updated = await todoist.upsertTask(recurrencePayload, task.id);
       await this.state.recordMutation(delivery.profile);
       providerChanged = true;
       if (updated.id !== task.id
-        || !calendarOwnedRecurringTaskReadback(updated, active, calendarRecurrence!, calendarTimeZone).matches) {
+        || !matchesCalendarOwnedRecurringRule(updated, calendarRecurrence!, calendarTimeZone)
+        || preserveDueProgress && dueProgress(updated) !== priorDueProgress) {
         await todoist.upsertTask(priorTask, priorTask.id);
         await this.state.recordMutation(delivery.profile);
         await this.state.audit(delivery.profile, "calendar_recurrence_rule_edit_readback_mismatch", {

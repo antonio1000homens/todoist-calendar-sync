@@ -666,7 +666,7 @@ test("Calendar-owned four-week rule accepts a moved historical occurrence and st
   assert.equal(clients.projectComments[0].content, commentBeforeReplay);
 });
 
-test("finite weekly end mismatch preserves the native Todoist recurrence and advancement", async () => {
+test("ordinary reconciliation adds a verified finite weekly end boundary in place", async () => {
   const taskId = "finite-weekly-unbounded-native-task";
   const makeInstance = date => ({ id: `finite-weekly-${date}`, status: "confirmed", recurringEventId: MASTER,
     iCalUID: SERIES, originalStartTime: { date }, start: { date }, end: { date: addDay(date) },
@@ -694,16 +694,21 @@ test("finite weekly end mismatch preserves the native Todoist recurrence and adv
   const tasks = new Map([[task.id, structuredClone(task)]]);
   const clients = fakeClients(state, instances, tasks, undefined, [master]);
   const sync = new Synchronizer(state, undefined, async () => clients);
-  const resolvedMapping = await sync.providerMappingByTask(PROFILE, taskId, clients.todoist);
-  assert.equal(await sync.verifyTodoistSeriesPair(PROFILE, taskId, MASTER, clients.calendar, clients.todoist, {
-    taskUpdatedAt: task.updated_at, masterUpdated: master.updated, mapping: resolvedMapping,
-  }), "unsupported");
-  assert.equal(clients.todoistUpserts.length, 0);
+  const result = await sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 1, JSON.stringify({ result, audits: state.audits }));
+  assert.equal(clients.todoistUpserts.length, 1);
+  assert.equal(clients.todoistUpserts[0].existingId, taskId);
   assert.equal(clients.todoistRecurringUpdates.length, 0);
   assert.equal(clients.calendarUpserts.length, 0);
   assert.equal(tasks.get(taskId).due.date, "2026-12-10");
-  assert.ok(state.audits.some(entry => entry.action === "todoist_recurrence_finite_boundary_not_mirrored"
-    && entry.detail.existingMirrorPreserved === true));
+  assert.equal(tasks.get(taskId).id, taskId);
+  assert.equal(tasks.get(taskId).due.is_recurring, true);
+  assert.match(tasks.get(taskId).due.string, /ending 17 Dec 2026/i);
+  assert.equal(state.audits.some(entry => entry.action === "todoist_recurrence_finite_boundary_not_mirrored"), false);
+  const second = await sync.reconcile(PROFILE);
+  assert.equal(second.converged, 1, JSON.stringify({ second, audits: state.audits }));
+  assert.equal(clients.todoistUpserts.length, 1, "second pass performs no Todoist write");
+  assert.equal(clients.calendarUpserts.length, 0);
 });
 
 test("Calendar recurrence echoes cannot overwrite metadata on a Todoist Phase B series", async () => {
