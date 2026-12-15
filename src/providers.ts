@@ -1962,6 +1962,14 @@ export function todoistTaskPayload(task: Omit<TodoistTask, "id">): Record<string
   if (task.due?.is_recurring && task.due.string) {
     payload.due_string = task.due.string;
     if (task.due.lang) payload.due_lang = task.due.lang;
+    // Keep the exact active occurrence alongside the rule. Parsing the rule
+    // alone can advance a past-start recurrence to its next future date.
+    if (task.due.datetime) {
+      payload.due_datetime = task.due.datetime;
+      payload.due_timezone = task.due.timezone || "Europe/London";
+    } else if (task.due.date) {
+      payload.due_date = task.due.date;
+    }
     return payload;
   }
   if (task.due?.datetime) {

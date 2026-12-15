@@ -18,6 +18,7 @@ function fixture(id, { accept = true, projectId = "inbox-project" } = {}) {
       return structuredClone(current);
     },
     async upsertTask(payload, taskId) {
+      assert.equal(payload.due.date, "2027-03-15");
       calls.push({ method: "upsertTask", id: taskId, dueString: payload.due.string });
       current = { ...current, due: accept ? { date: "2027-03-15", string: payload.due.string,
         is_recurring: true, timezone: "Europe/London" } : { date: "2027-03-15", is_recurring: false } };

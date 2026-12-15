@@ -53,7 +53,7 @@ async function writeAnnualRule(todoist, task, dueString) {
       content: task.content,
       description: task.description || "",
       project_id: task.project_id,
-      due: { string: dueString, is_recurring: true },
+      due: { date: EXPECTED_DATE, string: dueString, is_recurring: true },
     }, task.id);
     write = dueSummary(response);
   } catch (error) {
