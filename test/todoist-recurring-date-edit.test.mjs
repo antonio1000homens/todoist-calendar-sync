@@ -264,6 +264,50 @@ function delivery(task, oldTask, updateIntent = "item_updated") {
   };
 }
 
+test("a temporary due removal re-runs Calendar series reconciliation instead of cancelling its occurrence", async () => {
+  const before = { ...recurringTask("2026-09-14"), due: { date: "2026-09-14", is_recurring: false } };
+  const current = { ...before, updated_at: "2026-09-14T10:05:00Z", due: null };
+  const initialMapping = { ...mapping(), seriesId: MASTER_ID, calendarProgressVersion: 1 };
+  const { sync, state, deletes, events } = fixture({
+    calendarOrigin: true, initialMapping,
+  });
+  const reconciled = [];
+  sync.applyCalendarSeries = async (receivedDelivery, master, todoist) => {
+    reconciled.push({ profile: receivedDelivery.profile, masterId: master.id, todoist });
+    return "repaired";
+  };
+
+  await sync.process(delivery(current, before));
+
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].profile, PROFILE);
+  assert.equal(reconciled[0].masterId, MASTER_ID);
+  assert.deepEqual(deletes, [], "the due-removal echo must not cancel the exact mapped occurrence");
+  assert.equal(events.get("instance-14").status, "confirmed");
+  assert.equal(state.audits.at(-1).action, "calendar_native_due_removal_reconciled");
+  assert.equal(state.audits.at(-1).detail.outcome, "repaired");
+});
+
+test("a due-removal webhook is ignored after a fresh Todoist read confirms rollback restored the due", async () => {
+  const before = { ...recurringTask("2026-09-14"), due: { date: "2026-09-14", is_recurring: false } };
+  const transient = { ...before, updated_at: "2026-09-14T10:05:00Z", due: null };
+  const restored = { ...before, description: "Calendar edit", updated_at: "2026-09-14T10:06:00Z" };
+  const { sync, state, deletes } = fixture({
+    calendarOrigin: true,
+    initialMapping: { ...mapping(), seriesId: MASTER_ID, calendarProgressVersion: 1 },
+  });
+  const staleDelivery = delivery(transient, before);
+  currentTodoistTask = restored;
+  let reconciliationCalls = 0;
+  sync.applyCalendarSeries = async () => { reconciliationCalls += 1; return "repaired"; };
+
+  await sync.process(staleDelivery);
+
+  assert.equal(reconciliationCalls, 0);
+  assert.deepEqual(deletes, []);
+  assert.equal(state.audits.at(-1).action, "todoist_stale_due_removal_suppressed");
+});
+
 test("manual date edit reschedules only the mapped Todoist-owned Calendar occurrence", async () => {
   const oldTask = recurringTask("2026-09-14");
   const task = recurringTask("2026-09-16", "Water plants", "2026-09-14T10:05:00Z");
