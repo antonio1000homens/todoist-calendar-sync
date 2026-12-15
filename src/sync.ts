@@ -1028,7 +1028,8 @@ export class Synchronizer {
     return clients;
   }
 
-  private async purgeDeletedPair(input:{profile:Profile;taskId:string;eventIds:string[];seriesIds:string[]}):Promise<void> {
+  private async purgeDeletedPair(input:{profile:Profile;taskId:string;eventIds:string[];seriesIds:string[];
+    verifiedLegacyRecurrenceEventId?:string}):Promise<void> {
     if(await this.state.purgeDeletedPair?.(input)===false)
       throw new DeletionCleanupConflictError(input.taskId);
     for(const eventId of input.eventIds) invalidateScopedExactState(`event-mapping:${input.profile}:${eventId}`);
@@ -2538,16 +2539,16 @@ export class Synchronizer {
           && exactMapping.taskId === exactTask.id && exactMapping.masterEventId === master.id
           && exactMapping.seriesId && exactMapping.seriesId !== exactTask.id
           && exactMapping.syncBaseline && changes
-          && !changes.todoistChanged && !changes.calendarChanged
+          && !changes.todoistChanged
           && shared.taskId === exactTask.id
           && (!shared.syncTaskId || shared.syncTaskId === exactTask.id)
           && (!shared.syncProfile || shared.syncProfile === profile)
           && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId));
         if (verifiedCalendarOwnedOneOff) {
-          // A stable Calendar-series mapping plus an unchanged two-provider
-          // baseline proves this one-off predates the current reconciliation;
-          // a genuine newer Todoist recurrence removal changes the Todoist
-          // recurrence fingerprint and is deliberately routed below instead.
+          // A stable Calendar-series mapping and the field-level baseline
+          // prove the one-off recurrence is unchanged in Todoist. A later
+          // Todoist updated_at is not recurrence-edit evidence: failed
+          // Calendar writes can roll back the due after the master edit.
           const target = taskDateTime(exactTask) || exactTask.due?.date;
           const candidates = target ? (await listBoundedRecurrenceInstances(calendar, master.id, target))
             .filter(event => event.status === "confirmed" && event.recurringEventId === master.id
@@ -3529,15 +3530,38 @@ export class Synchronizer {
         }
         if (deletingMaster) {
           try {
+          // A webhook delta and a legacy recurrence row are not deletion
+          // proof. Re-read the exact master and task after the provider write;
+          // only then may the shared conditional cleanup retire its old
+          // event-keyed recurrence index.
+          const liveMaster = await calendar.getEvent(event.id);
+          const shared = liveMaster.extendedProperties?.shared;
+          if (liveMaster.id !== event.id || liveMaster.status !== "cancelled"
+            || liveMaster.recurringEventId || liveMaster.iCalUID !== existingRecurrence.seriesId
+            || !liveMaster.recurrence?.some(rule => rule.startsWith("RRULE:"))
+            || shared?.taskId && shared.taskId !== existingRecurrence.taskId
+            || shared?.syncTaskId && shared.syncTaskId !== existingRecurrence.taskId
+            || shared?.syncProfile && shared.syncProfile !== delivery.profile
+            || shared?.syncCalendarId && shared.syncCalendarId !== profiles[delivery.profile].calendarId) {
+            throw new SafeCalendarDeletionReplayError("Cancelled Calendar master identity did not verify before state cleanup");
+          }
           await todoist.deleteTask(existingRecurrence.taskId).catch((error: unknown) => {
             if (Number((error as { status?: number }).status) !== 404) throw error;
           });
+          try {
+            const remaining = await todoist.getTask(existingRecurrence.taskId);
+            if (remaining.id === existingRecurrence.taskId && !remaining.is_deleted) {
+              throw new SafeCalendarDeletionReplayError("Todoist task still exists after Calendar series deletion");
+            }
+          } catch (error) {
+            if (Number((error as { status?: number }).status) !== 404) throw error;
+          }
           const projectId = profiles[delivery.profile].todoistProjectId;
           await this.purgeDeletedPair({profile:delivery.profile,taskId:existingRecurrence.taskId,
             eventIds:[existingRecurrence.eventId,existingRecurrence.masterEventId,existingRecurrence.activeInstanceId,event.id]
               .filter((id):id is string=>Boolean(id)),
             seriesIds:[existingRecurrence.seriesId,existingRecurrence.masterEventId,series,event.iCalUID,event.recurringEventId]
-              .filter((id):id is string=>Boolean(id))});
+              .filter((id):id is string=>Boolean(id)), verifiedLegacyRecurrenceEventId:event.id});
           // Keep the provider correlation until state cleanup succeeds so an
           // interrupted purge can recover the complete identity on retry.
           await deleteExactTaskProjectMappingComments(todoist, await todoist.listProjectComments(projectId), {

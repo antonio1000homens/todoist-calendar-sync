@@ -760,6 +760,43 @@ test("ordinary reconciliation repairs a linked Calendar-owned legacy one-off onc
   assert.equal(clients.todoistUpserts.length, 1, "the verified second pass is a no-op");
 });
 
+test("Calendar rule edit recovers a Todoist rollback even when Todoist updated_at is later", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-rollback-order-task";
+  const baselineMaster = { id: MASTER, iCalUID: SERIES, etag: "ifttt-master-before", status: "confirmed",
+    summary: "IFTTT renewal reminder", description: "Review the subscription before renewal.",
+    updated: "2026-12-15T09:09:00Z", start: { date: "2026-03-15" }, end: { date: "2026-03-16" },
+    extendedProperties: { shared: { taskId } } };
+  const master = { ...baselineMaster, etag: "ifttt-master-after", updated: "2026-12-15T09:10:00Z",
+    recurrence: ["RRULE:FREQ=YEARLY;INTERVAL=1"] };
+  const active = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, etag: "ifttt-active-v1",
+    extendedProperties: { shared: { taskId } } };
+  const baselineTask = { id: taskId, content: master.summary, description: master.description,
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-03-15", is_recurring: false } };
+  // The provider write that rolled back the failed recurrence conversion is
+  // newer than the Calendar edit, but the recurrence field is still exactly
+  // at its shared baseline. Timestamp ordering must not misclassify it as a
+  // user's recurrence removal.
+  const task = { ...baselineTask, updated_at: "2026-12-15T09:11:00Z" };
+  const state = new FakeState({ profile: PROFILE, owner: "calendar", seriesId: SERIES,
+    masterEventId: MASTER, eventId: active.id, taskId, updatedAt: "2026-12-15T09:08:00Z",
+    syncBaseline: providerSyncBaseline(baselineTask, active, baselineMaster) });
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  const outcome = await sync.reconcile(PROFILE);
+
+  assert.equal(outcome.repaired, 1, JSON.stringify({ outcome, audits: state.audits }));
+  assert.equal(tasks.get(taskId).due.is_recurring, true);
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+  assert.equal(clients.todoistUpserts.length, 1);
+});
+
 test("a newer Todoist recurrence removal wins against the legacy Calendar baseline", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
   const taskId = "legacy-calendar-user-removal";
@@ -1529,6 +1566,7 @@ test("cancelled Calendar master still terminates a Calendar-owned recurrence", a
     summary: current.summary,
     status: "cancelled",
     recurrence: ["RRULE:FREQ=DAILY;COUNT=3"],
+    extendedProperties: { shared: { taskId: link.taskId } },
   };
   const clients = fakeClients(state, [current], tasks, cancelledMaster);
   const sync = new Synchronizer(state, undefined, async () => clients);
@@ -1550,7 +1588,32 @@ test("cancelled Calendar master still terminates a Calendar-owned recurrence", a
   assert.ok(purges[0].eventIds.includes(MASTER));
   assert.ok(!purges[0].eventIds.includes(current.id));
   assert.ok(purges[0].seriesIds.includes(SERIES));
+  assert.equal(purges[0].verifiedLegacyRecurrenceEventId, MASTER,
+    "the exact directly verified cancelled master authorizes legacy event-key cleanup");
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_master_deleted"), true);
+});
+
+test("cancelled master delta cannot clean recurrence state without a fresh cancelled-master read", async () => {
+  const current = instance("current", "2099-01-01", "2099-01-02");
+  const link = linkFor(current, "task-current");
+  const state = new FakeState(link);
+  let purgeCount = 0;
+  state.purgeDeletedPair = async () => { purgeCount++; return true; };
+  const task = { id: link.taskId, content: current.summary, description: "", due: { date: current.start.date } };
+  const tasks = new Map([[task.id, task]]);
+  const cancelledDelta = { id: MASTER, iCalUID: SERIES, summary: current.summary,
+    status: "cancelled", recurrence: ["RRULE:FREQ=DAILY;COUNT=3"],
+    extendedProperties: { shared: { taskId: link.taskId } } };
+  const clients = fakeClients(state, [current], tasks, cancelledDelta);
+  clients.events.set(MASTER, { ...cancelledDelta, status: "confirmed", etag: "live-master" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await assert.rejects(sync.process({ id: "stale-master-cancellation", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2099-01-01T12:00:00Z", headers: {}, body: "" }),
+  error => error.message.includes("SafeCalendarDeletionReplayError"));
+
+  assert.deepEqual(clients.todoistDeletes, []);
+  assert.equal(purgeCount, 0);
 });
 
 test("explicit deletion of the currently mapped Calendar-owned mirror still deletes the Calendar master", async () => {
