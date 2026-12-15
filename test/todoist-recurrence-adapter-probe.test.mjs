@@ -4,33 +4,28 @@ import { profiles } from "../dist/config.js";
 import { runTodoistRecurrenceAdapterProbe } from "../scripts/todoist-recurrence-adapter-probe.mjs";
 
 const MARKER = "Codex #510 Todoist REST adapter probe unit-test";
-const TARGET = "every year starting 15 Mar 2027";
-const PREVIOUS = "every 15 Mar starting 15 Mar 2027";
+const PHRASES = ["every 15 Mar starting 15 Mar 2027", "every year starting 15 Mar 2027"];
 
-function fixture({ rejectRules = false, rejectPreviousPhrase = true, projectId = "inbox-project" } = {}) {
-  const task = { id: "probe-task", project_id: projectId, content: MARKER, description: "Disposable probe fixture",
+function fixture(id, { accept = true, projectId = "inbox-project" } = {}) {
+  const task = { id, project_id: projectId, content: `${MARKER} ${id}`, description: "Disposable probe fixture",
     due: { date: "2027-03-15", string: "15 Mar 2027", is_recurring: false } };
   let current = structuredClone(task);
   const calls = [];
   const todoist = {
-    async getTask(id) {
-      assert.equal(id, task.id);
+    async getTask(taskId) {
+      assert.equal(taskId, id);
       if (!current) throw Object.assign(new Error("not found"), { status: 404 });
       return structuredClone(current);
     },
-    async upsertTask(payload, id) {
-      calls.push({ method: "upsertTask", id, dueString: payload.due.string });
-      if (rejectRules || (rejectPreviousPhrase && payload.due.string === PREVIOUS)) {
-        current = { ...current, due: { date: "2027-03-15", is_recurring: false } };
-      } else {
-        current = { ...current, due: { date: "2027-03-15", string: payload.due.string,
-          is_recurring: true, timezone: "Europe/London" } };
-      }
+    async upsertTask(payload, taskId) {
+      calls.push({ method: "upsertTask", id: taskId, dueString: payload.due.string });
+      current = { ...current, due: accept ? { date: "2027-03-15", string: payload.due.string,
+        is_recurring: true, timezone: "Europe/London" } : { date: "2027-03-15", is_recurring: false } };
       return structuredClone(current);
     },
     async request(path, init) {
       calls.push({ method: init.method, path });
-      assert.equal(path, "/tasks/probe-task");
+      assert.equal(path, `/tasks/${id}`);
       assert.equal(init.method, "DELETE");
       current = undefined;
     },
@@ -38,37 +33,53 @@ function fixture({ rejectRules = false, rejectPreviousPhrase = true, projectId =
   return { task, todoist, calls, get current() { return current; } };
 }
 
-test("annual REST adapter probe checks both exact phrases and removes its non-sync task", async () => {
-  const f = fixture();
-  const result = await runTodoistRecurrenceAdapterProbe({ todoist: f.todoist, taskId: f.task.id });
-
+test("annual REST adapter probe tests both phrases on isolated tasks and cleans them", async () => {
+  const a = fixture("probe-a");
+  const b = fixture("probe-b");
+  const todoist = {
+    getTask: async id => (id === a.task.id ? a.todoist : b.todoist).getTask(id),
+    upsertTask: async (payload, id) => (id === a.task.id ? a.todoist : b.todoist).upsertTask(payload, id),
+    request: async (path, init) => (path.includes(a.task.id) ? a.todoist : b.todoist).request(path, init),
+  };
+  const result = await runTodoistRecurrenceAdapterProbe({ todoist, taskIds: [a.task.id, b.task.id] });
   assert.equal(result.status, "passed");
-  assert.deepEqual(result.attempts.map(attempt => attempt.requestedDueString), [TARGET, PREVIOUS, TARGET]);
-  assert.deepEqual(result.attempts.map(attempt => attempt.accepted), [true, false, true]);
-  assert.equal(result.cleanup.verified, true);
-  assert.equal(f.current, undefined);
-  assert.deepEqual(f.calls.filter(call => call.method === "upsertTask").map(call => call.dueString), [TARGET, PREVIOUS, TARGET]);
+  assert.deepEqual(result.attempts.map(attempt => attempt.requestedDueString), PHRASES);
+  assert.deepEqual(result.attempts.map(attempt => attempt.accepted), [true, true]);
+  assert.deepEqual(result.cleanups.map(cleanup => cleanup.verified), [true, true]);
+  assert.equal(a.current, undefined);
+  assert.equal(b.current, undefined);
 });
 
-test("persistent annual conversion failure is reported and still cleans the exact disposable task", async () => {
-  const f = fixture({ rejectRules: true });
-  const result = await runTodoistRecurrenceAdapterProbe({ todoist: f.todoist, taskId: f.task.id });
-
+test("persistent annual conversion failures are reported and both exact tasks are cleaned", async () => {
+  const a = fixture("probe-a", { accept: false });
+  const b = fixture("probe-b", { accept: false });
+  const todoist = {
+    getTask: async id => (id === a.task.id ? a.todoist : b.todoist).getTask(id),
+    upsertTask: async (payload, id) => (id === a.task.id ? a.todoist : b.todoist).upsertTask(payload, id),
+    request: async (path, init) => (path.includes(a.task.id) ? a.todoist : b.todoist).request(path, init),
+  };
+  const result = await runTodoistRecurrenceAdapterProbe({ todoist, taskIds: [a.task.id, b.task.id] });
   assert.equal(result.status, "failed");
-  assert.equal(result.attempts.length, 3);
-  assert.deepEqual(result.attempts.map(attempt => attempt.accepted), [false, false, false]);
-  assert.equal(result.cleanup.verified, true);
-  assert.equal(f.current, undefined);
+  assert.deepEqual(result.attempts.map(attempt => attempt.accepted), [false, false]);
+  assert.deepEqual(result.cleanups.map(cleanup => cleanup.verified), [true, true]);
+  assert.equal(a.current, undefined);
+  assert.equal(b.current, undefined);
 });
 
-test("probe refuses a task in a configured sync project and leaves it untouched", async () => {
+test("probe refuses configured sync tasks without mutating them", async () => {
   const configuredProjectId = profiles.antonio.todoistProjectId;
-  const f = fixture({ projectId: configuredProjectId });
-  const result = await runTodoistRecurrenceAdapterProbe({ todoist: f.todoist, taskId: f.task.id });
-
+  const a = fixture("probe-a", { projectId: configuredProjectId });
+  const b = fixture("probe-b");
+  const todoist = {
+    getTask: async id => (id === a.task.id ? a.todoist : b.todoist).getTask(id),
+    upsertTask: async (payload, id) => (id === a.task.id ? a.todoist : b.todoist).upsertTask(payload, id),
+    request: async (path, init) => (path.includes(a.task.id) ? a.todoist : b.todoist).request(path, init),
+  };
+  const result = await runTodoistRecurrenceAdapterProbe({ todoist, taskIds: [a.task.id, b.task.id] });
   assert.equal(result.status, "failed");
-  assert.equal(result.attempts.length, 0);
-  assert.equal(result.cleanup.verified, false);
-  assert.equal(f.current.id, f.task.id);
-  assert.equal(f.calls.length, 0);
+  assert.equal(result.attempts.length, 1);
+  assert.deepEqual(result.cleanups.map(cleanup => cleanup.verified), [false, true]);
+  assert.equal(a.current.id, a.task.id);
+  assert.equal(b.current, undefined);
+  assert.equal(a.calls.length, 0);
 });

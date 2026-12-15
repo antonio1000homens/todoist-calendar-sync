@@ -5,8 +5,10 @@ import { profiles } from "../dist/config.js";
 
 const PROFILE_NAMES = ["antonio"];
 const TASK_MARKER = "Codex #510 Todoist REST adapter probe ";
-const TARGET_DUE = "every year starting 15 Mar 2027";
-const PREVIOUS_DUE = "every 15 Mar starting 15 Mar 2027";
+const PROBE_CASES = [
+  { requestedDueString: "every 15 Mar starting 15 Mar 2027" },
+  { requestedDueString: "every year starting 15 Mar 2027" },
+];
 const EXPECTED_DATE = "2027-03-15";
 
 function dueSummary(task) {
@@ -29,7 +31,7 @@ function isExpectedAnnualDue(task) {
     && typeof task.due.string === "string" && task.due.string.length > 0;
 }
 
-async function writeAnnualRule(todoist, task, dueString, expectedAccepted) {
+async function writeAnnualRule(todoist, task, dueString) {
   let write = null;
   let writeError = null;
   try {
@@ -57,7 +59,6 @@ async function writeAnnualRule(todoist, task, dueString, expectedAccepted) {
     freshReadback: dueSummary(readback),
     readbackError,
     accepted: isExpectedAnnualDue(readback),
-    expectedAccepted,
   };
 }
 
@@ -68,77 +69,85 @@ async function writeAnnualRule(todoist, task, dueString, expectedAccepted) {
  * private REST request primitive only after revalidating the unique probe
  * marker and exact project/task identity.
  */
-export async function runTodoistRecurrenceAdapterProbe({ todoist, taskId, profile = "antonio" }) {
+export async function runTodoistRecurrenceAdapterProbe({ todoist, taskIds, profile = "antonio" }) {
   if (!PROFILE_NAMES.includes(profile)) throw new Error("Probe profile must be antonio");
-  if (typeof taskId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(taskId))
-    throw new Error("Probe requires one exact Todoist task ID");
+  if (!Array.isArray(taskIds) || taskIds.length !== PROBE_CASES.length
+    || taskIds.some(id => typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id))
+    || new Set(taskIds).size !== taskIds.length)
+    throw new Error("Probe requires two distinct exact Todoist task IDs");
   const syncProjectIds = new Set(Object.values(profiles).map(config => config.todoistProjectId));
-  let task;
-  let cleanup = { attempted: false, verified: false };
   const attempts = [];
   const failures = [];
+  const cleanups = [];
 
-  try {
-    task = await todoist.getTask(taskId);
-    if (task.id !== taskId || !task.content?.startsWith(TASK_MARKER)
-      || !task.project_id || syncProjectIds.has(task.project_id)
-      || task.due?.is_recurring || task.is_completed || task.is_deleted
-      || (task.due?.date !== EXPECTED_DATE && task.due?.datetime?.slice(0, 10) !== EXPECTED_DATE)) {
-      throw new Error("Exact probe task failed marker, non-sync project, active one-off, or due-date validation");
-    }
-
-    for (const [dueString, expectedAccepted] of [[TARGET_DUE, true], [PREVIOUS_DUE, false], [TARGET_DUE, true]]) {
-      const attempt = await writeAnnualRule(todoist, task, dueString, expectedAccepted);
-      attempts.push(attempt);
-      if (attempt.accepted !== expectedAccepted) failures.push(`annual_rule_readback_unexpected:${dueString}`);
-    }
-  } catch (error) {
-    failures.push(error?.message || "probe_failed");
-  } finally {
-    if (task?.id === taskId) {
-      cleanup = { attempted: true, verified: false };
-      try {
-        const current = await todoist.getTask(taskId);
-        if (current.id !== taskId || current.content !== task.content || current.project_id !== task.project_id
-          || !current.content?.startsWith(TASK_MARKER) || syncProjectIds.has(current.project_id)) {
-          throw new Error("Probe task identity changed before cleanup");
-        }
-        if (typeof todoist.request !== "function") throw new Error("Exact probe cleanup REST method unavailable");
-        await todoist.request(`/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
-        try {
-          const remaining = await todoist.getTask(taskId);
-          if (remaining.id === taskId) throw new Error("Probe task still exists after cleanup");
-        } catch (error) {
-          if (statusOf(error) !== 404 && statusOf(error) !== 410) throw error;
-        }
-        cleanup.verified = true;
-      } catch (error) {
-        failures.push(`probe_cleanup_failed:${statusOf(error) || error?.name || "Error"}`);
+  for (let index = 0; index < taskIds.length; index += 1) {
+    const taskId = taskIds[index];
+    let task;
+    const cleanup = { attempted: false, verified: false };
+    try {
+      task = await todoist.getTask(taskId);
+      if (task.id !== taskId || !task.content?.startsWith(TASK_MARKER)
+        || !task.project_id || syncProjectIds.has(task.project_id)
+        || task.due?.is_recurring || task.is_completed || task.is_deleted
+        || (task.due?.date !== EXPECTED_DATE && task.due?.datetime?.slice(0, 10) !== EXPECTED_DATE)) {
+        throw new Error("Exact probe task failed marker, non-sync project, active one-off, or due-date validation");
       }
+
+      const attempt = await writeAnnualRule(todoist, task, PROBE_CASES[index].requestedDueString);
+      attempts.push(attempt);
+      if (!attempt.accepted) failures.push(`annual_rule_not_verified:${PROBE_CASES[index].requestedDueString}`);
+    } catch (error) {
+      failures.push(error?.message || "probe_failed");
+    } finally {
+      if (task?.id === taskId) {
+        cleanup.attempted = true;
+        try {
+          const current = await todoist.getTask(taskId);
+          if (current.id !== taskId || current.content !== task.content || current.project_id !== task.project_id
+            || !current.content?.startsWith(TASK_MARKER) || syncProjectIds.has(current.project_id)) {
+            throw new Error("Probe task identity changed before cleanup");
+          }
+          if (typeof todoist.request !== "function") throw new Error("Exact probe cleanup REST method unavailable");
+          await todoist.request(`/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
+          try {
+            const remaining = await todoist.getTask(taskId);
+            if (remaining.id === taskId) throw new Error("Probe task still exists after cleanup");
+          } catch (error) {
+            if (statusOf(error) !== 404 && statusOf(error) !== 410) throw error;
+          }
+          cleanup.verified = true;
+        } catch (error) {
+          failures.push(`probe_cleanup_failed:${statusOf(error) || error?.name || "Error"}`);
+        }
+      }
+      cleanups.push(cleanup);
     }
   }
 
   return {
-    status: failures.length === 0 && attempts.length === 3 && cleanup.verified ? "passed" : "failed",
+    status: failures.length === 0 && attempts.length === PROBE_CASES.length
+      && cleanups.length === PROBE_CASES.length && cleanups.every(item => item.verified) ? "passed" : "failed",
     profile,
     attempts,
-    cleanup,
+    cleanups,
+    cleanupVerified: cleanups.length === PROBE_CASES.length && cleanups.every(item => item.verified),
     failures,
   };
 }
 
 async function main() {
-  const taskId = process.env.TODOIST_ADAPTER_PROBE_TASK_ID;
+  const taskIds = (process.env.TODOIST_ADAPTER_PROBE_TASK_IDS || "").split(",").map(id => id.trim()).filter(Boolean);
   const profile = process.env.E2E_PROFILE || "antonio";
   const resultFile = process.env.TODOIST_ADAPTER_PROBE_RESULT_FILE || "todoist-adapter-probe-result.json";
   const { todoist } = await defaultProviderClientFactory(profile);
-  const result = await runTodoistRecurrenceAdapterProbe({ todoist, taskId, profile });
+  const result = await runTodoistRecurrenceAdapterProbe({ todoist, taskIds, profile });
   await writeFile(resultFile, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
   console.log(JSON.stringify({
     service: "todoist-recurrence-adapter-probe",
     status: result.status,
     attempts: result.attempts,
-    cleanup: result.cleanup,
+    cleanups: result.cleanups,
+    cleanupVerified: result.cleanupVerified,
     failures: result.failures,
   }));
   if (result.status !== "passed") process.exitCode = 1;
