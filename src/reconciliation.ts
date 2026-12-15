@@ -970,8 +970,7 @@ export class SnapshotReconciler {
   private async retireDeletedTodoistRecurrence(
     profile: Profile, mapping: Mapping, clients: ClientPair,
   ): Promise<ReconcileOutcome | undefined> {
-    if (mapping.seriesId !== mapping.taskId || mapping.masterEventId !== mapping.eventId
-      || mapping.calendarProgressVersion === 1) return undefined;
+    if (mapping.seriesId !== mapping.taskId || mapping.masterEventId !== mapping.eventId) return undefined;
     const task = await this.currentTask(clients.todoist, mapping.taskId);
     if (task) return undefined;
     const eventIds = [...new Set([mapping.eventId, mapping.masterEventId, mapping.activeInstanceId]
@@ -2352,8 +2351,7 @@ export class SnapshotReconciler {
       }
     }
     const todoistNativeSeries = mapping.seriesId === mapping.taskId
-      && mapping.masterEventId === mapping.eventId
-      && mapping.calendarProgressVersion !== 1;
+      && mapping.masterEventId === mapping.eventId;
     if (todoistNativeSeries) {
       const retired = await this.retireDeletedTodoistRecurrence(profile, mapping, clients);
       if (retired) return retired;

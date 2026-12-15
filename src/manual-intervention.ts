@@ -1428,11 +1428,11 @@ export class ManualInterventionService {
           protectedItems.decision.activeInstanceId].filter((id): id is string => Boolean(id)));
         const exactByTask = Boolean(byTask && byTask.taskId === sourceTaskId
           && byTask.masterEventId === protectedItems.decision.masterEventId
-          && byTask.activeInstanceId === protectedItems.decision.activeInstanceId
+          && (!protectedItems.decision.seriesId || byTask.seriesId === protectedItems.decision.seriesId)
           && approvedEventIds.has(byTask.eventId));
         const exactByEvent = Boolean(byEvent && byEvent.taskId === sourceTaskId
           && byEvent.masterEventId === protectedItems.decision.masterEventId
-          && byEvent.activeInstanceId === protectedItems.decision.activeInstanceId
+          && (!protectedItems.decision.seriesId || byEvent.seriesId === protectedItems.decision.seriesId)
           && approvedEventIds.has(byEvent.eventId));
         if (((byTask && !exactByTask) || (byEvent && !exactByEvent)) && !approvedCutover) {
           throw new ManualSyncBlockedError();
@@ -2680,7 +2680,6 @@ export class ManualInterventionService {
       || mapping.taskId !== decision.taskId || mapping.masterEventId !== decision.masterEventId
       || mapping.eventId !== decision.eventId && mapping.eventId !== decision.masterEventId
         && mapping.eventId !== decision.activeInstanceId
-      || mapping.activeInstanceId !== decision.activeInstanceId
       || mapping.seriesId !== decision.seriesId && mapping.seriesId !== decision.taskId)
       return this.markStale(decision, "The provider mapping changed after this review was created.", slackUserId);
 
@@ -2768,11 +2767,8 @@ export class ManualInterventionService {
     }
 
     const nextMapping: Mapping = {
-      ...mapping, eventId: mapping.eventId, masterEventId: master.id,
-      activeInstanceId: active.id,
-      originalStart: active.originalStartTime?.dateTime || active.originalStartTime?.date
-        || active.start?.dateTime || active.start?.date,
-      activeEffectiveStart: active.start?.dateTime || active.start?.date,
+      ...mapping, eventId: master.id, masterEventId: master.id,
+      syncedDue: active.start?.dateTime || active.start?.date,
       syncedTitle: normalizedText(verifiedActive.summary), syncedDescription: normalizedText(verifiedActive.description),
       syncBaseline: providerSyncBaseline(verifiedTask, verifiedActive, verifiedMaster),
       updatedAt: isoNow(),

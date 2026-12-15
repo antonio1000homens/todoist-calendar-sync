@@ -108,8 +108,9 @@ export function planPhaseBNativeFutureOnlyMove(
   if (mapping.todoistPhaseBVersion!==1 || mapping.profile!==e.sourceProfile
     || mapping.taskId!==task.id || mapping.seriesId!==task.id
     || mapping.seriesId!==task.id || mapping.masterEventId!==master.id
-    || mapping.eventId!==master.id || !mapping.activeInstanceId
-    || mapping.originalStart!==current || mapping.activeEffectiveStart!==current)
+    || mapping.eventId!==master.id
+    || (mapping.originalStart!==undefined && mapping.originalStart!==current)
+    || (mapping.activeEffectiveStart!==undefined && mapping.activeEffectiveStart!==current))
     return reject("source_mapping_not_native_owned");
   if (!master.id || !master.etag || master.status!=="confirmed"
     || master.recurringEventId || master.recurrence?.length!==1

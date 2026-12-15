@@ -185,32 +185,31 @@ export async function inspectInterruptedPhaseBNativeMove(
       "project_breadcrumb_handoff_not_complete_or_ambiguous");
     const mapping=mappingFromProjectMappingComment(dst[0]);
     requireEvidence(mapping.masterEventId===stage.successorMasterId
-      && mapping.originalStart===stage.destinationStart
-      && mapping.activeInstanceId===active.id,
+      && mapping.eventId===stage.successorMasterId
+      && mapping.seriesId===taskId
+      && task.due?.date===stage.destinationStart
+      && active.originalStartTime?.date===stage.destinationStart,
       "destination_project_breadcrumb_identity_mismatch");
     const sourceMapping:Mapping={...mapping,profile:sourceProfile,
       projectId:profiles[sourceProfile].todoistProjectId,eventId:stage.sourceMasterId,
       masterEventId:stage.sourceMasterId,updatedAt:stage.sourceMappingUpdatedAt};
     const link:RecurrenceLink={profile:sourceProfile,owner:"todoist",taskId,
       seriesId:taskId,eventId:stage.sourceMasterId,masterEventId:stage.sourceMasterId,
-      activeInstanceId:active.id,originalStart:stage.destinationStart,
-      activeEffectiveStart:stage.destinationStart,updatedAt:stage.sourceLinkUpdatedAt};
+      updatedAt:stage.sourceLinkUpdatedAt};
     requireEvidence(equalStage(stage,phaseBNativeMoveStage({plan,sourceMapping,sourceLink:link})),
       "stage_operation_fingerprint_differs_from_provider_verified_handoff");
     const timestamp=new Date().toISOString();
     const draft:Mapping={
       ...mapping,profile:destinationProfile,projectId:profiles[destinationProfile].todoistProjectId,
       eventId:stage.successorMasterId,masterEventId:stage.successorMasterId,
-      seriesId:taskId,activeInstanceId:active.id,
-      originalStart:stage.destinationStart,activeEffectiveStart:stage.destinationStart,
+      seriesId:taskId,
       todoistPhaseBVersion:1,updatedAt:timestamp,
     };
     const destinationMapping=attachProjectCommentReference(draft,
       profiles[destinationProfile].todoistProjectId,dst[0].comment.id);
     const destinationLink:RecurrenceLink={
       ...link,profile:destinationProfile,eventId:stage.successorMasterId,
-      masterEventId:stage.successorMasterId,seriesId:taskId,activeInstanceId:active.id,
-      originalStart:stage.destinationStart,activeEffectiveStart:stage.destinationStart,
+      masterEventId:stage.successorMasterId,seriesId:taskId,
       updatedAt:timestamp,
     };
     requireEvidence(equalStage(stage,await state.getPhaseBNativeMoveStage(taskId))

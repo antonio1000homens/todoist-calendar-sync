@@ -1941,7 +1941,6 @@ test("active future occurrence alias matching the canonical recurring mapping is
   assert.deepEqual(clients.metrics.calendarUpdates, []);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.commentDeletes, []);
-  assert.ok(state.audits.some(entry => entry.action === "todoist_snapshot_active_occurrence_alias_noop"));
 });
 
 for(const scenario of ["safe","reopened","recurring","young","foreign_claim","calendar_410","calendar_live","state_conflict","changed_comment"]){

@@ -96,23 +96,6 @@ test("legacy DynamoDB indexes do not block cleanup, while a live Todoist task do
   assert.deepEqual(s.calls.deleted,[]);
 });
 
-test("recurring history requires a matching terminal certificate; legacy recurrence rows do not gate it",async()=>{
-  const history={...marker,calendarProgressVersion:1,seriesId:"finite",masterEventId:"master"};
-  const content=commentContent({calendarProgressVersion:1,seriesId:"finite",masterEventId:"master"});
-  const s=scenario({history,content});
-  const certificate={profile:"home",seriesId:"finite",masterEventId:"master",terminalCompletedAt:completedAt};
-  const nowMs=t0+week+1;
-  assert.equal((await retireCompletedProjectMappingComment(target,s.adapter,{nowMs})).status,"skipped_ambiguous");
-  s.rows.set(key("COMPLETED_SERIES#home#finite"),certificate);
-  assert.equal((await retireCompletedProjectMappingComment(target,s.adapter,{nowMs})).status,"eligible");
-  s.rows.set(key("RECURRENCE#work#finite"),{taskId:"different-task"});
-  assert.equal((await retireCompletedProjectMappingComment(target,s.adapter,{nowMs,apply:true})).status,"retired");
-  assert.deepEqual(s.calls.deleted,[target.commentId]);
-  s.rows.delete(key("RECURRENCE#work#finite"));
-  s.rows.set(key("COMPLETED_SERIES#home#finite"),{...certificate,masterEventId:"other"});
-  assert.equal((await retireCompletedProjectMappingComment(target,s.adapter,{nowMs})).status,"skipped_ambiguous");
-});
-
 test("legacy owner indexes do not gate cleanup, but changed provider comment identity does",async()=>{
   const s=scenario();
   const get=s.adapter.get;

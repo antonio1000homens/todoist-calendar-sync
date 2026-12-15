@@ -140,7 +140,8 @@ test("verified new all-day quarterly item creates one native master and repeat w
   assert.equal(f.creates.length,1,"an advanced due date must keep the original Calendar master");
   assert.equal(f.upserts.length,0);
   assert.equal(f.state.mapping.masterEventId,f.creates[0].id);
-  assert.equal(f.state.mapping.activeInstanceId,"phase-b-instance-1");
+  assert.equal(f.state.mapping.activeInstanceId,undefined);
+  assert.equal(f.state.mapping.originalStart,undefined);
   assert.deepEqual(f.creates[0].recurrence,["RRULE:FREQ=MONTHLY;INTERVAL=3"]);
   task.due={...task.due,date:"2027-01-10"};
   task.updated_at="2026-11-09T11:59:00Z";
