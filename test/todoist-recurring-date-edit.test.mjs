@@ -185,6 +185,19 @@ function fixture({
       }
       return structuredClone(event);
     },
+    async ensureTaskCorrelation(eventId, taskId, _expectedTaskId, mapping, expectedEtag) {
+      const event = events.get(eventId);
+      if (expectedEtag && event?.etag !== expectedEtag) throw Object.assign(new Error("stale correlation"), { status: 412 });
+      const shared = { ...(event?.extendedProperties?.shared || {}), taskId,
+        syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
+        syncTaskId: taskId, syncEventId: eventId, syncSeriesId: mapping.seriesId,
+        syncMasterEventId: mapping.masterEventId, syncActiveInstanceId: mapping.activeInstanceId,
+        syncOriginalStart: mapping.originalStart, syncActiveEffectiveStart: mapping.activeEffectiveStart };
+      const updated = { ...event, etag: `${event.etag || "etag"}-correlation`,
+        extendedProperties: { ...event.extendedProperties, shared } };
+      events.set(eventId, updated);
+      return structuredClone(updated);
+    },
     async findByTodoistTaskId(taskId) {
       return taskId === TASK_ID ? structuredClone(events.get(MASTER_ID)) : undefined;
     },
