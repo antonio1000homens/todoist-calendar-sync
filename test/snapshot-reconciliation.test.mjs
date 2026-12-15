@@ -1650,6 +1650,44 @@ test("verified deletion cleanup reports stored identity and transaction conflict
   }
 });
 
+test("cancelled recurring master cleanup retries exactly and never resurrects its deleted relationship",async()=>{
+  const m={...mapping(),seriesId:"task-1",masterEventId:"event-1",
+    projectCommentId:"recurrence-comment",mappingRevision:4};
+  const projectComment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
+  const state=new FakeState(m);
+  const store=new FakeStore(m,baseline(task(),event()));
+  const calendarEvents=new Map([
+    ["event-1",event({status:"cancelled",etag:"master-v1"})],
+  ]);
+  const clients=fakeClients({listedTasks:[],taskById:new Map(),calendarEvents,projectComment});
+  const cleanups=[];
+  state.purgeDeletedPairWithOutcome=async input=>{
+    cleanups.push(input);
+    assert.deepEqual(input,{profile:"home",taskId:"task-1",eventIds:["event-1","event-1"],
+      seriesIds:["task-1","event-1"],verifiedLegacyRecurrenceEventId:"event-1",
+      verifiedLegacyRecurrenceEventIds:["event-1"]},JSON.stringify(input));
+    return cleanups.length===1
+      ? {ok:false,deletedCount:0,outcome:"transaction_conflict"}
+      : {ok:true,deletedCount:1,outcome:"deleted"};
+  };
+
+  const reconciler=makeReconciler({state,store,clients});
+  const first=await reconciler.reconcile("home");
+  assert.equal(first.counts.blocked,1);
+  assert.deepEqual(clients.metrics.commentDeletes,[]);
+  assert.equal(store.baselines.size,1);
+  assert.equal(state.mapping?.taskId,"task-1");
+  const retried=await reconciler.reconcile("home");
+  assert.equal(retried.counts.deleted_retired,1);
+  assert.equal(cleanups.length,2);
+  assert.deepEqual(clients.metrics.commentDeletes,[m.projectCommentId]);
+  assert.equal(store.baselines.size,0);
+  assert.deepEqual(clients.metrics.todoistUpdates,[]);
+  assert.deepEqual(clients.metrics.todoistDeletes,[]);
+  assert.deepEqual(clients.metrics.calendarUpdates,[]);
+  assert.deepEqual(clients.metrics.calendarDeletes,[]);
+});
+
 test("a completed task without an exact Calendar pair is deferred before deletion cleanup", async () => {
   const m = mapping();
   const completed = task({ is_completed: true });

@@ -546,12 +546,15 @@ export class SnapshotReconciler {
     if (process.env.NODE_ENV === "test") await this.store?.deleteBaseline(profile, taskId);
   }
 
-  private async purgeVerifiedDeletion(profile: Profile, mapping: Mapping, allowLegacyRecurrence = true): Promise<void> {
+  private async purgeVerifiedDeletion(profile: Profile, mapping: Mapping, allowLegacyRecurrence = true,
+    verifiedLegacyRecurrenceEventIds?: string[]): Promise<void> {
     const eventIds = [mapping.eventId, mapping.masterEventId, mapping.activeInstanceId].filter((id): id is string => Boolean(id));
     const result = await this.state.purgeDeletedPairWithOutcome?.({
       profile, taskId: mapping.taskId, eventIds,
       seriesIds: [mapping.seriesId, mapping.masterEventId].filter((id): id is string => Boolean(id)),
       verifiedLegacyRecurrenceEventId: allowLegacyRecurrence ? mapping.eventId : undefined,
+      ...(allowLegacyRecurrence && verifiedLegacyRecurrenceEventIds
+        ? { verifiedLegacyRecurrenceEventIds } : {}),
     });
     if (result?.ok === false) throw new VerifiedDeletionCleanupError(result.outcome);
   }
@@ -990,7 +993,7 @@ export class SnapshotReconciler {
     // Keep only the short-lived concurrency barrier around destructive
     // retirement.
     if (await this.state.syncBlocked(profile, { taskId: mapping.taskId, eventId: mapping.masterEventId })) return undefined;
-    await this.purgeVerifiedDeletion(profile, mapping);
+    await this.purgeVerifiedDeletion(profile, mapping, true, eventIds);
     await deleteMappingComments(clients.todoist, mapping);
     await this.deleteReconciliationBaseline(profile, mapping.taskId);
     await this.state.audit(profile, "todoist_snapshot_reconcile_verified_deletion_retired", {
