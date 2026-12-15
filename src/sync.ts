@@ -2179,6 +2179,11 @@ export class Synchronizer {
         taskId: mapping.taskId, masterEventId: mapping.masterEventId,
       });
     }
+    if (mapping.syncBaseline && occurrenceTimingWinner(mapping, current, task) === "todoist") {
+      return this.state.audit(delivery.profile, "calendar_recurrence_active_todoist_due_preserved", {
+        taskId: task.id, eventId: current.id, masterEventId: master.id,
+      });
+    }
     const timeZone = await this.verifiedCalendarRecurrenceTimeZone(delivery.profile, calendar, todoist, master, {
       seriesId: mapping.seriesId, masterEventId: master.id, taskId: task.id,
     });
