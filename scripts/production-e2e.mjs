@@ -1477,6 +1477,35 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       calendarUnchanged: true,
     });
 
+    await todoist.reopenTask(recurringTaskId);
+    const reopenedRecurringTask = await poll(
+      `${profile} uncompleting the latest Todoist recurrence restores that occurrence locally`, timeoutMs,
+      () => todoist.getTask(recurringTaskId),
+      task => task.id === recurringTaskId && task.due?.is_recurring
+        && !task.is_completed && !task.completed_at
+        && timestampsMatch(task.due?.datetime || task.due?.date || "", secondCompletionDue),
+    );
+    const [reopenedMaster, reopenedInstances, reopenedMapping, reopenedComment] = await Promise.all([
+      calendar.getEvent(recurringEventId),
+      calendar.listInstancesInWindow(recurringEventId,
+        new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+        new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString()),
+      providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+      providerMappingComment(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+    ]);
+    if (calendarSchedule(reopenedMaster, reopenedInstances)
+        !== calendarSchedule(completionMasterBefore, completionInstancesBefore)
+      || JSON.stringify(reopenedMaster.extendedProperties?.shared || {}) !== JSON.stringify(completionSharedBefore)
+      || JSON.stringify(reopenedMapping) !== JSON.stringify(completionMappingBefore)
+      || JSON.stringify(reopenedComment?.content) !== JSON.stringify(completionCommentBefore?.content)) {
+      throw new Error("Todoist uncompletion changed Calendar schedule or provider correlation");
+    }
+    log("todoist_native_uncompletion_local_verified", {
+      profile, taskIdPreserved: reopenedRecurringTask.id === recurringTaskId,
+      dueRestored: timestampsMatch(reopenedRecurringTask.due?.datetime || reopenedRecurringTask.due?.date || "", secondCompletionDue),
+      calendarUnchanged: true,
+    });
+
     await safeDeleteCalendar(calendar, recurringEventId);
     await poll(
       `${profile} deleting a Calendar recurring master deletes its exact Todoist task and mapping`, timeoutMs,
