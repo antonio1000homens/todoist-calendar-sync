@@ -28,7 +28,7 @@ import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFingerprint } from "./cancelled-mapping-recovery-policy.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { admitNewTodoistPhaseBNative, verifyInitialPhaseBCalendarWrite } from "./todoist-phase-b-native-admission.js";
-import { SafeCalendarDeletionReplayError, SafeProviderReplayError } from "./safe-provider-replay.js";
+import { isSafeProviderReplay, SafeCalendarDeletionReplayError, SafeProviderReplayError } from "./safe-provider-replay.js";
 import { planFutureSeriesSplit, sameSafeFutureRecurrenceRule } from "./recurrence-split.js";
 import { calendarPhaseCCandidate, matchesCalendarPhaseCTask } from "./calendar-todoist-phase-c.js";
 import {
@@ -2189,6 +2189,7 @@ export class Synchronizer {
     mapping: Mapping,
     calendar: GoogleCalendar,
     todoist: Todoist,
+    observationRetry = 0,
   ): Promise<void> {
     if (!mapping.masterEventId || !mapping.seriesId) {
       return this.state.audit(delivery.profile, "calendar_recurrence_instance_identity_unverified", {
@@ -2381,7 +2382,45 @@ export class Synchronizer {
       ...(eventEffectiveStart(current) ? { syncedDue: eventEffectiveStart(current) } : {}),
       updatedAt: new Date().toISOString(),
     };
-    await this.persistProviderMapping(nextMapping, todoist, undefined, undefined, current);
+    try {
+      await this.persistProviderMapping(nextMapping, todoist, undefined, undefined, current);
+    } catch (error) {
+      const supersededOccurrence = error instanceof Error && isSafeProviderReplay(error)
+        && error.message === "Observed Calendar occurrence changed before mapping baseline write";
+      if (supersededOccurrence && observationRetry === 0) {
+        const [freshMaster, freshTask, freshOccurrence] = await Promise.all([
+          calendar.getEvent(master.id), todoist.getTask(task.id), calendar.getEvent(current.id),
+        ]);
+        const shared = freshMaster.extendedProperties?.shared || {};
+        const taskLinks = [...new Set([shared.taskId, shared.syncTaskId].filter((id): id is string => Boolean(id)))];
+        const stableMaster = freshMaster.id === master.id && freshMaster.status === "confirmed"
+          && !freshMaster.recurringEventId
+          && JSON.stringify(freshMaster.recurrence) === JSON.stringify(master.recurrence)
+          && JSON.stringify(freshMaster.start) === JSON.stringify(master.start)
+          && (!master.iCalUID || !freshMaster.iCalUID || freshMaster.iCalUID === master.iCalUID)
+          && taskLinks.length <= 1 && taskLinks.every(id => id === task.id)
+          && (!shared.syncProfile || shared.syncProfile === delivery.profile)
+          && (!shared.syncCalendarId || shared.syncCalendarId === profiles[delivery.profile].calendarId)
+          && (!shared.syncMasterEventId || shared.syncMasterEventId === master.id);
+        const stableOccurrence = freshOccurrence.id === current.id && freshOccurrence.status === "confirmed"
+          && freshOccurrence.recurringEventId === master.id
+          && sameOccurrenceStart(recurrenceOriginalStart(freshOccurrence), originalStart);
+        const liveTask = freshTask.id === task.id
+          && freshTask.project_id === profiles[delivery.profile].todoistProjectId
+          && !freshTask.is_deleted && !freshTask.is_completed && !freshTask.completed_at;
+        if (stableMaster && stableOccurrence && liveTask) {
+          await this.state.audit(delivery.profile, "calendar_recurrence_superseded_occurrence_replanned", {
+            taskId: task.id, masterEventId: master.id, eventId: current.id,
+          });
+          return this.applyCalendarOwnedInstanceChange(delivery, freshOccurrence, mapping, calendar, todoist, 1);
+        }
+        await this.state.audit(delivery.profile, "calendar_recurrence_superseded_occurrence_replan_blocked", {
+          taskId: task.id, masterEventId: master.id, eventId: current.id,
+          stableMaster, stableOccurrence, liveTask,
+        });
+      }
+      throw error;
+    }
     return this.state.audit(delivery.profile, currentStateMatches && metadataMatches
       ? "calendar_recurrence_active_instance_noop" : "calendar_recurrence_active_exception_applied", {
       taskId: task.id, eventId: current.id, masterEventId: master.id,

@@ -6,6 +6,7 @@ import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
 import { StateRepository } from "../dist/repository.js";
+import { SyncControls } from "../dist/review-store.js";
 import { requestReconciliation } from "../dist/queue.js";
 import {
   uniqueProjectEventMapping,
@@ -55,7 +56,8 @@ function parseArgs(argv) {
   const cleanupRaw = values.get("cleanup") || process.env.E2E_CLEANUP || "true";
   const cleanup = !["false", "0", "no"].includes(String(cleanupRaw).toLowerCase());
   if (!cleanup) throw new Error("Production acceptance must clean up every disposable fixture");
-  return { profiles: [profile], timeoutMs: timeoutSeconds * 1000, cleanup };
+  const correlationRecoveryOnly = values.get("correlation-recovery-only") === "true";
+  return { profiles: [profile], timeoutMs: timeoutSeconds * 1000, cleanup, correlationRecoveryOnly };
 }
 
 function log(event, detail = {}) {
@@ -180,6 +182,147 @@ async function providerMappingByTask(todoist, projectId, taskId) {
   const comments = await todoist.listProjectComments(projectId, true);
   const index = buildProjectMappingIndex(comments);
   return uniqueProjectTaskMapping(index, projectId, taskId)?.payload;
+}
+
+async function correlationRecoveryDiagnostics({ profile, config, calendar, todoist, taskId, eventId, latestDescription }) {
+  const state = new StateRepository();
+  const controls = new SyncControls();
+  const [event, task, mapping, todoistControl, calendarControl, blocked, excluded, reconciliation] = await Promise.all([
+    calendar.getEvent(eventId), todoist.getTask(taskId),
+    providerMapping(todoist, config.todoistProjectId, eventId, taskId),
+    controls.control({ profile, side: "todoist", id: taskId }),
+    controls.control({ profile, side: "calendar", id: eventId }),
+    state.syncBlocked(profile, { taskId, eventId }),
+    state.explicitlyExcluded(profile, { taskId, eventId }),
+    state.getReconciliationState(profile),
+  ]);
+  const shared = event.extendedProperties?.shared || {};
+  const same = (actual, expected) => actual === expected;
+  return {
+    taskId, eventId,
+    task: { exactId: same(task.id, taskId), exactProject: same(task.project_id, config.todoistProjectId),
+      recurring: Boolean(task.due?.is_recurring), latestDescription: task.description === latestDescription,
+      updatedAtPresent: Boolean(task.updated_at) },
+    mapping: { present: Boolean(mapping), exactTask: same(mapping?.taskId, taskId),
+      exactEvent: same(mapping?.eventId, eventId), exactMaster: same(mapping?.masterEventId, eventId),
+      exactSeries: same(mapping?.seriesId, taskId), exactProfile: same(mapping?.profile, profile),
+      exactProject: same(mapping?.projectId, config.todoistProjectId),
+      revisionPresent: Number.isInteger(mapping?.mappingRevision), baselinePresent: Boolean(mapping?.syncBaseline) },
+    calendar: { exactId: same(event.id, eventId), confirmed: event.status === "confirmed",
+      master: !event.recurringEventId, recurrencePresent: Boolean(event.recurrence?.length), etagPresent: Boolean(event.etag),
+      taskIdPresent: shared.taskId !== undefined, taskIdMatches: same(shared.taskId, taskId),
+      syncTaskIdPresent: shared.syncTaskId !== undefined, syncTaskIdMatches: same(shared.syncTaskId, taskId),
+      seriesIdMatches: same(shared.syncSeriesId, taskId), masterIdMatches: same(shared.syncMasterEventId, eventId),
+      profileMatches: same(shared.syncProfile, profile), calendarMatches: same(shared.syncCalendarId, config.calendarId),
+      conflictingTaskId: shared.taskId !== undefined && shared.taskId !== taskId,
+      conflictingSyncTaskId: shared.syncTaskId !== undefined && shared.syncTaskId !== taskId },
+    controls: { blocked, explicitlyExcluded: excluded,
+      todoistExcluded: todoistControl?.excluded === true, todoistRepairActive: Boolean(todoistControl?.activeRepair),
+      todoistRefreshPending: todoistControl?.pendingRefresh === true,
+      calendarExcluded: calendarControl?.excluded === true, calendarRepairActive: Boolean(calendarControl?.activeRepair),
+      calendarRefreshPending: calendarControl?.pendingRefresh === true },
+    reconciliation: { present: Boolean(reconciliation), status: reconciliation?.status || "absent",
+      pending: Boolean(reconciliation?.pending), generationPresent: Boolean(reconciliation?.generation) },
+  };
+}
+
+async function runCorrelationRecoveryOnly(profile, { timeoutMs, runTag }) {
+  const config = profiles[profile];
+  const calendar = new GoogleCalendar(await googleCredentials(profile), config.calendarId);
+  const todoist = new Todoist(await todoistToken(profile));
+  const [project, calendarAccess, calendarTimeZone] = await Promise.all([
+    todoist.getProject(config.todoistProjectId), calendar.listCalendarListForErasureAudit(), calendar.getTimeZone(),
+  ]);
+  const writable = calendarAccess.filter(entry => entry.configured && entry.id === config.calendarId
+    && ["owner", "writer", "writerWithoutPrivateAccess"].includes(entry.accessRole));
+  if (project.name.trim().toLowerCase() !== "antonio1000homens" || writable.length !== 1) {
+    throw new Error("Configured antonio acceptance project or calendar is not writable");
+  }
+  const token = `${runTag}-${profile}-${randomUUID().slice(0, 8)}`;
+  const title = `[E2E ${token}] exact correlation recovery`;
+  const latestDescription = `Disposable correlation recovery fixture ${token}; latest edit.`;
+  const recoveryDescription = `Disposable correlation recovery fixture ${token}; first edit.`;
+  let taskId;
+  let eventId;
+  let failure;
+  try {
+    const task = await todoist.upsertTask({
+      content: title, description: `Disposable correlation recovery fixture ${token}.`,
+      project_id: config.todoistProjectId, due: { string: "every week", is_recurring: true },
+    });
+    taskId = task.id;
+    if (!taskId || !task.due?.is_recurring) throw new Error("Todoist did not create a native weekly fixture");
+    const master = await poll(`${profile} correlation diagnostic Calendar master`, timeoutMs,
+      () => calendar.findByTodoistTaskId(taskId), candidate => Boolean(candidate?.recurrence?.length));
+    eventId = master.id;
+    await poll(`${profile} correlation diagnostic provider mapping`, timeoutMs,
+      async () => ({ event: await calendar.getEvent(eventId), mapping: await providerMapping(todoist,
+        config.todoistProjectId, eventId, taskId) }),
+      ({ event, mapping }) => event.extendedProperties?.shared?.taskId === taskId
+        && event.extendedProperties?.shared?.todoistPhaseBVersion === "1"
+        && mapping?.taskId === taskId && mapping.masterEventId === eventId && mapping.seriesId === taskId);
+
+    const before = await calendar.getEvent(eventId);
+    const shared = before.extendedProperties?.shared || {};
+    const lostKeys = Object.keys(shared).filter(key => key === "taskId" || key.startsWith("sync"));
+    if (!lostKeys.includes("taskId") || !lostKeys.includes("syncTaskId")) {
+      throw new Error("Disposable Phase B fixture did not expose the expected Calendar identity keys");
+    }
+    await calendar.updateSharedEventPropertiesIfUnchanged(eventId, before.etag,
+      Object.fromEntries(lostKeys.map(key => [key, null])));
+    const current = await todoist.getTask(taskId);
+    await todoist.upsertTask({ ...current, description: recoveryDescription }, taskId);
+    await todoist.upsertTask({ ...current, description: latestDescription }, taskId);
+
+    const converged = async () => {
+      const [event, currentTask, mapping] = await Promise.all([
+        calendar.getEvent(eventId), todoist.getTask(taskId),
+        providerMapping(todoist, config.todoistProjectId, eventId, taskId),
+      ]);
+      return event.extendedProperties?.shared?.taskId === taskId
+        && event.extendedProperties?.shared?.syncTaskId === taskId
+        && currentTask.id === taskId && currentTask.description === latestDescription
+        && mapping?.taskId === taskId && mapping.masterEventId === eventId;
+    };
+    try {
+      await poll(`${profile} correlation diagnostic Todoist webhook recovery`, timeoutMs,
+        async () => ({ event: await calendar.getEvent(eventId), task: await todoist.getTask(taskId) }),
+        converged);
+      log("correlation_recovery_diagnostic_passed", { profile, taskId, eventId,
+        route: "todoist_delivery", latestStateWon: true });
+    } catch (error) {
+      if (!(error instanceof AcceptanceTimeoutError)) throw error;
+      let diagnostics;
+      try {
+        diagnostics = await correlationRecoveryDiagnostics({ profile, config, calendar, todoist,
+          taskId, eventId, latestDescription });
+      } catch { diagnostics = { readbackAvailable: false }; }
+      log("correlation_recovery_timeout_diagnostics", diagnostics);
+      await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-correlation-recovery-diagnostic");
+      await poll(`${profile} correlation diagnostic scheduled reconciliation recovery`, timeoutMs,
+        async () => ({ event: await calendar.getEvent(eventId), task: await todoist.getTask(taskId) }), converged);
+      log("correlation_recovery_diagnostic_passed", { profile, taskId, eventId,
+        route: "scheduled_reconciliation", latestStateWon: true });
+    }
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    if (taskId) await safeDeleteTodoist(todoist, taskId);
+    if (eventId) await safeDeleteCalendar(calendar, eventId);
+    if (eventId && taskId) {
+      const mappingComment = await providerMappingComment(todoist, config.todoistProjectId, eventId, taskId);
+      if (mappingComment?.id) await todoist.deleteComment(mappingComment.id);
+    }
+    if (taskId || eventId) {
+      const remaining = await poll(`${profile} correlation diagnostic fixture cleanup`, Math.min(timeoutMs, 30_000),
+        () => fixtureStillPresent(calendar, todoist, config.todoistProjectId, eventId, taskId), present => !present);
+      if (remaining) throw new Error("Disposable correlation diagnostic fixture cleanup failed");
+      log("correlation_recovery_diagnostic_cleanup_verified", { profile, taskRemoved: Boolean(taskId), eventRemoved: Boolean(eventId) });
+    }
+    if (failure) log("correlation_recovery_diagnostic_finished_failed", { profile, error: safeFailure(failure) });
+  }
+  return { profile, token, cleanup: true, status: "passed", scope: "correlation_recovery_only" };
 }
 
 async function fixtureStillPresent(calendar, todoist, projectId, eventId, taskId) {
@@ -1934,11 +2077,14 @@ async function main() {
   const resultFile = process.env.E2E_RESULT_FILE || "e2e-result.json";
   const results = [];
   const initialDlqDepth = await queueDepth(sqs, process.env.SYNC_DLQ_URL);
-  log("run_started", { profiles: options.profiles, cleanup: options.cleanup, initialDlqDepth });
+  log("run_started", { profiles: options.profiles, cleanup: options.cleanup,
+    correlationRecoveryOnly: options.correlationRecoveryOnly, initialDlqDepth });
 
   try {
     for (const profile of options.profiles) {
-      results.push(await runProfile(profile, { ...options, runTag }));
+      results.push(options.correlationRecoveryOnly
+        ? await runCorrelationRecoveryOnly(profile, { ...options, runTag })
+        : await runProfile(profile, { ...options, runTag }));
     }
     await sleep(2000);
     const finalDlqDepth = await queueDepth(sqs, process.env.SYNC_DLQ_URL);

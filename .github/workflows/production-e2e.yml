@@ -26,6 +26,11 @@ on:
         required: false
         default: ''
         type: string
+      correlation_recovery_only:
+        description: Run only the disposable Todoist-to-Calendar correlation recovery diagnostic and targeted cleanup
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
   id-token: write
@@ -144,8 +149,16 @@ jobs:
           TODOIST_ADAPTER_PROBE_RESULT_FILE: todoist-adapter-probe-result.json
         run: node scripts/todoist-recurrence-adapter-probe.mjs
 
+      - name: Run targeted correlation recovery diagnostic
+        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only == true }}
+        env:
+          E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
+          E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
+          E2E_CLEANUP: 'true'
+        run: node scripts/production-e2e.mjs --correlation-recovery-only
+
       - name: Run full provider journey
-        if: ${{ inputs.adapter_probe_task_ids == '' }}
+        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -153,7 +166,7 @@ jobs:
         run: node scripts/production-e2e.mjs
 
       - name: Verify two consecutive clean reconciliations for every profile
-        if: ${{ inputs.adapter_probe_task_ids == '' }}
+        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true }}
         env:
           RECONCILIATION_ACCEPTANCE_TIMEOUT_MS: '12600000'
         run: node scripts/production-reconciliation-acceptance.mjs
