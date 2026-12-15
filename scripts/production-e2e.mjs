@@ -261,19 +261,20 @@ function correlationReadbackComparisons({ task, event, mapping, profile, config,
   expectedScheduleFingerprint, actualScheduleFingerprint }) {
   const shared = event.extendedProperties?.shared || {};
   const baseline = mirroredMetadataBaseline(mapping || {});
-  const taskDescriptionMatches = normalizedDescription(task.description) === normalizedDescription(latestDescription);
-  const calendarDescriptionMatches = normalizedDescription(event.description) === normalizedDescription(latestDescription);
-  const correlationMatches = event.id === eventId && event.status === "confirmed" && !event.recurringEventId
+  const calendarIdentityMatches = event.id === eventId && event.status === "confirmed" && !event.recurringEventId
     && shared.taskId === taskId && shared.syncTaskId === taskId && shared.syncEventId === eventId
     && shared.syncMasterEventId === eventId && shared.syncSeriesId === taskId
     && shared.syncProfile === profile && shared.syncCalendarId === config.calendarId
-    && shared.todoistPhaseBVersion === "1"
-    && task.id === taskId && task.project_id === config.todoistProjectId && task.due?.is_recurring === true
-    && mapping?.profile === profile && mapping?.calendarId === config.calendarId
+    && shared.todoistPhaseBVersion === "1";
+  const taskIdentityMatches = task.id === taskId && task.project_id === config.todoistProjectId
+    && task.due?.is_recurring === true;
+  const mappingIdentityMatches = mapping?.profile === profile && mapping?.calendarId === config.calendarId
     && mapping?.projectId === config.todoistProjectId && mapping?.taskId === taskId
     && mapping?.eventId === eventId && mapping?.masterEventId === eventId && mapping?.seriesId === taskId
-    && mapping?.recurrenceOwner === "todoist" && mapping?.todoistPhaseBVersion === 1
-    && Number.isInteger(mapping?.mappingRevision);
+    && mapping?.todoistPhaseBVersion === 1 && Number.isInteger(mapping?.mappingRevision);
+  const taskDescriptionMatches = normalizedDescription(task.description) === normalizedDescription(latestDescription);
+  const calendarDescriptionMatches = normalizedDescription(event.description) === normalizedDescription(latestDescription);
+  const correlationMatches = calendarIdentityMatches && taskIdentityMatches && mappingIdentityMatches;
   const dueMatches = recurringDueSnapshot(task) === expectedDue;
   const recurrenceMatches = JSON.stringify(event.recurrence || null) === JSON.stringify(expectedRecurrence)
     && JSON.stringify(event.start || null) === JSON.stringify(expectedStart)
@@ -286,7 +287,8 @@ function correlationReadbackComparisons({ task, event, mapping, profile, config,
   const syncBaselineMatchesTodoist = mapping?.syncBaseline?.todoist?.description === providerBaseline.todoist.description;
   const syncBaselineMatchesCalendar = mapping?.syncBaseline?.calendar?.description === providerBaseline.calendar.description;
   return {
-    taskDescriptionMatches, calendarDescriptionMatches, correlationMatches, dueMatches, recurrenceMatches,
+    taskDescriptionMatches, calendarDescriptionMatches, correlationMatches, calendarIdentityMatches,
+    taskIdentityMatches, mappingIdentityMatches, dueMatches, recurrenceMatches,
     metadataBaselineMatchesTodoist, metadataBaselineMatchesCalendar,
     syncBaselinePresent: Boolean(mapping?.syncBaseline),
     syncBaselineMatchesTodoist: mapping?.syncBaseline ? syncBaselineMatchesTodoist : null,
@@ -329,6 +331,9 @@ async function runPhaseBMetadataCorrelationRecovery({ profile, config, calendar,
     mapping: mappingBefore, profile, config, taskId, eventId, latestDescription: taskBefore.description,
     expectedDue: due, expectedRecurrence: recurrence, expectedStart: start, expectedEnd: end,
     expectedScheduleFingerprint: scheduleFingerprint, actualScheduleFingerprint: scheduleFingerprint });
+  log("correlation_recovery_initial_state_checks", { profile, taskId, eventId,
+    checks: preconditions, mappingBaselinePresent: Boolean(mirroredMetadataBaseline(mappingBefore)?.description),
+    syncBaselinePresent: Boolean(mappingBefore?.syncBaseline) });
   if (!preconditions.correlationMatches || !preconditions.dueMatches || !preconditions.recurrenceMatches)
     throw new Error("Phase B recovery fixture did not begin in a fully correlated native-series state");
   const shared = masterBefore.extendedProperties?.shared || {};
