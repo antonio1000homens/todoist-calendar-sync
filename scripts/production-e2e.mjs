@@ -271,8 +271,26 @@ async function runCorrelationRecoveryOnly(profile, { timeoutMs, runTag }) {
     await calendar.updateSharedEventPropertiesIfUnchanged(eventId, before.etag,
       Object.fromEntries(lostKeys.map(key => [key, null])));
     const current = await todoist.getTask(taskId);
-    await todoist.upsertTask({ ...current, description: recoveryDescription }, taskId);
-    await todoist.upsertTask({ ...current, description: latestDescription }, taskId);
+    const recoveryTask = await todoist.updateTaskMetadata(taskId, {
+      content: current.content, description: recoveryDescription,
+    });
+    if (recoveryTask.id !== taskId || recoveryTask.project_id !== config.todoistProjectId
+      || !recoveryTask.due?.is_recurring || recoveryTask.description !== recoveryDescription) {
+      throw new Error("Todoist did not read back the first metadata-only recovery edit");
+    }
+    log("correlation_recovery_source_edit_readback", { profile, taskId,
+      exactTask: recoveryTask.id === taskId, exactProject: recoveryTask.project_id === config.todoistProjectId,
+      recurring: recoveryTask.due.is_recurring, descriptionMatches: true, revision: "first" });
+    const latestTask = await todoist.updateTaskMetadata(taskId, {
+      content: current.content, description: latestDescription,
+    });
+    if (latestTask.id !== taskId || latestTask.project_id !== config.todoistProjectId
+      || !latestTask.due?.is_recurring || latestTask.description !== latestDescription) {
+      throw new Error("Todoist did not read back the latest metadata-only recovery edit");
+    }
+    log("correlation_recovery_source_edit_readback", { profile, taskId,
+      exactTask: latestTask.id === taskId, exactProject: latestTask.project_id === config.todoistProjectId,
+      recurring: latestTask.due.is_recurring, descriptionMatches: true, revision: "latest" });
 
     const converged = async () => {
       const [event, currentTask, mapping] = await Promise.all([
