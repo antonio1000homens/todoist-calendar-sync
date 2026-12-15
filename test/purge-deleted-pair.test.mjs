@@ -164,6 +164,45 @@ test("verified deletion purges exact legacy recurrence and version with atomic r
   }
 });
 
+test("verified recurring deletion retires legacy master state and retries an interrupted exact cleanup",async t=>{
+  const old=documentClient.send;
+  const eventIds=["active-instance","calendar-master","task-instance"];
+  const masterKey="RECURRENCE#home#calendar-master";
+  const unrelatedKey="RECURRENCE#home#unrelated-series";
+  const rows=new Map([
+    [masterKey,{pk:masterKey,sk:"STATE",updatedAt:base.updatedAt,recurrence:["RRULE:FREQ=MONTHLY"]}],
+    [unrelatedKey,{pk:unrelatedKey,sk:"STATE",updatedAt:base.updatedAt,recurrence:["RRULE:FREQ=YEARLY"]}],
+    ["DELIVERY#obsolete-delete-1",{pk:"DELIVERY#obsolete-delete-1",sk:"FAILED",taskId:"task-1"}],
+  ]);
+  let transactions=0;
+  documentClient.send=async command=>{
+    if(command instanceof GetCommand)return {Item:rows.get(command.input.Key.pk)};
+    if(command instanceof TransactWriteCommand){
+      transactions++;
+      if(transactions===1)throw Object.assign(new Error("interrupted before transaction commit"),{
+        name:"TransactionCanceledException",CancellationReasons:command.input.TransactItems.map(()=>({Code:"TransactionConflict"})),
+      });
+      for(const item of command.input.TransactItems)if(item.Delete)rows.delete(item.Delete.Key.pk);
+      return {};
+    }
+    throw new Error("unexpected DynamoDB command");
+  };
+  try {
+    const state=new StateRepository();
+    const input={profile:"home",taskId:"task-1",eventIds,seriesIds:["task-1","calendar-master"],
+      verifiedLegacyRecurrenceEventIds:eventIds};
+    assert.deepEqual(await state.purgeDeletedPairWithOutcome(input),
+      {ok:false,deletedCount:0,outcome:"transaction_conflict"});
+    assert.ok(rows.has(masterKey),"a failed transaction leaves the obsolete master row available for retry");
+    assert.deepEqual(await state.purgeDeletedPairWithOutcome(input),
+      {ok:true,deletedCount:1,outcome:"deleted"});
+    assert.equal(rows.has(masterKey),false);
+    assert.equal(rows.has(unrelatedKey),true,"unrelated recurrence history is preserved");
+    assert.equal(rows.has("DELIVERY#obsolete-delete-1"),true,"individual quarantined delivery remains for explicit retirement");
+    assert.equal(transactions,2);
+  } finally {documentClient.send=old;}
+});
+
 test("legacy recurrence admission requires an exact verified event key and the historical row shape", async t => {
   for (const [scenario, row, input] of [
     ["no verification", legacy, { ...verifiedInput, verifiedLegacyRecurrenceEventId: undefined }],

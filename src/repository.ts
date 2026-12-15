@@ -64,6 +64,8 @@ interface DeletedPairCleanupInput {
   seriesIds?: string[];
   /** Exact Calendar event whose deletion or stale retained-series correlation the caller independently verified. */
   verifiedLegacyRecurrenceEventId?: string;
+  /** Exact Calendar identities independently rechecked as absent before legacy-row retirement. */
+  verifiedLegacyRecurrenceEventIds?: string[];
 }
 
 export type DeletionCleanupConflict = "identity_conflict" | "transaction_conflict";
@@ -1868,10 +1870,11 @@ export class StateRepository {
     const seriesIds=[...new Set((input.seriesIds||[]).filter(Boolean))];
     if(!taskId||!eventIds.length) throw new Error("Verified deletion cleanup requires exact task and event identities");
     await assertReplayAdmissionIfEnabled({profile,taskId,eventIds});
-    const verifiedEventId = input.verifiedLegacyRecurrenceEventId;
-    const legacyEventId = verifiedEventId && eventIds.includes(verifiedEventId) ? verifiedEventId : undefined;
-    const legacyKey = legacyEventId ? `RECURRENCE#${profile}#${legacyEventId}` : undefined;
-    const recurrenceIds = [...new Set(legacyEventId ? [...seriesIds, legacyEventId] : seriesIds)];
+    const legacyEventIds = new Set([
+      input.verifiedLegacyRecurrenceEventId,
+      ...(input.verifiedLegacyRecurrenceEventIds || []),
+    ].filter((id): id is string => Boolean(id && eventIds.includes(id))));
+    const recurrenceIds = [...new Set([...seriesIds, ...legacyEventIds])];
     const table=this.ensureTable();
     const keys=[
       key(`TASK#${profile}#${taskId}`,"MAP"), key(`TASKOWNER#${taskId}`,"MAP"),
@@ -1889,9 +1892,10 @@ export class StateRepository {
     }))));
     const readCapacityUnits=snapshots.reduce((sum,result)=>sum+Number(result.ConsumedCapacity?.CapacityUnits||0),0);
     const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [];
-    const legacyRowIndex = keys.findIndex(({ pk }, index) =>
-      pk === legacyKey && legacyEventId !== undefined && snapshots[index].Item
-        && isLegacyEventRecurrence(snapshots[index].Item, profile, legacyEventId));
+    const legacyRowIndices = new Set(keys.flatMap(({ pk }, index) => {
+      const eventId = [...legacyEventIds].find(id => pk === `RECURRENCE#${profile}#${id}`);
+      return eventId && snapshots[index].Item && isLegacyEventRecurrence(snapshots[index].Item, profile, eventId) ? [index] : [];
+    }));
     let identityConflict=false;
     for(let i=0;i<keys.length;i++) {
       const row=snapshots[i].Item;
@@ -1905,11 +1909,11 @@ export class StateRepository {
       if(isEvent&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId||pk.slice(`EVENT#${profile}#`.length))))) {identityConflict=true;continue;}
       if(pk===`TASK#${profile}#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
       if(pk===`TASKOWNER#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
-      if (isRecurrence && i !== legacyRowIndex) {
+      if (isRecurrence && !legacyRowIndices.has(i)) {
         const matchesSeries = row.profile === profile && row.taskId === taskId
           && typeof row.seriesId === "string" && seriesIds.includes(row.seriesId)
           && pk === `RECURRENCE#${profile}#${row.seriesId}`;
-        const conflictsWithVerifiedPair = legacyKey && [row.eventId, row.masterEventId, row.activeInstanceId]
+        const conflictsWithVerifiedPair = legacyEventIds.size > 0 && [row.eventId, row.masterEventId, row.activeInstanceId]
           .some(id => id !== undefined && (typeof id !== "string" || !eventIds.includes(id)));
         if (!matchesSeries || conflictsWithVerifiedPair) { identityConflict = true; continue; }
       }
@@ -1926,12 +1930,12 @@ export class StateRepository {
       const values:Record<string,unknown>={":pk":pk};
       const predicates=["#pk = :pk"];
       let attrIndex=0;
-      const fields = i === legacyRowIndex
+      const fields = legacyRowIndices.has(i)
         ? [...deletionSnapshotFields, "recurrence", "lookupPk", "lookupSk"]
         : deletionSnapshotFields;
       for (const field of fields) {
         const present = Object.hasOwn(row, field);
-        if (!present && legacyRowIndex < 0) continue;
+        if (!present && legacyRowIndices.size === 0) continue;
         const index = attrIndex++;
         const name = `#a${index}`;
         names[name] = field;
@@ -1959,8 +1963,8 @@ export class StateRepository {
     // A legacy payload carries no task ID. An index created after the reads
     // could bind it to a different pair, so keep the observed absences atomic
     // with the recurrence and version deletes.
-    const absentChecks = legacyRowIndex < 0 ? [] : keys.flatMap((Key, index) =>
-      snapshots[index].Item ? [] : [{
+    const absentChecks = legacyRowIndices.size === 0 ? [] : keys.flatMap((Key, index) =>
+      legacyRowIndices.has(index) || snapshots[index].Item ? [] : [{
         ConditionCheck: { TableName: table, Key, ConditionExpression: "attribute_not_exists(pk)" },
       }]);
     try {
