@@ -79,13 +79,11 @@ export function mappingFromProjectMappingComment(parsed: ParsedMappingComment): 
     eventId: payload.eventId, projectCommentId: comment.id,
     ...(payload.calendarId ? { calendarId: payload.calendarId } : {}),
     ...(payload.mappingRevision ? { mappingRevision: payload.mappingRevision } : {}),
-    ...(payload.recurrenceOwner ? { recurrenceOwner: payload.recurrenceOwner } : {}),
     ...(payload.seriesId ? { seriesId: payload.seriesId } : {}),
     ...(payload.masterEventId ? { masterEventId: payload.masterEventId } : {}),
     ...(payload.originalStart && !payload.activeInstanceId && !payload.activeEffectiveStart
       ? { originalStart: payload.originalStart } : {}),
     ...(payload.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
-    ...(payload.calendarNativeRecurring === true ? { calendarNativeRecurring: true as const } : {}),
     ...(payload.syncedTitle !== undefined ? { syncedTitle: payload.syncedTitle } : {}),
     ...(payload.syncedDescription !== undefined ? { syncedDescription: payload.syncedDescription } : {}),
     ...(payload.metadataBaseline ? { metadataBaseline: payload.metadataBaseline } : {}),
