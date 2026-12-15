@@ -21,6 +21,11 @@ on:
           - '300'
           - '600'
           - '900'
+      adapter_probe_task_id:
+        description: Optional exact disposable non-sync Todoist task ID for the annual REST adapter probe; when set, skips the provider journey and all-profile reconciliation
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
   id-token: write
@@ -131,7 +136,16 @@ jobs:
             echo "TODOIST_TOKEN_PARAMETER_PREFIX=${SSM_PREFIX%/}/todoist"
           } >> "$GITHUB_ENV"
 
+      - name: Probe Todoist annual recurrence REST adapter
+        if: ${{ inputs.adapter_probe_task_id != '' }}
+        env:
+          E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
+          TODOIST_ADAPTER_PROBE_TASK_ID: ${{ inputs.adapter_probe_task_id }}
+          TODOIST_ADAPTER_PROBE_RESULT_FILE: todoist-adapter-probe-result.json
+        run: node scripts/todoist-recurrence-adapter-probe.mjs
+
       - name: Run full provider journey
+        if: ${{ inputs.adapter_probe_task_id == '' }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -139,12 +153,20 @@ jobs:
         run: node scripts/production-e2e.mjs
 
       - name: Verify two consecutive clean reconciliations for every profile
+        if: ${{ inputs.adapter_probe_task_id == '' }}
         env:
           RECONCILIATION_ACCEPTANCE_TIMEOUT_MS: '12600000'
         run: node scripts/production-reconciliation-acceptance.mjs
 
+      - name: Publish adapter probe summary
+        if: ${{ always() && inputs.adapter_probe_task_id != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e 'const r=require("./todoist-adapter-probe-result.json"); console.log("## Todoist annual recurrence REST adapter probe\n\nStatus: **"+r.status+"**\n\n| Requested phrase | Response | Fresh readback |\n| --- | --- | --- |\n"+(r.attempts||[]).map(a=>"| `"+a.requestedDueString+"` | `"+JSON.stringify(a.writeResponse||a.writeError)+"` | `"+JSON.stringify(a.freshReadback||a.readbackError)+"` |").join("\n")+"\n\nCleanup verified: **"+Boolean(r.cleanup?.verified)+"**\n")' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Publish E2E summary
-        if: always()
+        if: ${{ always() && inputs.adapter_probe_task_id == '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -187,8 +209,16 @@ jobs:
           }
           NODE
 
+      - name: Upload adapter probe result
+        if: ${{ always() && inputs.adapter_probe_task_id != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: todoist-adapter-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: todoist-adapter-probe-result.json
+          retention-days: 14
+
       - name: Upload E2E result
-        if: always() && hashFiles('e2e-result.json') != ''
+        if: ${{ always() && inputs.adapter_probe_task_id == '' && hashFiles('e2e-result.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: production-e2e-${{ github.run_id }}-${{ github.run_attempt }}
@@ -196,7 +226,7 @@ jobs:
           retention-days: 14
 
       - name: Upload reconciliation convergence result
-        if: always() && hashFiles('reconciliation-acceptance-result.json') != ''
+        if: ${{ always() && inputs.adapter_probe_task_id == '' && hashFiles('reconciliation-acceptance-result.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: production-reconciliation-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
