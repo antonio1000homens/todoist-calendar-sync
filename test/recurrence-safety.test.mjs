@@ -676,6 +676,107 @@ test("scheduled reconciliation repairs a missing project mapping from the exact 
   assert.equal(state.audits.some((entry) => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
 });
 
+test("ordinary reconciliation retries an exact past-start annual conversion after Todoist readback failure", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-annual-task";
+  const master = {
+    id: MASTER, iCalUID: SERIES, status: "confirmed", summary: "IFTTT renewal reminder",
+    description: "Review the IFTTT subscription before renewal and cancel auto-renewal if no longer needed.",
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" },
+    recurrence: ["RRULE:FREQ=YEARLY;INTERVAL=1"], etag: "ifttt-master-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const active = {
+    ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, iCalUID: SERIES, etag: "ifttt-instance-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const next = { ...active, id: `${MASTER}_20280315`, originalStartTime: { date: "2028-03-15" },
+    start: { date: "2028-03-15" }, end: { date: "2028-03-16" }, etag: "ifttt-instance-v2" };
+  const task = {
+    id: taskId, content: master.summary, description: master.description,
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "2026-12-15T09:19:00Z",
+    due: { date: "2027-03-15", is_recurring: false },
+  };
+  const state = new FakeState();
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, [active, next], tasks, undefined, [master]);
+  const upsert = clients.todoist.upsertTask.bind(clients.todoist);
+  let failedConversion = true;
+  clients.todoist.upsertTask = async (payload, existingId) => {
+    if (failedConversion && payload.due?.is_recurring) {
+      failedConversion = false;
+      return structuredClone(tasks.get(existingId));
+    }
+    return upsert(payload, existingId);
+  };
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  const first = await sync.reconcile(PROFILE);
+  assert.ok(first.blocked > 0, JSON.stringify({ first, audits: state.audits }));
+  assert.equal(tasks.get(taskId).due.is_recurring, false, "failed conversion leaves the existing task intact");
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.has(taskId), false, "a failed conversion must not commit a new mapping");
+
+  const second = await sync.reconcile(PROFILE);
+  assert.equal(second.blocked, 0, JSON.stringify({ second, audits: state.audits }));
+  assert.equal(tasks.get(taskId).id, taskId);
+  assert.equal(tasks.get(taskId).due.is_recurring, true);
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+  assert.match(tasks.get(taskId).due.string, /starting 15 Mar 2027/i);
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.get(taskId)?.masterEventId, MASTER);
+});
+
+test("one-off Todoist webhook resolves an exact Calendar master plus occurrence by task identity", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-webhook-task";
+  const master = {
+    id: MASTER, iCalUID: SERIES, status: "confirmed", summary: "IFTTT renewal reminder",
+    description: "Review the IFTTT subscription before renewal and cancel auto-renewal if no longer needed.",
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" },
+    recurrence: ["RRULE:FREQ=YEARLY;INTERVAL=1"], etag: "ifttt-master-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const active = {
+    ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, iCalUID: SERIES, etag: "ifttt-instance-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const next = { ...active, id: `${MASTER}_20280315`, originalStartTime: { date: "2028-03-15" },
+    start: { date: "2028-03-15" }, end: { date: "2028-03-16" }, etag: "ifttt-instance-v2" };
+  const task = {
+    id: taskId, content: master.summary, description: master.description,
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "2026-12-15T09:19:00Z",
+    due: { date: "2027-03-15", is_recurring: false },
+  };
+  const state = new FakeState();
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, [active, next], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  await sync.process({
+    id: "ifttt-one-off-webhook", kind: "todoist", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-12-15T09:20:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { old_item: task, update_intent: "item_updated" } }),
+  });
+
+  assert.equal(tasks.get(taskId).id, taskId);
+  assert.equal(tasks.get(taskId).due.is_recurring, true);
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.get(taskId)?.masterEventId, MASTER);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_recurrence_provider_correlation_ambiguous"), false);
+});
+
 test("scheduled reconciliation creates one native Calendar master for a supported unlinked Todoist series", async () => {
   const task = { id: "unlinked-recurring-task", content: "Daily greenhouse check", description: "",
     project_id: profiles[PROFILE].todoistProjectId, updated_at: "2098-12-01T10:00:00Z",

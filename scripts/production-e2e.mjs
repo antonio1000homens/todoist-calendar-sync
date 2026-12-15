@@ -1366,6 +1366,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           todoist, config.todoistProjectId, fixture.eventId, fixture.taskId,
         );
         if (!discoveryComment?.id) throw new Error("Calendar no-legacy discovery fixture has no exact project mapping comment to remove");
+        const discoveryMapping = await providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
+        if (!discoveryMapping?.seriesId) throw new Error("Calendar no-legacy discovery fixture has no stable series identity to preserve");
         if (await state.getMappingByTask(profile, fixture.taskId)) {
           throw new Error("Calendar no-legacy discovery fixture unexpectedly has a legacy mapping row");
         }
@@ -1400,7 +1402,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
             && master.extendedProperties?.shared?.syncTaskId === fixture.taskId
             && currentTask.id === fixture.taskId && currentTask.due?.is_recurring
             && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
-            && mapping.seriesId === fixture.taskId && !stored,
+            && mapping.seriesId === discoveryMapping.seriesId && !stored,
         );
         log("calendar_recurring_candidate_recovered_without_legacy_mapping", {
           profile, taskIdPreserved: true, masterIdPreserved: true,
