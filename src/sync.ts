@@ -1480,19 +1480,64 @@ export class Synchronizer {
       || mapping.projectId !== task.project_id || mapping.masterEventId !== master.id
       || task.project_id !== profiles[profile].todoistProjectId
       || !(mapping.seriesId === task.id || mapping.seriesId === (master.iCalUID || master.id))
-      || !todoistMatchesCalendarCadence(task, master)
       || typeof calendar.listInstancesInWindow !== "function") return false;
     const dueInstant = occurrenceDueInstant(due, task.due.timezone || master.start?.timeZone);
     if (!Number.isFinite(dueInstant)) return false;
     const day = 86_400_000;
     const instances = await calendar.listInstancesInWindow(master.id,
       new Date(dueInstant - 366 * day).toISOString(), new Date(dueInstant + 366 * day).toISOString());
+    const cadenceMatchesAtDue = todoistMatchesCalendarCadence(task, master);
     const exceptionMatches = instances.filter(event => event.status === "confirmed"
       && event.recurringEventId === master.id
       && sameOccurrenceStart(recurrenceOriginalStart(event), due)
       && !sameOccurrenceStart(recurrenceOriginalStart(event), eventEffectiveStart(event)));
-    if (exceptionMatches.length !== 1) return false;
-    const exception = exceptionMatches[0];
+    let exception: CalendarEvent | undefined = exceptionMatches.length === 1 ? exceptionMatches[0] : undefined;
+    let advancedFromMovedException = false;
+    if (!exception && !cadenceMatchesAtDue && mapping.syncBaseline) {
+      // A native Todoist completion after a Calendar-moved occurrence can
+      // advance from the moved date, which shifts an interval rule off the
+      // Calendar's immutable phase. Recover only when the shared baseline
+      // fingerprints one exact moved exception and the live due is precisely
+      // one native interval after its effective start. This needs no history
+      // scan or stored active-occurrence pointer; ambiguous/user-edited state
+      // remains untouched.
+      const timeZone = task.due?.timezone || master.start?.timeZone;
+      const weeklyInterval = (() => {
+        if (master.recurrence?.length !== 1) return undefined;
+        const fields = new Map(master.recurrence[0].replace(/^RRULE:/, "").split(";")
+          .map(part => part.split("=", 2) as [string, string]));
+        if (fields.get("FREQ") !== "WEEKLY" || fields.has("COUNT") || fields.has("UNTIL")) return undefined;
+        const interval = Number(fields.get("INTERVAL") || "1");
+        return Number.isInteger(interval) && interval > 1 ? interval : undefined;
+      })();
+      const currentLocal = timeZone ? localDateTime(due, timeZone) : due;
+      const matchesBaseline = (event: CalendarEvent): boolean => {
+        const effective = eventEffectiveStart(event);
+        const original = recurrenceOriginalStart(event);
+        if (!effective || !original || sameOccurrenceStart(effective, original)
+          || !todoistMatchesCalendarCadence(task, master, original)) return false;
+        const priorTask: TodoistTask = { ...task, due: {
+          ...task.due!, ...(effective.includes("T") ? { datetime: effective, date: undefined } : { date: effective, datetime: undefined }),
+        } };
+        const prior = providerSyncBaseline(priorTask, event, master);
+        return JSON.stringify(prior.todoist) === JSON.stringify(mapping.syncBaseline!.todoist)
+          && JSON.stringify(prior.calendar) === JSON.stringify(mapping.syncBaseline!.calendar);
+      };
+      const baselineExceptions = instances.filter(event => event.status === "confirmed"
+        && event.recurringEventId === master.id && matchesBaseline(event));
+      if (weeklyInterval && baselineExceptions.length === 1 && timeZone) {
+        const candidateException = baselineExceptions[0];
+        const effective = eventEffectiveStart(candidateException)!;
+        const effectiveLocal = localDateTime(effective, timeZone);
+        const expectedLocal = `${addDays(effectiveLocal.slice(0, 10), weeklyInterval * 7)}${effectiveLocal.length > 10 ? effectiveLocal.slice(10) : ""}`;
+        if (currentLocal === expectedLocal) {
+          exception = candidateException;
+          advancedFromMovedException = true;
+        }
+      }
+    }
+    if (!exception || exceptionMatches.length > 1
+      || !cadenceMatchesAtDue && !advancedFromMovedException) return false;
     const exceptionOriginal = recurrenceOriginalStart(exception);
     const nextCandidates = instances.filter(event => event.status === "confirmed"
       && event.recurringEventId === master.id
@@ -1507,6 +1552,8 @@ export class Synchronizer {
       sameOccurrenceStart(recurrenceOriginalStart(event), firstStart));
     if (nextMatches.length !== 1) return false;
     const candidate = nextMatches[0];
+    if (advancedFromMovedException && instances.some(event => event.status === "confirmed"
+      && event.recurringEventId === master.id && startsMatch(event, task))) return false;
     if (!candidate.etag || normalizedText(task.content) !== normalizedText(candidate.summary)
       || normalizedDescription(task.description) !== normalizedDescription(candidate.description)) return false;
     const shared = master.extendedProperties?.shared || {};
@@ -1522,7 +1569,7 @@ export class Synchronizer {
     if (!sameCalendarDeltaTaskEvidence(task, liveTask) || liveMaster.etag !== master.etag
       || liveException.etag !== exception.etag || liveCandidate.etag !== candidate.etag
       || liveException.recurringEventId !== master.id || liveException.status !== "confirmed"
-      || !sameOccurrenceStart(recurrenceOriginalStart(liveException), due)
+      || !sameOccurrenceStart(recurrenceOriginalStart(liveException), advancedFromMovedException ? exceptionOriginal : due)
       || sameOccurrenceStart(recurrenceOriginalStart(liveException), eventEffectiveStart(liveException))
       || liveCandidate.recurringEventId !== master.id || liveCandidate.status !== "confirmed"
       || !sameOccurrenceStart(recurrenceOriginalStart(liveCandidate), firstStart)
@@ -1540,7 +1587,8 @@ export class Synchronizer {
       throw new SafeProviderReplayError("Todoist did not retain the verified Calendar exception successor due");
     }
     await this.state.recordMutation(profile);
-    await this.state.audit(profile, "calendar_exception_native_due_repaired", {
+    await this.state.audit(profile, advancedFromMovedException
+      ? "calendar_moved_exception_native_advance_repaired" : "calendar_exception_native_due_repaired", {
       taskId: task.id, masterEventId: master.id, exceptionId: exception.id, successorId: candidate.id,
     });
     return true;
@@ -2397,27 +2445,23 @@ export class Synchronizer {
           continue;
         }
         const changes = providerRecurrenceChanges(exactTask, master, exactMapping?.syncBaseline, exactMapping);
+        // Resolve a uniquely baselined moved exception before comparing a
+        // native recurring due whose anchor may have advanced from the moved
+        // effective date. The transient exception identity lets the due-only
+        // recovery distinguish progress from a changed recurrence rule.
+        if (exactMapping && (!changes || !changes.calendarChanged) && await this.reconcileMovedOccurrenceDue(
+          profile, exactTask, master, exactMapping, calendar, todoist,
+        )) {
+          recordOutcome("repaired");
+          continue;
+        }
         if (changes && !changes.todoistChanged && !changes.calendarChanged) {
-          // Native completion is Todoist-local. Only repair a due that points
-          // at the original slot of an exact moved Calendar exception.
-          if (exactMapping && await this.reconcileMovedOccurrenceDue(
-            profile, exactTask, master, exactMapping, calendar, todoist,
-          )) {
-            recordOutcome("repaired");
-            continue;
-          }
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
           }));
           continue;
         }
         if (!changes && calendarRecurrenceMatchesTodoist(master, exactTask)) {
-          if (exactMapping && await this.reconcileMovedOccurrenceDue(
-            profile, exactTask, master, exactMapping, calendar, todoist,
-          )) {
-            recordOutcome("repaired");
-            continue;
-          }
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
           }));
