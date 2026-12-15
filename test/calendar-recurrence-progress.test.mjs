@@ -3,7 +3,7 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { providerRecurrenceChanges, providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { mappingFromProjectMappingComment, parseMappingComment, serializeDeletionTombstoneComment, serializeMappingComment } from "../dist/mapping-comments.js";
-import { isSafeCalendarDeletionReplay } from "../dist/safe-provider-replay.js";
+import { isSafeCalendarDeletionReplay, SafeProviderReplayError } from "../dist/safe-provider-replay.js";
 import {
   Synchronizer,
   selectCalendarRecurrenceInstance,
@@ -323,6 +323,50 @@ function fakeClients(state, instances, link, masterDelta, recurrenceString, proj
     },
   };
 }
+
+test("a superseded Calendar occurrence read is replanned once without duplicate writes", async () => {
+  const active = { ...instance("race-active", "2099-09-17", "2099-09-18"), etag: "active-1" };
+  const next = { ...instance("race-next", "2099-09-18", "2099-09-19"), etag: "next-1" };
+  const link = linkFor(active);
+  const master = { ...masterEvent(), extendedProperties: { shared: {
+    taskId: link.taskId, syncTaskId: link.taskId, syncProfile: PROFILE,
+    syncCalendarId: profiles[PROFILE].calendarId, syncMasterEventId: MASTER,
+  } } };
+  master.recurrence = ["RRULE:FREQ=DAILY"];
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [active, next], link, master, "every day");
+  const liveTask = clients.tasks.get(link.taskId);
+  liveTask.project_id = profiles[PROFILE].todoistProjectId;
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const persist = sync.persistProviderMapping.bind(sync);
+  let injected = false;
+  let persistAttempts = 0;
+  sync.persistProviderMapping = async (...args) => {
+    persistAttempts += 1;
+    if (!injected && args[4]?.id === active.id) {
+      injected = true;
+      const storedOccurrence = { ...active, etag: "active-2" };
+      clients.calendar.getEvent = async id => id === storedOccurrence.id ? structuredClone(storedOccurrence)
+        : id === MASTER ? structuredClone(master) : undefined;
+      throw new SafeProviderReplayError("Observed Calendar occurrence changed before mapping baseline write");
+    }
+    return persist(...args);
+  };
+
+  await sync.applyCalendarOwnedInstanceChange({
+    id: "calendar-occurrence-read-race", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-17T10:00:00Z", headers: {}, body: "",
+  }, active, mappingFromLink(link), clients.calendar, clients.todoist);
+
+  assert.equal(persistAttempts, 2, `one fresh read and replan completes the mapping write: ${JSON.stringify(state.audits)}`);
+  assert.ok(state.audits.some(entry => entry.action === "calendar_recurrence_superseded_occurrence_replanned"));
+  assert.equal(clients.recurringUpdates.length, 0, "the unchanged live exception does not get rewritten");
+  assert.equal(clients.calendarUpserts.length, 0, "no Calendar duplicate or replay write is issued");
+  const mapping = state.mappingsByTask.get(link.taskId);
+  assert.equal(mapping.eventId, MASTER);
+  assert.equal(mapping.masterEventId, MASTER);
+  assert.equal(mapping.activeInstanceId, undefined, "the fix does not persist active-occurrence progress");
+});
 
 test("legacy project tombstones do not suppress live recurrence reconciliation", async () => {
   const active = instance("active", "2099-09-17", "2099-09-18");
