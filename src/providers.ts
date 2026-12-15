@@ -1681,6 +1681,13 @@ export class Todoist {
     return "completed";
   }
 
+  /** Reopen an exact completed task. Used by disposable acceptance fixtures to
+   * verify that Todoist uncompletion does not require Calendar progress writes. */
+  async reopenTask(taskId: string): Promise<void> {
+    if (typeof taskId !== "string" || !taskId) throw new Error("Todoist reopen requires an exact task ID");
+    await this.request<void>(`/tasks/${encodeURIComponent(taskId)}/reopen`, { method: "POST" });
+  }
+
   async deleteTask(taskId: string): Promise<void> {
     const projectId = todoistProjectForToken(this.token);
     if (projectId) {
