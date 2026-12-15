@@ -608,6 +608,44 @@ test("Calendar series rule edit updates the exact native Todoist task in place",
   assert.equal(state.audits.some((entry) => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
 });
 
+test("Calendar recurrence echoes cannot overwrite metadata on a Todoist Phase B series", async () => {
+  const start = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const active = { ...instance("phase-b-current", start, addDay(start)),
+    summary: "Phase B weekly task", description: "stale Calendar description", etag: "active-etag" };
+  const task = { id: "phase-b-task", content: active.summary, description: "latest Todoist description",
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "2026-12-15T16:42:48Z",
+    due: { date: start, string: "every week", is_recurring: true } };
+  const shared = { taskId: task.id, syncTaskId: task.id, syncEventId: MASTER,
+    syncMasterEventId: MASTER, syncSeriesId: task.id, syncProfile: PROFILE,
+    syncCalendarId: profiles[PROFILE].calendarId, todoistPhaseBVersion: "1",
+    todoistRecurrence: "RRULE:FREQ=WEEKLY", todoistAnchorStart: start };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", summary: active.summary,
+    description: "stale Calendar description", start: { date: start }, end: { date: addDay(start) },
+    recurrence: ["RRULE:FREQ=WEEKLY"], etag: "phase-b-master-etag",
+    extendedProperties: { shared } };
+  const link = { ...todoistOwnedLink(master, active, task.id), activeInstanceId: active.id,
+    originalStart: start, activeEffectiveStart: start };
+  const state = new FakeState(link);
+  state.storeMapping({ ...mappingFromLink(link), projectId: task.project_id,
+    calendarId: profiles[PROFILE].calendarId });
+  const tasks = new Map([[task.id, task]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  const outcome = await sync.applyCalendarSeries({ id: "phase-b-calendar-echo", kind: "calendar",
+    profile: PROFILE, mode: "aws", receivedAt: "2026-12-15T16:43:00Z", headers: {}, body: "" },
+  master, clients.todoist);
+
+  assert.equal(outcome, "repaired");
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.todoistRecurringUpdates.length, 0);
+  assert.equal(tasks.get(task.id).description, "latest Todoist description");
+  assert.equal(clients.events.get(MASTER).description, "latest Todoist description");
+  assert.deepEqual(clients.events.get(MASTER).recurrence, ["RRULE:FREQ=WEEKLY"]);
+  assert.equal(clients.events.get(MASTER).extendedProperties.shared.todoistPhaseBVersion, "1");
+  assert.equal(state.audits.some(entry => entry.action === "todoist_phase_b_existing_series_preserved"), true);
+});
+
 test("incremental sync repairs the Honda annual mismatch from an unchanged Calendar rule and genuine v1 baseline", async () => {
   const active = instance("honda-current", "2027-06-06", "2027-06-07");
   active.summary = "Honda MOT Bike Expiry";
