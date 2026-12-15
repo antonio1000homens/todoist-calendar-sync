@@ -181,7 +181,9 @@ test("future-only approved split retains historical master and creates biennial 
   assert.equal(plan.newStart, "2027-07-01");
   assert.equal(mapping.recurrenceOwner, undefined);
   assert.equal(mapping.masterEventId, plan.newMasterId);
-  assert.equal(mapping.activeInstanceId, plan.newMasterId + "_20270701");
+  assert.equal(mapping.eventId, plan.newMasterId);
+  assert.equal(mapping.activeInstanceId, undefined);
+  assert.equal(mapping.originalStart, undefined);
   assert.equal(fixtureValue.events.get("old-may-master").recurrence[0], plan.truncatedRule);
   assert.equal(fixtureValue.events.get("old-may-master").extendedProperties.shared.syncHistoryOnly, "true");
   assert.equal(fixtureValue.events.get("old-may-master").extendedProperties.shared.taskId, undefined);

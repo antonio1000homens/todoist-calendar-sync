@@ -166,7 +166,8 @@ for(const family of fixtures){
     assert.equal(f.state.mapping.todoistPhaseBVersion,1);
     assert.equal(f.state.mapping.recurrenceOwner,undefined);
     assert.equal(f.state.mapping.todoistPhaseBVersion,1);
-    assert.equal(f.state.mapping.originalStart,family.due);
+    assert.equal(f.state.mapping.originalStart,undefined);
+    assert.equal(f.state.mapping.activeInstanceId,undefined);
     assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_native_calendar_created");
     assert.equal(f.state.versions.length,1,"the project layer must not consume the task version before native admission");
     assert.ok(f.reads.length>=2,"outer orphan preflight and final native writer must each GET Todoist");
@@ -223,7 +224,8 @@ test("reconciliation repairs a fixed annual task after unsupported creation synt
   assert.equal(f.writes.length,1);
   assert.equal(f.writes[0].recurrence[0],annual.rrule);
   assert.equal(f.state.mapping.taskId,f.task.id);
-  assert.equal(f.state.mapping.originalStart,annual.due);
+  assert.equal(f.state.mapping.originalStart,undefined);
+  assert.equal(f.state.mapping.activeInstanceId,undefined);
   await f.sync.process({...f.delivery,id:"annual-reconciliation-replay"});
   assert.equal(f.writes.length,1);
 }));

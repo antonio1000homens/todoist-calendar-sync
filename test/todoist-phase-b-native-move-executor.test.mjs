@@ -261,8 +261,8 @@ test("after a lost CAS response, recovery reads exact provider split and commits
     assert.equal(f.state.committed,true);
     assert.equal(f.state.stage,false);
     assert.equal(f.state.mapping.profile,"work");
-    assert.equal(f.state.mapping.activeInstanceId,"destination-0");
-    assert.equal(f.state.link.activeInstanceId,"destination-0");
+    assert.equal(f.state.mapping.activeInstanceId,undefined);
+    assert.equal(f.state.link.activeInstanceId,undefined);
     assert.deepEqual(f.calls.filter(x=>["create-destination","cap-source",
       "destination-comment","delete-source-comment"].includes(x)),before,
       "recovery must never repeat a provider write");

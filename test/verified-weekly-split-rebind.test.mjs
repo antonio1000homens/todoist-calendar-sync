@@ -100,7 +100,8 @@ test("verified bounded Google continuation repairs the same mapping without chan
   assert.equal(f.events.get(masterId).extendedProperties.shared.syncHistoryMasterId,oldId);
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.mapped().masterEventId,masterId,JSON.stringify(f.audits));
-  assert.equal(f.mapped().activeInstanceId,activeId);
+  assert.equal(f.mapped().activeInstanceId,undefined);
+  assert.equal(f.mapped().originalStart,undefined);
   assert.equal(f.mapped().mappingRevision,22);
   assert.equal(f.comments.length,1);
   assert.equal(f.audits.at(-1).action,"calendar_split_mapping_repaired");

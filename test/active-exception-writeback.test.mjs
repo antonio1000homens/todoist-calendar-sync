@@ -17,7 +17,11 @@ class FakeState {
   async getMappingByTaskAnyProfile() { return this.mapping; }
   async acceptTaskVersion() { return this.versionAccepted; }
   async mutationAllowed() { return true; }
-  async putMapping(mapping) { this.mapping = mapping; }
+  async putMapping(mapping) {
+    const { activeInstanceId, originalStart, activeEffectiveStart,
+      calendarProgressVersion, completedThroughOriginalStart, ...stable } = mapping;
+    this.mapping = stable;
+  }
   async putRecurrenceLink(link) { this.link = link; }
   async recordMutation() { this.mutations += 1; }
   async audit(profile, action, detail) { this.audits.push({ profile, action, detail }); }
@@ -143,11 +147,11 @@ test("Todoist can move an active Calendar exception back to its logical slot wit
   assert.equal(f.writes[0].event.recurrence, undefined);
   assert.equal(state.mapping.eventId, f.master.id);
   assert.equal(state.mapping.masterEventId, f.master.id);
-  assert.equal(state.mapping.activeInstanceId, f.active.id);
+  assert.equal(state.mapping.activeInstanceId, undefined);
   assert.equal(state.mutations, 1);
   assert.equal(state.audits.at(-1).action, "todoist_recurring_occurrence_rescheduled");
-  assert.equal(state.mapping.originalStart, f.active.originalStartTime.date);
-  assert.equal(state.mapping.activeEffectiveStart, f.active.originalStartTime.date);
+  assert.equal(state.mapping.originalStart, undefined);
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
 });
 
 test("Todoist can rename an active Calendar exception back to the series title without changing the master", async () => {
@@ -164,6 +168,24 @@ test("Todoist can rename an active Calendar exception back to the series title w
   assert.equal(f.writes[0].event.recurrence, undefined);
   assert.equal(state.mapping.eventId, f.master.id);
   assert.equal(state.audits.at(-1).detail.visuallyRejoinedSeries, true);
+});
+
+test("Todoist metadata edits resolve the live exception without persisted active-occurrence fields", async () => {
+  const f = fixture({ activeStart: "2026-09-16", activeSummary: "Special weekly task", taskSummary: "Weekly task" });
+  const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+    activeEffectiveStart: _activeEffectiveStart, ...mapping } = f.mapping;
+  const state = new FakeState(mapping);
+  const sync = new ProjectAwareSynchronizer(state, undefined, async () => ({ calendar: f.calendar, todoist: f.todoist }));
+  const oldTask = { ...f.task, content: "Special weekly task" };
+
+  await sync.process(delivery(f.task, oldTask));
+
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].existingId, f.active.id);
+  assert.equal(f.writes[0].event.summary, "Weekly task");
+  assert.equal(state.mapping.activeInstanceId, undefined);
+  assert.equal(state.mapping.originalStart, undefined);
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
 });
 
 test("stale Todoist exception edits cannot overwrite a newer Calendar exception", async () => {

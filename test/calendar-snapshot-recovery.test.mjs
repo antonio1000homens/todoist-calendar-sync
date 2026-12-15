@@ -421,11 +421,11 @@ test("existing Calendar-owned one-off mirror is upgraded in place only with exac
     assert.equal(result.conflicts, changed ? 1 : 0);
     assert.equal(existing.due.is_recurring, !changed);
     // The fake records every putMapping; DynamoDB replaces the same keys.
-    // Successful migration now persists the native-mirror classification.
+    // Stable series/task IDs carry native-mirror classification.
     assert.equal(state.mappings.length, changed ? 1 : 2);
     assert.equal(state.mappings.at(-1).taskId, "existing-task");
-    assert.equal(state.mappings.at(-1).calendarProgressVersion, 1);
     if (!changed) {
+      assert.equal(state.mappings.at(-1).calendarProgressVersion, undefined);
       assert.equal(state.mappings.at(-1).calendarNativeRecurring, undefined);
       assert.notEqual(state.mappings.at(-1).seriesId, state.mappings.at(-1).taskId);
       assert.equal(mirroredMetadataBaseline(state.mappings.at(-1))?.title, mirroredMetadataHash("title", "Appointment"));
@@ -627,8 +627,9 @@ test("snapshot recovery projects a historical annual master from its next eligib
   assert.match(tasks[0].due.string, /starting 1 Jan 2027$/);
   assert.equal(state.mappings.length, 1);
   assert.equal(state.mappings[0].eventId, master.id);
-  assert.equal(state.mappings[0].activeInstanceId, "historical-annual-1");
-  assert.equal(state.mappings[0].originalStart, "2027-01-01");
+  assert.equal(state.mappings[0].eventId, master.id);
+  assert.equal(state.mappings[0].activeInstanceId, undefined);
+  assert.equal(state.mappings[0].originalStart, undefined);
   assert.equal(state.completedProjections.length, 0, "the historical occurrence is not fabricated as a completion");
   assert.equal(master.start.date, "2026-01-01", "the Calendar DTSTART remains unchanged");
 });
@@ -675,7 +676,8 @@ test("snapshot recovery projects a finite historical weekly series without reset
   assert.equal(tasks.length, 1, JSON.stringify(tasks));
   assert.equal(tasks.at(-1).due.date, "2026-11-27");
   assert.equal(tasks.at(-1).due.string, "every Friday starting 27 Nov 2026 and ending 18 Dec 2026");
-  assert.equal(state.mappings[0].activeInstanceId, "historical-finite-4");
+  assert.equal(state.mappings[0].eventId, master.id);
+  assert.equal(state.mappings[0].activeInstanceId, undefined);
   assert.equal(master.start.date, "2026-10-30");
 });
 
@@ -1319,7 +1321,8 @@ test(`missing Calendar-native recurring mirror retires stale correlation, then f
   assert.equal(second.imported,1);assert.equal(clients.created,1);assert.equal(state.mappings.length,1);
   assert.equal(state.mappings[0].seriesId, master.iCalUID);
   assert.equal(state.mappings[0].masterEventId, master.id);
-  assert.equal(state.mappings[0].activeInstanceId, active.id);
+  assert.equal(state.mappings[0].activeInstanceId, undefined);
+  assert.equal(state.mappings[0].originalStart, undefined);
   assert.equal(clients.tasks[0].due.is_recurring, true);
   assert.equal(clients.tasks[0].due.string, "every 15 Jan starting 15 Jan 2099");
   await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
@@ -1358,8 +1361,11 @@ for (const variant of ["historical_mapping", "shared_identity", "legacy_owner", 
       masterEventId: master.id, seriesId: master.iCalUID, activeInstanceId: "birthday-master_20260816.test",
       originalStart: "2026-08-16", activeEffectiveStart: "2026-08-16", updatedAt: "2026-11-07T16:49:54Z" };
     if (variant === "historical_mapping") {
+      const [marker, payloadText] = serializeMappingComment(projectMapping, projectId).split("\n");
+      const legacyPayload = { ...JSON.parse(payloadText), activeInstanceId: projectMapping.activeInstanceId,
+        originalStart: projectMapping.originalStart, activeEffectiveStart: projectMapping.activeEffectiveStart };
       clients.projectComments.push({ id: "historical-mapping.test", project_id: projectId,
-        content: serializeMappingComment(projectMapping, projectId) });
+        content: `${marker}\n${JSON.stringify(legacyPayload)}` });
     }
     if (variant === "malformed_comment") {
       const valid = serializeMappingComment(projectMapping, projectId);
@@ -1379,7 +1385,7 @@ for (const variant of ["historical_mapping", "shared_identity", "legacy_owner", 
     const diagnostic = state.audits.find(entry => entry.action === "calendar_snapshot_stale_recurring_link_cleanup_declined");
     assert.ok(diagnostic, "cleanup must explain its rejection");
     assert.equal(diagnostic.detail.reason, {
-      historical_mapping: "mapping_identity_or_occurrence_mismatch",
+      historical_mapping: "project_mapping_identity_or_occurrence_mismatch",
       shared_identity: "master_shared_identity_mismatch",
       legacy_owner: "master_shared_identity_mismatch",
       ...Object.fromEntries(legacyHistoryMarkers.map(marker => [marker, "master_shared_identity_mismatch"])),

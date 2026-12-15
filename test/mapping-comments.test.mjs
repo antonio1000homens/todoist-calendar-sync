@@ -53,10 +53,12 @@ test("v1 project mapping comment round-trips recurrence metadata", () => {
   assert.equal(Object.hasOwn(JSON.parse(content.split("\n")[1]), "recurrenceOwner"), false, "new project correlations do not persist a permanent recurrence owner");
   assert.equal(parsed.payload.projectId, "project-home");
   assert.equal(parsed.payload.taskId, "task-1");
-  assert.equal(parsed.payload.eventId, "event-1");
+  assert.equal(parsed.payload.eventId, "master-1");
   assert.equal(parsed.payload.seriesId, "series-1");
   assert.equal(parsed.payload.masterEventId, "master-1");
-  assert.equal(parsed.payload.activeInstanceId, "event-1");
+  assert.equal(parsed.payload.activeInstanceId, undefined);
+  assert.equal(parsed.payload.originalStart, undefined);
+  assert.equal(parsed.payload.activeEffectiveStart, undefined);
   assert.equal(parsed.payload.mappingRevision, 3);
 });
 
@@ -77,13 +79,16 @@ test("provider-native v2 mapping preserves calendar identity and the last-synced
   assert.equal(parsed.payload.calendarNativeRecurring,undefined,
     "legacy calendar-native flags are ignored; native shape is derived from provider IDs");
   assert.equal(parsed.payload.todoistPhaseBVersion,1);
-  assert.equal(parsed.payload.calendarProgressVersion,1);
+  assert.equal(parsed.payload.calendarProgressVersion,undefined);
   assert.equal(Object.hasOwn(JSON.parse(comment.content.split("\n")[1]), "recurrenceOwner"), false);
-  assert.equal(parsed.payload.completedThroughOriginalStart,"2026-11-25T09:00:00Z");
+  assert.equal(parsed.payload.completedThroughOriginalStart,undefined);
   const expectedMapping = mapping({calendarId:"calendar-home",
-    todoistPhaseBVersion:1,calendarProgressVersion:1,
-    completedThroughOriginalStart:"2026-11-25T09:00:00Z",
+    todoistPhaseBVersion:1,
     projectCommentId:"v2",metadataBaseline:mirroredMetadataBaseline({syncedTitle:"Title",syncedDescription:"Description"}),syncedDue:"2026-12-01T10:00:00Z"});
+  expectedMapping.eventId = "master-1";
+  delete expectedMapping.activeInstanceId;
+  delete expectedMapping.originalStart;
+  delete expectedMapping.activeEffectiveStart;
   delete expectedMapping.recurrenceOwner;
   assert.deepEqual(mappingFromProjectMappingComment(parsed),expectedMapping);
   const emptyBaseline=parseMappingComment({id:"empty-baseline",content:serializeMappingComment(mapping({
@@ -239,7 +244,7 @@ test("index ignores human comments, reports malformed mappings, and indexes task
   assert.equal(index.parsed.length, 1);
   assert.equal(index.malformed.length, 1);
   assert.equal(index.byTaskId.get("task-1")?.[0].comment.id, "valid");
-  assert.equal(index.byEventId.get("event-1")?.[0].comment.id, "valid");
+  assert.equal(index.byEventId.get("master-1")?.[0].comment.id, "valid");
   assert.equal(index.bySeriesId.get("series-1")?.[0].comment.id, "valid");
 });
 
@@ -387,7 +392,7 @@ test("Todoist provider uses canonical newest project mapping and skips task fall
   };
 
   const todoist = new Todoist(token);
-  assert.deepEqual(await todoist.findComment("task-1", "event-1"), { id: "newer" });
+  assert.deepEqual(await todoist.findComment("task-1", "master-1"), { id: "newer" });
   assert.equal(requests.length, 1, "project hit must avoid legacy task-comment lookup");
 });
 
@@ -426,7 +431,7 @@ test("Todoist mapping writes target the project and retain recurrence metadata",
   assert.ok(parsed && !("error" in parsed));
   assert.equal(parsed.payload.seriesId, "series-1");
   assert.equal(parsed.payload.masterEventId, "master-1");
-  assert.equal(parsed.payload.activeInstanceId, "event-1");
+  assert.equal(parsed.payload.activeInstanceId, undefined);
 });
 
 

@@ -16,10 +16,9 @@ const PROFILE = "home";
 const MASTER = "calendar-master";
 const SERIES = "calendar-series";
 
-test("Calendar progress metadata takes precedence when recurrence provider IDs coincide", () => {
+test("stable series/task identity determines recurrence provider shape", () => {
   const mapping = { taskId: "same-provider-id", seriesId: "same-provider-id", calendarProgressVersion: 1 };
-  assert.equal(nativeRecurrenceShape(mapping), "calendar");
-  assert.notEqual(nativeRecurrenceShape(mapping), "todoist");
+  assert.equal(nativeRecurrenceShape(mapping), "todoist", "legacy progress metadata no longer overrides stable identity");
   assert.equal(nativeRecurrenceShape({ taskId: "todoist-task", seriesId: "todoist-task" }), "todoist");
   assert.equal(nativeRecurrenceShape({ taskId: "todoist-task", seriesId: "calendar-series" }), "calendar");
   assert.equal(nativeRecurrenceShape({ taskId: "todoist-task", seriesId: "todoist-task", recurrenceOwner: "calendar" }), "todoist");
@@ -73,6 +72,18 @@ function addDay(value) {
   return date.toISOString().slice(0, 10);
 }
 
+function persistedSeriesMapping(value) {
+  const { activeInstanceId, originalStart, activeEffectiveStart, calendarProgressVersion,
+    completedThroughOriginalStart, ...stable } = value;
+  return stable;
+}
+
+function persistedSeriesLink(value) {
+  const { activeInstanceId, originalStart, activeEffectiveStart, calendarProgressVersion,
+    completedThroughOriginalStart, ...stable } = value;
+  return stable;
+}
+
 function mappingFromLink(link) {
   return {
     profile: link.profile,
@@ -81,16 +92,12 @@ function mappingFromLink(link) {
     recurrenceOwner: link.owner,
     seriesId: link.seriesId,
     masterEventId: link.masterEventId,
-    activeInstanceId: link.activeInstanceId,
-    originalStart: link.originalStart,
-    activeEffectiveStart: link.activeEffectiveStart,
     ...(link.syncedTitle !== undefined ? { syncedTitle: link.syncedTitle } : {}),
     ...(link.syncedDescription !== undefined ? { syncedDescription: link.syncedDescription } : {}),
     ...(link.metadataBaseline ? { metadataBaseline: link.metadataBaseline } : {}),
-    ...(link.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 } : {}),
     ...(link.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 } : {}),
-    ...(link.completedThroughOriginalStart ? { completedThroughOriginalStart: link.completedThroughOriginalStart } : {}),
     ...(link.syncBaseline ? { syncBaseline: link.syncBaseline } : {}),
+    ...(link.syncedDue ? { syncedDue: link.syncedDue } : {}),
     updatedAt: link.updatedAt,
   };
 }
@@ -104,15 +111,16 @@ class FakeState {
     this.tombstones = [];
     this.completedProjections = [];
     this.canonicalByEvent = new Set();
-    this.links = link ? [structuredClone(link)] : [];
+    this.links = link ? [persistedSeriesLink(link)] : [];
     this.mappingsByTask = new Map();
     this.mappingsByEvent = new Map();
     if (link) this.storeMapping(mappingFromLink(link));
   }
 
   storeMapping(mapping) {
-    this.mappingsByTask.set(mapping.taskId, structuredClone(mapping));
-    this.mappingsByEvent.set(mapping.eventId, structuredClone(mapping));
+    const stable = persistedSeriesMapping(mapping);
+    this.mappingsByTask.set(stable.taskId, structuredClone(stable));
+    this.mappingsByEvent.set(stable.eventId, structuredClone(stable));
   }
 
   async listRecurrenceLinks(profile) {
@@ -126,7 +134,7 @@ class FakeState {
   async putRecurrenceLink(link) {
     this.operations.push(`put-link:${link.taskId}:${link.eventId}`);
     this.links = this.links.filter((item) => !(item.profile === link.profile && item.seriesId === link.seriesId));
-    this.links.push(structuredClone(link));
+    this.links.push(persistedSeriesLink(link));
   }
 
   async deleteRecurrenceLink(profile, seriesId) {
@@ -155,8 +163,8 @@ class FakeState {
       || currentLink.eventId !== previous.eventId) return false;
     this.storeMapping(mapping);
     this.links = this.links.filter(item => !(item.profile === link.profile && item.seriesId === link.seriesId));
-    this.links.push({ ...structuredClone(link), syncedTitle: mapping.syncedTitle,
-      syncedDescription: mapping.syncedDescription, metadataBaseline: mapping.metadataBaseline, updatedAt: mapping.updatedAt });
+    this.links.push(persistedSeriesLink({ ...structuredClone(link), syncedTitle: mapping.syncedTitle,
+      syncedDescription: mapping.syncedDescription, metadataBaseline: mapping.metadataBaseline, updatedAt: mapping.updatedAt }));
     return true;
   }
   async advanceCalendarSeriesMapping({ previous, mapping, link }) {
@@ -168,7 +176,7 @@ class FakeState {
     if (previous.taskId !== mapping.taskId) this.mappingsByTask.delete(previous.taskId);
     this.storeMapping(mapping);
     this.links = this.links.filter((item) => !(item.profile === link.profile && item.seriesId === link.seriesId));
-    this.links.push(structuredClone(link));
+    this.links.push(persistedSeriesLink(link));
     return true;
   }
 
@@ -326,9 +334,7 @@ function fakeClients(state, instances, tasks = new Map(), deltaEvent, extraEvent
       const shared={...(event.extendedProperties?.shared||{}),taskId,
         syncSchemaVersion:"2",syncProfile:PROFILE,syncCalendarId:profiles[PROFILE].calendarId,
         syncTaskId:taskId,syncEventId:eventId,syncSeriesId:mapping.seriesId,
-        syncMasterEventId:mapping.masterEventId,syncActiveInstanceId:mapping.activeInstanceId,
-        syncOriginalStart:mapping.originalStart,syncActiveEffectiveStart:mapping.activeEffectiveStart,
-        syncProgressVersion:"1"};
+        syncMasterEventId:mapping.masterEventId};
       const stored={...event,extendedProperties:{...event.extendedProperties,shared}};
       events.set(eventId,stored);
       return structuredClone(stored);
@@ -436,14 +442,11 @@ function linkFor(active, taskId = "task-current") {
   return {
     profile: PROFILE,
     owner: "calendar",
-    calendarProgressVersion: 1,
     seriesId: SERIES,
     masterEventId: MASTER,
-    activeInstanceId: active.id,
-    originalStart: active.originalStartTime.date,
-    activeEffectiveStart: active.start.date,
+    syncedDue: active.start.date,
     taskId,
-    eventId: active.id,
+    eventId: MASTER,
     updatedAt: "2026-09-06T00:00:00Z",
   };
 }
@@ -455,9 +458,7 @@ function todoistOwnedLink(master, active, taskId = "task-recurring") {
     todoistPhaseBVersion: 1,
     seriesId: taskId,
     masterEventId: master.id,
-    activeInstanceId: active?.id,
-    originalStart: active?.originalStartTime?.dateTime || active?.originalStartTime?.date || master.start.dateTime || master.start.date,
-    activeEffectiveStart: active?.start?.dateTime || active?.start?.date,
+    syncedDue: active?.start?.dateTime || active?.start?.date || master.start.dateTime || master.start.date,
     taskId,
     eventId: master.id,
     updatedAt: "2026-09-06T00:00:00Z",
@@ -467,7 +468,7 @@ function todoistOwnedLink(master, active, taskId = "task-recurring") {
 test("selector keeps the linked occurrence until it actually ends", () => {
   const current = instance("current", "2099-01-01", "2099-01-02");
   const next = instance("next", "2100-01-01", "2100-01-02");
-  const selected = selectCalendarRecurrenceInstance([current, next], linkFor(current), Date.parse("2098-12-01T00:00:00Z"), "Europe/London");
+  const selected = selectCalendarRecurrenceInstance([current, next], undefined, Date.parse("2098-12-01T00:00:00Z"), "Europe/London");
   assert.equal(selected?.id, "current");
 });
 
@@ -492,7 +493,7 @@ test("repeated reconciliation cannot walk through future occurrences", async () 
 
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
-  assert.equal(state.links[0].activeInstanceId, "current");
+  assert.equal(state.links[0].activeInstanceId, undefined);
 });
 
 test("scheduled reconciliation bootstraps provider correlation without advancing an overdue incomplete task", async (t) => {
@@ -513,9 +514,7 @@ test("scheduled reconciliation bootstraps provider correlation without advancing
     const shared = { ...(event.extendedProperties?.shared || {}), taskId,
       syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
       syncTaskId: taskId, syncEventId: eventId, syncSeriesId: mapping.seriesId,
-      syncMasterEventId: mapping.masterEventId, syncActiveInstanceId: mapping.activeInstanceId,
-      syncOriginalStart: mapping.originalStart, syncActiveEffectiveStart: mapping.activeEffectiveStart,
-      ...(mapping.calendarProgressVersion === 1 ? { syncProgressVersion: "1" } : {}) };
+      syncMasterEventId: mapping.masterEventId };
     const updated = { ...event, extendedProperties: { ...event.extendedProperties, shared }, etag: "master-etag-2" };
     clients.events.set(eventId, updated);
     return structuredClone(updated);
@@ -530,39 +529,9 @@ test("scheduled reconciliation bootstraps provider correlation without advancing
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
   assert.equal(state.links[0].taskId, link.taskId);
-  assert.equal(state.links[0].activeInstanceId, current.id);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(tasks.get(link.taskId).due.is_recurring, true);
   assert.equal(tasks.get(link.taskId).due.date, current.start.date);
-});
-
-test("scheduled reconciliation repairs a stale active pointer and reports unsupported Calendar recurrence as nonblocking",async()=>{
-  const active={...instance("unsupported-current","2099-01-01","2099-01-02"),
-    extendedProperties:{shared:{taskId:"task-current"}}};
-  const successor={...instance("unsupported-next","2099-01-02","2099-01-03"),
-    extendedProperties:{shared:{taskId:"task-current"}}};
-  const link={...linkFor(active),activeInstanceId:"stale-instance"};
-  const state=new FakeState(link);
-  const task={id:link.taskId,project_id:profiles[PROFILE].todoistProjectId,content:active.summary,description:"",
-    due:{date:active.start.date,string:"every day",is_recurring:true}};
-  const tasks=new Map([[task.id,task]]);
-  const master={id:MASTER,status:"confirmed",summary:active.summary,description:"",
-    start:{date:"2099-01-01"},end:{date:"2099-01-02"},
-    recurrence:["RRULE:FREQ=DAILY;BYSETPOS=1"],etag:"unsupported-master-v1",
-    extendedProperties:{shared:{taskId:task.id}}};
-  const clients=fakeClients(state,[active,successor],tasks,undefined,[master]);
-
-  const result=await new Synchronizer(state,undefined,async()=>clients).reconcile(PROFILE);
-
-  assert.equal(result.total,1);
-  assert.equal(result.unsupported,1,JSON.stringify({result,audits:state.audits}));
-  assert.equal(result.blocked,0);
-  assert.equal(result.unverified,0);
-  assert.equal(clients.todoistUpserts.length,0);
-  assert.equal(clients.todoistRecurringUpdates.length,0);
-  assert.equal(state.links[0].activeInstanceId,active.id);
-  assert.equal(state.audits.some(item=>item.action==="calendar_recurrence_active_occurrence_mapping_repaired"),true);
-  assert.equal(state.audits.some(item=>item.action==="calendar_recurrence_todoist_rule_unsupported"
-    && item.detail.outcome==="unsupported" && item.detail.existingMirrorPreserved),true);
 });
 
 test("scheduled reconciliation applies the Calendar recurrence when same-field edit timestamps tie", async () => {
@@ -694,15 +663,15 @@ test("scheduled reconciliation repairs a missing project mapping from the exact 
   clients.projectComments.splice(0);
   const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : { todoist: clients.todoist, calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } });
 
-  assert.equal((await sync.providerMappingByTask(PROFILE, task.id, clients.todoist))?.eventId, current.id,
-    "the exact legacy mapping remains available as a fallback when the provider comment is absent");
+  assert.equal((await sync.providerMappingByTask(PROFILE, task.id, clients.todoist))?.eventId, MASTER,
+    "the exact legacy mapping remains available as a stable master correlation");
 
   await sync.reconcile(PROFILE);
 
   assert.equal(clients.todoistRecurringUpdates.length, 0,
     "the already-correct task is left untouched while its missing provider mapping is repaired");
   assert.equal(clients.tasks.size, 1);
-  assert.equal(clients.projectComments.length, 1);
+  assert.equal(clients.projectComments.length, 1, JSON.stringify(state.audits));
   assert.equal(parseMappingComment(clients.projectComments[0])?.payload.taskId, task.id);
   assert.equal(state.audits.some((entry) => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
 });
@@ -802,7 +771,7 @@ test("unsupported legacy Calendar recurrence preserves its existing Todoist mirr
 
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
-  assert.equal(state.links[0].activeInstanceId, "expired");
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.links[0].taskId, "task-old");
   assert.equal(tasks.get("task-old").due.is_recurring, undefined);
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"
@@ -893,7 +862,7 @@ test("Calendar delta worker recovers a recurring pair with no provider links or 
   assert.equal(clients.projectComments.length, 1);
   assert.equal(linkedComment?.payload.taskId, task.id);
   assert.equal(linkedComment?.payload.masterEventId, master.id);
-  assert.equal(linkedComment?.payload.activeInstanceId, current.id);
+  assert.equal(linkedComment?.payload.activeInstanceId, undefined);
   assert.equal(clients.events.get(master.id).extendedProperties.shared.taskId, task.id);
   assert.equal(clients.events.get(master.id).extendedProperties.shared.syncTaskId, task.id);
   assert.ok(state.audits.some(entry => entry.action === "calendar_provider_pair_recovered_by_unique_match"));
@@ -945,7 +914,7 @@ test("repeated Calendar master notifications upgrade an exact one-off mirror to 
   assert.equal(clients.todoistUpserts.length, 1);
   assert.equal(clients.todoistUpserts[0].existingId, link.taskId);
   assert.equal(clients.todoistUpserts[0].payload.due.is_recurring, true);
-  assert.equal(state.links[0].activeInstanceId, "current");
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.mappingsByTask.get(link.taskId).recurrenceOwner, undefined);
   assert.equal(state.mappingsByTask.get(link.taskId).seriesId, SERIES);
 });
@@ -963,8 +932,8 @@ test("explicit cancellation of an earlier occurrence preserves the provider seri
   state.storeMapping(stale);
   state.canonicalByEvent.add(earlier.id);
   const tasks = new Map([[link.taskId, {
-    id: link.taskId, content: active.summary, description: "",
-    due: { date: active.start.date },
+    id: link.taskId, project_id: profiles[PROFILE].todoistProjectId, content: active.summary, description: "",
+    due: { date: active.start.date, string: "every day", is_recurring: true },
   }]]);
   const clients = fakeClients(state, [earlier, active], tasks, earlier);
   const sync = new Synchronizer(state, undefined, async () => clients);
@@ -974,9 +943,9 @@ test("explicit cancellation of an earlier occurrence preserves the provider seri
   };
 
   await sync.process(delivery);
-  assert.equal(state.mappingsByEvent.get(active.id).taskId, link.taskId);
-  assert.equal(state.mappingsByTask.get(link.taskId).eventId, active.id);
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(state.mappingsByEvent.get(MASTER).taskId, link.taskId);
+  assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.links[0].taskId, link.taskId);
   assert.equal(tasks.has(link.taskId), true);
   assert.deepEqual(clients.todoistDeletes, []);
@@ -990,9 +959,9 @@ test("explicit cancellation of an earlier occurrence preserves the provider seri
   await sync.reconcile(PROFILE);
   await sync.reconcile(PROFILE);
   const providerMapping=JSON.parse(clients.projectComments[0].content.split("\n")[1]);
-  assert.equal(providerMapping.eventId,active.id,"the provider stores one active series correlation");
-  assert.equal(providerMapping.activeInstanceId,active.id);
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(providerMapping.eventId,MASTER,"the provider stores one stable master correlation");
+  assert.equal(providerMapping.activeInstanceId,undefined);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
 });
@@ -1010,7 +979,8 @@ test("missing recurringEventId and iCalUID on an earlier cancellation cannot rol
   state.storeMapping(stale);
   state.canonicalByEvent.add(earlier.id);
   const tasks = new Map([[link.taskId, {
-    id: link.taskId, content: active.summary, due: { date: active.start.date },
+    id: link.taskId, project_id: profiles[PROFILE].todoistProjectId, content: active.summary,
+    due: { date: active.start.date, string: "every day", is_recurring: true },
   }]]);
   const clients = fakeClients(state, [earlier, active], tasks, delta);
   // Google direct read can still return complete instance metadata despite
@@ -1021,9 +991,9 @@ test("missing recurringEventId and iCalUID on an earlier cancellation cannot rol
     id: "metadata-free-cancelled-delta", kind: "calendar", profile: PROFILE,
     mode: "aws", receivedAt: "2099-10-21T09:00:00Z", headers: {}, body: "",
   });
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.links[0].taskId, link.taskId);
-  assert.equal(state.mappingsByEvent.get(active.id).taskId, link.taskId);
+  assert.equal(state.mappingsByEvent.get(MASTER).taskId, link.taskId);
   assert.equal(tasks.has(link.taskId), true);
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
@@ -1050,12 +1020,12 @@ test("missing recurrence metadata on both delta and direct read must not delete 
     id: "unverified-metadata-free-delta", kind: "calendar", profile: PROFILE,
     mode: "aws", receivedAt: "2099-10-21T09:00:00Z", headers: {}, body: "",
   });
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(tasks.has(link.taskId), true);
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
   const providerMapping=JSON.parse(clients.projectComments[0].content.split("\n")[1]);
-  assert.equal(providerMapping.activeInstanceId,active.id,"unverified cancellation cannot rewrite provider correlation");
+  assert.equal(providerMapping.activeInstanceId,undefined,"provider correlation stays at the stable master");
 });
 
 test("an earlier cancelled event-side duplicate for the active task never removes TASK or TASKOWNER", async () => {
@@ -1075,8 +1045,8 @@ test("an earlier cancelled event-side duplicate for the active task never remove
     id: "same-task-earlier", kind: "calendar", profile: PROFILE,
     mode: "aws", receivedAt: "2099-10-21T09:00:00Z", headers: {}, body: "",
   });
-  assert.equal(state.mappingsByTask.get(link.taskId).eventId, active.id);
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.deepEqual(clients.todoistDeletes, []);
 });
 
@@ -1094,7 +1064,7 @@ test("stale Calendar cancellation delta without provider confirmation cannot pur
     mode: "aws", receivedAt: "2099-10-21T09:00:00Z", headers: {}, body: "",
   });
   assert.equal(state.canonicalByEvent.has(earlier.id), true);
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.audits.some((entry) => entry.action ===
     "calendar_recurrence_stale_instance_cancellation_ignored"), true);
 });
@@ -1113,7 +1083,7 @@ test("cancellation of a future nonactive instance leaves the current task and ma
     id: "future-cancelled", kind: "calendar", profile: PROFILE,
     mode: "aws", receivedAt: "2099-10-20T09:00:00Z", headers: {}, body: "",
   });
-  assert.equal(state.links[0].activeInstanceId, active.id);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistUpserts, []);
   assert.deepEqual(clients.calendarDeletes, []);
@@ -1136,8 +1106,8 @@ test("cancelling the currently active instance advances the same native task wit
     mode: "aws", receivedAt: "2099-10-20T09:00:00Z", headers: {}, body: "",
   });
   assert.deepEqual(clients.todoistDeletes, []);
-  assert.equal(clients.todoistRecurringUpdates.length, 1);
-  assert.equal(state.links[0].activeInstanceId, successor.id);
+  assert.equal(clients.todoistRecurringUpdates.length, 1, JSON.stringify(state.audits));
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.links[0].masterEventId, MASTER);
   assert.equal(state.links[0].taskId, link.taskId);
   assert.deepEqual(clients.calendarDeletes, []);
@@ -1210,8 +1180,8 @@ test("Todoist-native active-instance cancellation uses a bounded Calendar occurr
     id: "todoist-native-current-cancelled", kind: "calendar", profile: PROFILE,
     mode: "aws", receivedAt: "2099-10-20T09:00:00Z", headers: {}, body: "",
   });
-  assert.equal(clients.todoistRecurringUpdates.length, 1);
-  assert.equal(state.links[0].activeInstanceId, successor.id);
+  assert.equal(clients.todoistRecurringUpdates.length, 1, JSON.stringify(state.audits));
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(boundedRead.masterId, MASTER);
   assert.ok(Date.parse(boundedRead.end) - Date.parse(boundedRead.start) < 4 * 366 * 24 * 60 * 60_000);
 });
@@ -1249,7 +1219,7 @@ test("cancelled Calendar master still terminates a Calendar-owned recurrence", a
   assert.equal(purges.length,1,"verified whole-series deletion purges operational correlation state");
   assert.equal(purges[0].taskId,task.id);
   assert.ok(purges[0].eventIds.includes(MASTER));
-  assert.ok(purges[0].eventIds.includes(current.id));
+  assert.ok(!purges[0].eventIds.includes(current.id));
   assert.ok(purges[0].seriesIds.includes(SERIES));
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_master_deleted"), true);
 });
@@ -1297,7 +1267,7 @@ test("future Calendar instance deletion in a Todoist-owned RRULE is deferred", a
   assert.deepEqual(clients.todoistDeletes, []);
   assert.deepEqual(clients.todoistRecurringUpdates, []);
   assert.equal(tasks.has(task.id), true);
-  assert.equal(state.links[0].activeInstanceId, current.id);
+  assert.equal(state.links[0].activeInstanceId, undefined);
   assert.equal(state.audits.some((entry) => entry.action === "todoist_recurrence_calendar_instance_cancelled_deferred"), true);
 });
 
@@ -1323,7 +1293,8 @@ test("moved Calendar exception can cross another occurrence without changing log
 });
 
 test("active Calendar exception updates the recurring Todoist task but preserves its rule", async () => {
-  const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
+  const task = { id: "task-recurring", project_id: profiles[PROFILE].todoistProjectId,
+    content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
   const master = { ...toCalendarEvent(task), id: "todoist-master", status: "confirmed" };
   const active = todoistInstance(master.id, task.id, "instance-6", "2026-09-06");
   const movedActive = { ...todoistInstance(master.id, task.id, "instance-6", "2026-09-06", "2026-09-09"), summary: "Water plants outside" };
@@ -1336,12 +1307,12 @@ test("active Calendar exception updates the recurring Todoist task but preserves
 
   await sync.process({ id: "calendar-active-exception", kind: "calendar", profile: PROFILE, mode: "aws", receivedAt: "2026-09-06T10:00:00Z", headers: {}, body: "" });
 
-  assert.equal(clients.todoistRecurringUpdates.length, 1);
+  assert.equal(clients.todoistRecurringUpdates.length, 1, JSON.stringify(state.audits));
   assert.equal(clients.todoistRecurringUpdates[0].stored.content, "Water plants outside");
   assert.equal(clients.todoistRecurringUpdates[0].stored.due.date, "2026-09-09");
   assert.equal(clients.todoistRecurringUpdates[0].stored.due.string, "every day");
-  assert.equal(state.links[0].originalStart, "2026-09-06");
-  assert.equal(state.links[0].activeEffectiveStart, "2026-09-09");
+  assert.equal(state.links[0].originalStart, undefined);
+  assert.equal(state.links[0].activeEffectiveStart, undefined);
   assert.equal(state.audits.some((entry) => entry.action === "todoist_recurrence_calendar_active_exception_applied"), true);
 });
 
@@ -1832,9 +1803,9 @@ test("an explicit annual Todoist cadence edit creates a Calendar-owned future su
   assert.equal(mapping.masterEventId, newMaster.id);
   assert.equal(mapping.seriesId, newMaster.id);
   assert.notEqual(mapping.seriesId, task.id, "Calendar ownership remains with the successor series");
-  assert.equal(mapping.activeInstanceId, "future-annual-2027");
-  assert.equal(mapping.originalStart, "2027-01-01");
-  assert.equal(mapping.activeEffectiveStart, "2027-01-01");
+  assert.equal(mapping.activeInstanceId, undefined);
+  assert.equal(mapping.originalStart, undefined);
+  assert.equal(mapping.activeEffectiveStart, undefined);
   assert.deepEqual(state.links.map((item) => item.seriesId), [SERIES, newMaster.id],
     "the in-memory provider mapping fixture retains its preexisting series row and mirrors the successor comment");
   assert.equal(providerSyncBaseline(task, fixtureInstances.at(-1), newMaster).calendar.recurrence,
@@ -1941,14 +1912,13 @@ test("an explicit annual Todoist cadence edit creates a Calendar-owned future su
   await sync.process({ ...delivery, id: "complete-successor-occurrence", receivedAt: "2027-01-03T12:00:00Z",
     body: JSON.stringify({ event_name: "item:completed", event_data: rescheduledTask,
       event_data_extra: { old_item: rescheduledTask } }) });
-  assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, "future-annual-2027",
-    "a completion delivery does not advance Calendar or correlation state");
+  assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
   assert.equal(clients.calendarUpserts.length, calendarWritesBeforeCompletion);
   await sync.reconcile(PROFILE);
-  assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, nextOccurrence.id);
-  assert.equal(state.mappingsByTask.get(task.id).originalStart, "2029-01-01");
+  assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
+  assert.equal(state.mappingsByTask.get(task.id).originalStart, undefined);
   assert.equal(clients.calendarUpserts.length, calendarWritesBeforeCompletion,
-    "ordinary reconciliation maps Todoist's outstanding due without rewriting the historical master");
+    "ordinary reconciliation does not persist Todoist's completion progress in Calendar");
   assert.ok(fixtureInstances.some((event) => event.id === "annual-2026" && event.start.date === "2026-01-03"),
     "completion leaves the original moved historical exception unchanged");
 
@@ -2068,7 +2038,7 @@ test("explicit all-day daily, weekly, monthly and yearly cadence edits preserve 
     assert.equal(successor.start.date, item.nextDue);
     const mapping = state.mappingsByTask.get(taskId);
     assert.equal(mapping.masterEventId, successor.id);
-    assert.equal(mapping.activeInstanceId, `cadence-successor-${index}`);
+    assert.equal(mapping.activeInstanceId, undefined);
     assert.equal(mapping.syncBaseline.calendar.recurrence, providerSyncBaseline(editedTask,
       instances.find((event) => event.id === `cadence-successor-${index}`), successor).calendar.recurrence);
     const writes = clients.calendarUpserts.length;
@@ -2088,7 +2058,7 @@ test("explicit all-day daily, weekly, monthly and yearly cadence edits preserve 
       start: item.nextDue, timeZone: "Europe/London",
     })), `${item.name} Calendar edit returns to the same logical recurrence`);
     assert.equal(state.mappingsByTask.get(taskId).masterEventId, successor.id);
-    assert.equal(state.mappingsByTask.get(taskId).activeInstanceId, `cadence-successor-${index}`);
+    assert.equal(state.mappingsByTask.get(taskId).activeInstanceId, undefined);
     const writesAfterReverse = clients.todoistUpserts.length;
     assert.ok(writesAfterReverse > todoistWrites, `${item.name} reverse Calendar cadence writes Todoist once`);
     await sync.process({ ...delivery, id: `cadence-matrix-calendar-reverse-replay-${index}`, kind: "calendar", body: "",
@@ -2192,7 +2162,7 @@ test("timed Europe/London cadence edit splits at the exact prior DST-crossing oc
   assert.equal(successor.start.dateTime, active.start.dateTime);
   assert.equal(Date.parse(successor.end.dateTime) - Date.parse(successor.start.dateTime), 3_600_000);
   assert.equal(state.mappingsByTask.get(taskId).masterEventId, successor.id);
-  assert.equal(state.mappingsByTask.get(taskId).activeInstanceId, "timed-successor-active");
+  assert.equal(state.mappingsByTask.get(taskId).activeInstanceId, undefined);
   const writes = clients.calendarUpserts.length;
   await sync.process(delivery);
   assert.equal(clients.calendarUpserts.length, writes);
@@ -2210,7 +2180,7 @@ test("timed Europe/London cadence edit splits at the exact prior DST-crossing oc
     start: active.start.dateTime, timeZone: "Europe/London",
   })));
   assert.equal(state.mappingsByTask.get(taskId).masterEventId, successor.id);
-  assert.equal(state.mappingsByTask.get(taskId).activeInstanceId, "timed-successor-active");
+  assert.equal(state.mappingsByTask.get(taskId).activeInstanceId, undefined);
   const writesAfterReverse = clients.todoistUpserts.length;
   assert.ok(writesAfterReverse > todoistWrites);
   await sync.process({ ...delivery, id: "timed-dst-calendar-reverse-replay", kind: "calendar", body: "",
@@ -2288,9 +2258,9 @@ test("historical Calendar-owned metadata edits preserve daily, weekly, monthly, 
     assert.deepEqual(storedMaster.recurrence, [item.rule], `${item.name} RRULE remains unchanged`);
     const mapping = state.mappingsByTask.get(task.id);
     assert.equal(mapping.masterEventId, MASTER);
-    assert.equal(mapping.activeInstanceId, active.id);
-    assert.equal(mapping.originalStart, value(active.originalStartTime));
-    assert.equal(mapping.activeEffectiveStart, value(active.start));
+    assert.equal(mapping.activeInstanceId, undefined);
+    assert.equal(mapping.originalStart, undefined);
+    assert.equal(mapping.activeEffectiveStart, undefined);
     assert.deepEqual(mapping.syncBaseline,
       providerSyncBaseline(edited, active, storedMaster), `${item.name} baseline follows verified metadata readback`);
     const writes = clients.calendarUpserts.length;
@@ -2325,12 +2295,10 @@ test("historical Calendar-owned metadata edits preserve daily, weekly, monthly, 
       body: JSON.stringify({ event_name: "item:completed", event_data: edited,
         event_data_extra: { old_item: edited } }) };
     await sync.process(completion);
-    assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, active.id,
-      `${item.name} completion webhook leaves occurrence state untouched`);
+    assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
     tasks.set(task.id, advancedTask);
     await sync.reconcile(PROFILE);
-    assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, next.id,
-      `${item.name} ordinary reconciliation maps the same task to its next native instance`);
+    assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
     assert.equal(state.mappingsByTask.get(task.id).masterEventId, MASTER);
     assert.equal(clients.events.get(MASTER).start.dateTime || clients.events.get(MASTER).start.date, item.anchor);
     assert.deepEqual(clients.events.get(MASTER).recurrence, [item.rule]);
@@ -2362,9 +2330,9 @@ test("historical Calendar-owned metadata edits preserve daily, weekly, monthly, 
     assert.equal(clients.events.get(next.id).start.dateTime || clients.events.get(next.id).start.date,
       rescheduledStartDate, `${item.name} reschedule moves only the active occurrence`);
     assert.deepEqual(clients.events.get(MASTER).recurrence, [item.rule]);
-    assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, next.id);
-    assert.equal(state.mappingsByTask.get(task.id).originalStart, nextValue);
-    assert.equal(state.mappingsByTask.get(task.id).activeEffectiveStart, rescheduledStartDate);
+    assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
+    assert.equal(state.mappingsByTask.get(task.id).originalStart, undefined);
+    assert.equal(state.mappingsByTask.get(task.id).activeEffectiveStart, undefined);
     const todoistWritesBeforeDeletion = clients.todoistUpserts.length;
     tasks.delete(task.id);
     await sync.process({ ...delivery, id: `matrix-delete-${index}`,
@@ -2410,9 +2378,10 @@ test("Calendar rename updates a native Todoist task without rewinding its automa
   assert.equal(tasks.get(task.id).due.date, "2026-11-04");
   assert.equal(clients.todoistRecurringUpdates.length, 0);
   assert.equal(clients.calendarUpserts.length, 0);
-  assert.equal(state.mappingsByTask.get(task.id).eventId, "oct-28",
-    "progress should change only after a verified completion");
-  assert.ok(state.audits.some(e => e.action === "calendar_owned_completion_advance_deferred"));
+  assert.equal(state.mappingsByTask.get(task.id).eventId, MASTER,
+    "a Calendar metadata edit retains the stable master correlation");
+  assert.ok(!state.audits.some(e => e.action === "calendar_owned_completion_advance_deferred"),
+    "native Todoist due is resolved directly from the live Calendar inventory");
 });
 
 test("unchanged v2 one-off on moved final annual occurrence avoids correlation and cross-profile reads", async () => {

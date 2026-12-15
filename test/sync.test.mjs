@@ -509,7 +509,7 @@ test("classifies Todoist due removal separately from deletion and completion", (
     dueAdded: true,
   });
   assert.deepEqual(todoistCalendarLifecycle({ event_name: "item:completed", event_data: { id: "task-4", content: "Task", due } }), {
-    action: "complete_projection",
+    action: "skip",
     reason: "completed",
     dueAdded: false,
   });

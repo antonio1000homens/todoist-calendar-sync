@@ -5,8 +5,8 @@ export type RecurrenceRepairDecision = "repair" | "ambiguous" | "converged";
 
 /**
  * Decide whether a mapped Todoist recurrence may be repaired from Calendar.
- * The shared baseline detects independent edits; Calendar progress metadata
- * supplies durable source intent when the Calendar rule itself did not change.
+ * The shared baseline detects independent edits; stable task/master identity
+ * supplies source intent when the Calendar rule itself did not change.
  * A matching due date or title change is never authority by itself.
  */
 export function calendarRecurrenceRepairAuthority(
@@ -25,9 +25,7 @@ export function calendarRecurrenceRepairAuthority(
   if (taskBaseline !== baseline.todoist.due) return "ambiguous";
   if (changes.calendarChanged) return "repair";
   // Calendar native mappings use the Calendar series identity; Todoist native
-  // series use the task ID. This durable provider mapping shape is source
-  // evidence and does not depend on the legacy owner label.
-  if (mapping.calendarProgressVersion === 1 || mapping.calendarNativeRecurring === true
-    || Boolean(mapping.seriesId && mapping.seriesId !== mapping.taskId)) return "repair";
+  // series use the task ID. Stable task/master correlation is the source evidence.
+  if (Boolean(mapping.seriesId && mapping.seriesId !== mapping.taskId)) return "repair";
   return "ambiguous";
 }

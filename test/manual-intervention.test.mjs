@@ -790,6 +790,7 @@ for (const mappingShape of ['master', 'occurrence', 'concurrent-edit']) {
       mode: 'aws', receivedAt: '2026-11-27T10:01:00.000Z', headers: {}, body: '',
       manual: { decisionId: decision.decisionId, action: 'repair_from_calendar', slackUserId: 'U123' } }, state);
 
+
     const repaired = tasks.get(task.id);
     assert.equal(repairWrites, 1);
     if (mappingShape === 'concurrent-edit') {

@@ -98,6 +98,7 @@ function mapping() {
     activeInstanceId: "instance-14",
     originalStart: "2026-09-14",
     activeEffectiveStart: "2026-09-14",
+    syncedDue: "2026-09-14",
     updatedAt: "2026-09-14T09:00:00Z",
   };
 }
@@ -119,7 +120,11 @@ class FakeState {
   }
   async mutationAllowed() { return true; }
   async getSyncToken() { return "sync-token"; }
-  async putMapping(next) { this.mapping = structuredClone(next); }
+  async putMapping(next) {
+    const { activeInstanceId, originalStart, activeEffectiveStart,
+      calendarProgressVersion, completedThroughOriginalStart, ...stable } = next;
+    this.mapping = structuredClone(stable);
+  }
   async putRecurrenceLink(link) { this.links.push(structuredClone(link)); }
   async deleteRecurrenceLink() {}
   async deleteCalendarProjectionTombstone() {}
@@ -154,7 +159,9 @@ function fixture({
   }
   if (verifiedTask) {
     initialMapping = { ...initialMapping, syncBaseline: providerSyncBaseline(verifiedTask,
-      legacyBaseline ? master : instances[0], master) };
+      legacyBaseline ? master : instances[0], master),
+      syncedDue: initialMapping.activeEffectiveStart || initialMapping.syncedDue ||
+        instances[0].start?.dateTime || instances[0].start?.date };
   }
   const state = new FakeState(unlinked || unmapped ? undefined : initialMapping);
   const events = new Map(unlinked ? [] : [[MASTER_ID, master]]);
@@ -187,7 +194,12 @@ function fixture({
     async listInstancesInWindow() {
       return [...events.values()].filter(event => event.recurringEventId === MASTER_ID).map(event => structuredClone(event));
     },
-    async listExplicitSeriesExceptions() { return []; },
+    async listExplicitSeriesExceptions(masterId) {
+      return [...events.values()].filter(event => event.recurringEventId === masterId
+        && (event.status === "cancelled"
+          || JSON.stringify(event.originalStartTime) !== JSON.stringify(event.start)))
+        .map(event => structuredClone(event));
+    },
     async upsertEvent(payload, existingId) {
       const id = existingId || MASTER_ID;
       const stored = { ...structuredClone(payload), id, status: "confirmed", etag: `updated-${upserts.length + 1}` };
@@ -265,9 +277,9 @@ test("manual date edit reschedules only the mapped Todoist-owned Calendar occurr
   assert.deepEqual(upserts[0].payload.end, { date: "2026-09-17" });
   assert.deepEqual(upserts[0].payload.originalStartTime, { date: "2026-09-14" });
   assert.equal(state.mapping.masterEventId, MASTER_ID);
-  assert.equal(state.mapping.activeInstanceId, "instance-14");
-  assert.equal(state.mapping.originalStart, "2026-09-14");
-  assert.equal(state.mapping.activeEffectiveStart, "2026-09-16");
+  assert.equal(state.mapping.activeInstanceId, undefined);
+  assert.equal(state.mapping.originalStart, undefined);
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
   assert.deepEqual(upserts[0].payload.recurrence, undefined, "an instance update must not write the master RRULE");
   assert.equal(state.audits.at(-1).action, "todoist_recurring_occurrence_rescheduled");
 });
@@ -287,7 +299,7 @@ test("Todoist series rule edit conditionally updates and verifies the exact Cale
   assert.equal(events.get(MASTER_ID).extendedProperties.shared.todoistRecurrence, "every month");
   assert.equal(state.mapping.eventId, MASTER_ID);
   assert.equal(state.mapping.masterEventId, MASTER_ID);
-  assert.equal(state.mapping.activeInstanceId, "instance-14");
+  assert.equal(state.mapping.activeInstanceId, undefined);
   assert.equal(state.audits.at(-1).action, "todoist_updated_calendar");
 });
 
@@ -385,9 +397,9 @@ test("timed recurring due edit changes only the exact instance and preserves dur
   assert.equal(upserts[0].payload.end.dateTime, "2026-09-14T10:30:00.000Z");
   assert.equal(upserts[0].payload.start.timeZone, "Europe/London");
   assert.equal(upserts[0].payload.originalStartTime.dateTime, initialMapping.originalStart);
-  assert.equal(state.mapping.activeInstanceId, "instance-14");
+  assert.equal(state.mapping.activeInstanceId, undefined);
   assert.equal(state.mapping.masterEventId, MASTER_ID);
-  assert.equal(state.mapping.activeEffectiveStart, "2026-09-14T10:30:00+01:00");
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
 });
 
 test("date edit without old_item is detected from the exact mapped effective occurrence", async () => {
@@ -400,7 +412,7 @@ test("date edit without old_item is detected from the exact mapped effective occ
   assert.equal(upserts[0].existingId, "instance-14");
   assert.equal(upserts[0].payload.start.date, "2026-09-16");
   assert.equal(upserts[0].payload.originalStartTime.date, "2026-09-14");
-  assert.equal(state.mapping.activeEffectiveStart, "2026-09-16");
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
 });
 
 test("Calendar-origin recurrence reschedules from exact task and master IDs without a permanent owner marker", async () => {
@@ -418,8 +430,8 @@ test("Calendar-origin recurrence reschedules from exact task and master IDs with
   assert.equal(upserts[0].existingId, "instance-14");
   assert.equal(upserts[0].payload.start.date, "2026-09-16");
   assert.equal(state.mapping.recurrenceOwner, undefined);
-  assert.equal(state.mapping.originalStart, "2026-09-14");
-  assert.equal(state.mapping.activeEffectiveStart, "2026-09-16");
+  assert.equal(state.mapping.originalStart, undefined);
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
 });
 
 test("a retry after Calendar accepted the occurrence patch completes correlation without another write", async () => {
@@ -434,9 +446,9 @@ test("a retry after Calendar accepted the occurrence patch completes correlation
   await sync.process(delivery(task, oldTask));
 
   assert.equal(upserts.length, 0);
-  assert.equal(state.mapping.activeInstanceId, "instance-14");
-  assert.equal(state.mapping.originalStart, "2026-09-14");
-  assert.equal(state.mapping.activeEffectiveStart, "2026-09-16");
+  assert.equal(state.mapping.activeInstanceId, undefined);
+  assert.equal(state.mapping.originalStart, undefined);
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
   assert.equal(state.audits.at(-1).action, "todoist_recurring_occurrence_rescheduled");
   assert.equal(state.audits.at(-1).detail.recoveredAppliedWrite, true);
 });
@@ -453,19 +465,7 @@ test("content-only edit keeps the existing Todoist recurrence anchor", async () 
   assert.equal(upserts[0].payload.summary, "Water indoor plants");
   assert.deepEqual(upserts[0].payload.start, { date: "2026-09-14" });
   assert.equal(upserts[0].payload.extendedProperties.shared.todoistAnchorStart, "2026-09-14");
-  assert.equal(state.mapping.activeInstanceId, "instance-14");
-});
-
-test("completion-originated recurring due advance keeps the existing Calendar anchor", async () => {
-  const oldTask = recurringTask("2026-09-14");
-  const task = recurringTask("2026-09-21", "Water plants", "2026-09-14T10:05:00Z");
-  const { state, sync, upserts } = fixture();
-
-  await sync.process(delivery(task, oldTask, "item_completed"));
-
-  assert.equal(upserts.length, 0, "a completion echo must not shift the RRULE master");
-  assert.equal(state.mapping.activeInstanceId, "instance-21");
-  assert.equal(state.mapping.originalStart, "2026-09-21");
+  assert.equal(state.mapping.activeInstanceId, undefined);
 });
 
 test("unsupported Todoist recurrence edits leave the existing Calendar master and mapping intact", async () => {
@@ -476,7 +476,7 @@ test("unsupported Todoist recurrence edits leave the existing Calendar master an
   await sync.process(delivery(task, oldTask));
   assert.equal(upserts.length, 0, "unproven Phase B edit must not replace the master");
   assert.equal(state.mapping.masterEventId, MASTER_ID, "preserve the existing recurrence mapping");
-  assert.equal(state.mapping.activeInstanceId, "instance-14", "preserve active occurrence identity");
+  assert.equal(state.mapping.activeInstanceId, "instance-14", "unsupported edit leaves the existing mapping untouched");
   const record = state.audits.at(-1);
   assert.equal(record.action, "todoist_recurrence_unsupported_rule");
   assert.equal(record.detail.existingMirrorPreserved, true);
@@ -553,7 +553,7 @@ for (const calendarOrigin of [true, false]) {
     assert.deepEqual(events.get(next.id), next);
     assert.deepEqual(events.get(MASTER_ID).recurrence, masterRule);
     assert.equal(state.mapping.taskId, TASK_ID);
-    assert.equal(state.mapping.activeEffectiveStart, moved.due.datetime);
+    assert.equal(state.mapping.activeEffectiveStart, undefined);
     assert.equal(state.mapping.syncedDue, moved.due.datetime);
   });
 }
@@ -586,8 +586,8 @@ for (const [name, calendarUpdated, expected] of [
     await sync.process(calendarDelivery(calendar, calendarEdit));
     assert.equal(events.get(calendarEdit.id).start.date, expected);
     assert.equal(currentTodoistTask.due.date, expected);
-    assert.equal(state.mapping.activeEffectiveStart, expected);
-    assert.equal(state.mapping.originalStart, "2026-09-14");
+    assert.equal(state.mapping.activeEffectiveStart, undefined);
+    assert.equal(state.mapping.originalStart, undefined);
   });
 }
 
@@ -629,11 +629,11 @@ test("the same delivery retries the mapping commit after the Calendar write", as
 
   const item = delivery(moved, undefined);
   await assert.rejects(sync.process(item), { name: "SafeProviderReplayError" });
-  assert.equal(state.mapping.activeEffectiveStart, before.due.date);
+  assert.equal(state.mapping.syncedDue, "2026-09-14");
   todoist.upsertProjectComment = upsertComment;
   await sync.process(item);
   assert.equal(upserts.length, 1);
-  assert.equal(state.mapping.activeEffectiveStart, moved.due.date);
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
   assert.equal(state.audits.at(-1).detail.recoveredAppliedWrite, true);
 });
 
@@ -651,7 +651,7 @@ test("a floating Todoist due uses the occurrence's Calendar timezone and preserv
   assert.equal(upserts.length, 1);
   assert.deepEqual(upserts[0].payload.start, { dateTime: "2026-10-24T18:30:00.000Z", timeZone: "Europe/London" });
   assert.deepEqual(upserts[0].payload.end, { dateTime: "2026-10-24T19:30:00.000Z", timeZone: "Europe/London" });
-  assert.equal(state.mapping.originalStart, original);
+  assert.equal(state.mapping.originalStart, undefined);
 });
 
 test("worker routing sends a second move of an existing exception through the guarded occurrence writer", async () => {
@@ -670,7 +670,7 @@ test("worker routing sends a second move of an existing exception through the gu
 
   assert.deepEqual(upserts.map(entry => entry.id), [active.id]);
   assert.equal(events.get(active.id).start.date, task.due.date);
-  assert.equal(state.mapping.originalStart, active.originalStartTime.date);
+  assert.equal(state.mapping.originalStart, undefined);
   assert.equal(state.audits.at(-1).action, "todoist_recurring_occurrence_rescheduled");
 });
 
@@ -702,5 +702,5 @@ test("a Calendar-origin occurrence move merges independent series metadata edits
   assert.equal(currentTodoistTask.content, "New Calendar title");
   assert.equal(currentTodoistTask.description, "New Todoist notes");
   assert.equal(currentTodoistTask.due.date, "2026-09-16");
-  assert.equal(state.mapping.activeEffectiveStart, "2026-09-16");
+  assert.equal(state.mapping.activeEffectiveStart, undefined);
 });

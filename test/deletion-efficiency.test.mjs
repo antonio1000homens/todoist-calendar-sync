@@ -111,12 +111,12 @@ test("legacy recurrence link resolves master identity through the occurrence map
 
 
 test("provider precedence does not hide a competing legacy claim on the same master",async()=>{
-  const provider={profile:"home",eventId:"native-active",taskId:"same-task",masterEventId:"master",activeInstanceId:"native-active",updatedAt:"2026-11-01T00:00:00Z"};
+  const provider={profile:"home",eventId:"master",taskId:"same-task",masterEventId:"master",activeInstanceId:"native-active",updatedAt:"2026-11-01T00:00:00Z"};
   const legacy={...provider,eventId:"legacy-active",activeInstanceId:"legacy-active"};
   const state={async getMappingByEvent(){return undefined;},async listMappingsForOwnership(profile){return profile==="home"?[legacy]:[];}};
   const sync=new Synchronizer(state,undefined,async profile=>({calendar:{},todoist:{async listProjectComments(projectId){return profile==="home"?[{id:"native",project_id:projectId,content:serializeMappingComment(provider,profiles.home.todoistProjectId)}]:[];}}}));
   const mappings=await sync.providerMappingsForCalendarIdentity("home",["master"]);
-  assert.deepEqual(mappings.map(item=>item.eventId).sort(),["legacy-active","native-active"]);
+  assert.deepEqual(mappings.map(item=>item.eventId).sort(),["legacy-active","master"]);
 });
 
 

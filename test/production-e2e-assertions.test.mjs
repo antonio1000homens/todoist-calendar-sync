@@ -4,7 +4,6 @@ import {
   calendarResourceAbsent,
   calendarSchedule,
   calendarOwnedRecurrenceCorrelationMatches,
-  nativeRecurringPairAfterReconciliation,
   sameProviderInstant,
   uniqueProjectEventMapping,
   uniqueProjectTaskMapping,
@@ -31,7 +30,7 @@ test("unadmitted reconciliation requests recover immediately, while active runs 
   }, now), true);
 });
 
-test("post-completion reconciliation re-admits a stalled generation and waits for its terminal result", async () => {
+test("independent reconciliation re-admits a stalled generation and waits for its terminal result", async () => {
   let now = Date.parse("2026-12-14T14:00:00Z");
   let current = { generation: "generation-1", pending: true, status: "running",
     lastEnqueuedAt: new Date(now).toISOString(), lastProgressAt: new Date(now).toISOString() };
@@ -61,7 +60,7 @@ test("post-completion reconciliation re-admits a stalled generation and waits fo
   assert.deepEqual(recoveries, [[1, "generation-2"]]);
 });
 
-test("post-completion reconciliation fails closed when another request supersedes its generation", async () => {
+test("independent reconciliation fails closed when another request supersedes its generation", async () => {
   await assert.rejects(() => waitForReconciliationCompletion({
     state: { async getReconciliationState() { return { generation: "generation-other", pending: false }; } },
     profile: "antonio",
@@ -132,38 +131,19 @@ test("provider due values compare by instant across serialization formats", () =
   assert.equal(sameProviderInstant(undefined, "2026-11-30T15:00:00Z"), false);
 });
 
-test("post-completion reconciliation requires one unchanged native recurring pair", () => {
-  const master = { id: "master-1", status: "confirmed", recurrence: ["RRULE:FREQ=DAILY"] };
-  const active = { id: "instance-2", status: "confirmed", recurringEventId: master.id,
-    originalStartTime: { date: "2026-12-15" }, start: { date: "2026-12-15" } };
-  const mapping = { taskId: "task-1", masterEventId: master.id, activeInstanceId: active.id };
-  const task = { id: "task-1", content: "Recurring fixture", due: { date: "2026-12-15", is_recurring: true } };
-  const input = { task, tasks: [task], mapping, master, instances: [active], taskId: task.id,
-    title: task.content, masterEventId: master.id, priorMaster: master, priorInstances: [active] };
-
-  assert.equal(nativeRecurringPairAfterReconciliation(input), true);
-  assert.equal(nativeRecurringPairAfterReconciliation({ ...input,
-    tasks: [...input.tasks, { ...task, id: "duplicate" }] }), false);
-  assert.equal(nativeRecurringPairAfterReconciliation({ ...input,
-    instances: [{ ...active, start: { date: "2026-12-16" } }] }), false);
-  assert.equal(nativeRecurringPairAfterReconciliation({ ...input,
-    priorInstances: [{ ...active, start: { date: "2026-12-14" } }] }), false);
-});
-
-test("Calendar recurrence correlation uses the active occurrence and explicit master link", () => {
+test("Calendar recurrence correlation uses stable task and master identities", () => {
   const event = { extendedProperties: { shared: {
     taskId: "task-1", syncTaskId: "task-1", syncProfile: "antonio", syncCalendarId: "calendar",
-    syncEventId: "master-1", syncMasterEventId: "master-1", syncActiveInstanceId: "instance-1",
-    syncProgressVersion: "1",
+    syncEventId: "master-1", syncMasterEventId: "master-1", syncSeriesId: "series-1",
   } } };
   const mapping = { profile: "antonio", calendarId: "calendar", masterEventId: "master-1",
-    eventId: "instance-1", activeInstanceId: "instance-1", taskId: "task-1", calendarProgressVersion: 1 };
+    eventId: "instance-1", activeInstanceId: "old-instance", taskId: "task-1", seriesId: "series-1" };
   assert.equal(calendarOwnedRecurrenceCorrelationMatches({
     event, mapping, profile: "antonio", calendarId: "calendar", masterEventId: "master-1",
   }), true);
   assert.equal(calendarOwnedRecurrenceCorrelationMatches({
-    event, mapping: { ...mapping, eventId: "master-1" }, profile: "antonio", calendarId: "calendar", masterEventId: "master-1",
-  }), false, "the stored event ID must be the active instance");
+    event, mapping: { ...mapping, masterEventId: "other-master" }, profile: "antonio", calendarId: "calendar", masterEventId: "master-1",
+  }), false, "the series master identity must match");
 });
 
 const rule = "RRULE:FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1";
