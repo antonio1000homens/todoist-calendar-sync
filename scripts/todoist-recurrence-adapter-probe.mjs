@@ -170,7 +170,7 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(error => {
     console.error(JSON.stringify({ service: "todoist-recurrence-adapter-probe", status: "failed",
-      error: statusOf(error) ? `provider_http_status_${statusOf(error)}` : error?.name || "Error" }));
+      error: "probe_setup_failed" }));
     process.exitCode = 1;
   });
 }
