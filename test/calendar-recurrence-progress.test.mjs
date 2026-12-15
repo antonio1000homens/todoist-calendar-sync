@@ -973,6 +973,65 @@ test("Christmas moved exception: ordinary reconciliation corrects only the exact
   assert.equal(f.calendarWrites(), writes);
 });
 
+test("four-week Calendar cadence repairs an exact linked Todoist due that drifted off phase", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-15T10:00:00Z") });
+  const previous = { ...instance("asops-previous", "2026-12-11T10:00:00Z", "2026-12-11T11:00:00Z"),
+    originalStartTime: { dateTime: "2026-12-03T10:00:00Z", timeZone: "Europe/London" }, etag: "asops-prev" };
+  const next = { ...instance("asops-next", "2026-12-31T10:00:00Z", "2026-12-31T11:00:00Z"), etag: "asops-next" };
+  const following = { ...instance("asops-following", "2027-01-28T10:00:00Z", "2027-01-28T11:00:00Z"), etag: "asops-following" };
+  const f = nativeOutstandingFixture({ scenario: {
+    previous, next, following,
+    liveDue: "2027-01-08T10:00:00Z",
+    masterStart: { dateTime: "2026-04-23T09:00:00Z", timeZone: "Europe/London" },
+    masterEnd: { dateTime: "2026-04-23T10:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4"],
+    dueString: "every 4 weeks at 10am",
+  } });
+  const before = structuredClone(f.master);
+  const mappingBefore = structuredClone(f.readMapping());
+  const commentBefore = structuredClone(f.clients.projectComments[0]);
+  const result = await f.sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 1, JSON.stringify({ result, audits: f.state.audits }));
+  assert.equal(f.clients.tasks.get("task-current").due.datetime, "2026-12-31T10:00:00Z");
+  assert.equal(f.clients.tasks.get("task-current").due.string, "every 4 weeks at 10am");
+  assert.equal(f.clients.tasks.get("task-current").due.is_recurring, true);
+  assert.deepEqual(f.master, before, "Calendar master and its cadence remain unchanged");
+  assert.deepEqual(f.previous, previous);
+  assert.deepEqual(f.next, next);
+  assert.deepEqual(f.readMapping(), mappingBefore, "repair does not persist completion or active-instance progress");
+  assert.deepEqual(f.clients.projectComments[0], commentBefore, "provider mapping baseline stays unchanged");
+  assert.equal(f.clients.recurringUpdates.length, 1);
+  const second = await f.sync.reconcile(PROFILE);
+  assert.equal(second.converged, 1);
+  assert.equal(f.clients.recurringUpdates.length, 1, "repeat reconciliation is a no-op");
+  assert.deepEqual(f.master, before);
+});
+
+test("off-phase due without exact native-interval evidence is preserved", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-15T10:00:00Z") });
+  const previous = { ...instance("asops-previous", "2026-12-11T10:00:00Z", "2026-12-11T11:00:00Z"),
+    originalStartTime: { dateTime: "2026-12-03T10:00:00Z", timeZone: "Europe/London" }, etag: "asops-prev" };
+  const next = { ...instance("asops-next", "2026-12-31T10:00:00Z", "2026-12-31T11:00:00Z"), etag: "asops-next" };
+  const following = { ...instance("asops-following", "2027-01-28T10:00:00Z", "2027-01-28T11:00:00Z"), etag: "asops-following" };
+  const f = nativeOutstandingFixture({ scenario: {
+    previous, next, following,
+    liveDue: "2027-01-09T10:00:00Z",
+    masterStart: { dateTime: "2026-04-23T09:00:00Z", timeZone: "Europe/London" },
+    masterEnd: { dateTime: "2026-04-23T10:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4"],
+    dueString: "every 4 weeks at 10am",
+  } });
+  const beforeMaster = structuredClone(f.master);
+  const beforeMapping = structuredClone(f.readMapping());
+  const result = await f.sync.reconcile(PROFILE);
+  assert.equal(result.repaired, 0);
+  assert.equal(result.unverified, 1);
+  assert.equal(f.clients.tasks.get("task-current").due.datetime, "2027-01-09T10:00:00Z");
+  assert.equal(f.clients.recurringUpdates.length, 0);
+  assert.deepEqual(f.master, beforeMaster);
+  assert.deepEqual(f.readMapping(), beforeMapping);
+});
+
 test("Christmas exception: if Todoist already advances to 22 Jan, leave stable correlation untouched", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-19T10:00:00Z") });
   const f = christmasExceptionFixture(januaryNext);
