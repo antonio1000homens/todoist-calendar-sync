@@ -6,8 +6,10 @@ import { profiles } from "../dist/config.js";
 const PROFILE_NAMES = ["antonio"];
 const TASK_MARKER = "Codex #510 Todoist REST adapter probe ";
 const PROBE_CASES = [
-  { requestedDueString: "every 15 Mar starting 15 Mar 2027" },
-  { requestedDueString: "every year starting 15 Mar 2027" },
+  { requestedDueString: "every 15 Mar" },
+  { requestedDueString: "every year" },
+  { requestedDueString: "every year starting 15 Mar" },
+  { requestedDueString: "every 15 Mar starting 15 Mar" },
 ];
 const EXPECTED_DATE = "2027-03-15";
 
@@ -86,7 +88,7 @@ export async function runTodoistRecurrenceAdapterProbe({ todoist, taskIds, profi
   if (!Array.isArray(taskIds) || taskIds.length !== PROBE_CASES.length
     || taskIds.some(id => typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id))
     || new Set(taskIds).size !== taskIds.length)
-    throw new Error("Probe requires two distinct exact Todoist task IDs");
+    throw new Error(`Probe requires ${PROBE_CASES.length} distinct exact Todoist task IDs`);
   const syncProjectIds = new Set(Object.values(profiles).map(config => config.todoistProjectId));
   const attempts = [];
   const failures = [];

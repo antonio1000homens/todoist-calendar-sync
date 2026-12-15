@@ -22,7 +22,7 @@ on:
           - '600'
           - '900'
       adapter_probe_task_ids:
-        description: Two comma-separated exact disposable non-sync Todoist task IDs, one per isolated annual REST phrase probe; skips the provider journey and all-profile reconciliation
+        description: Four comma-separated exact disposable non-sync Todoist task IDs, one per isolated annual REST phrase probe; skips the provider journey and all-profile reconciliation
         required: false
         default: ''
         type: string
