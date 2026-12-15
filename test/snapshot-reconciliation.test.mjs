@@ -1334,6 +1334,35 @@ test("snapshot reconciliation adopts an untagged recurring master through its cu
   assert.equal(repairs.length, 0);
 });
 
+test("snapshot reconciliation reuses one Calendar inventory for recurrence and unmapped recovery", async () => {
+  const mapped = task({ due: { date: "2099-06-10", string: "every day", is_recurring: true } });
+  const unmapped = task({ id: "unmapped-task", due: { date: "2099-06-11" } });
+  const master = { id: "mapped-master", status: "confirmed", summary: mapped.content,
+    description: mapped.description, start: { date: "2020-01-01" }, recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId: mapped.id } } };
+  const mappedLink = { ...mapping(), taskId: mapped.id, eventId: master.id, seriesId: mapped.id,
+    masterEventId: master.id, calendarId: profiles.home.calendarId };
+  const state = new FakeState(mappedLink);
+  const store = new FakeStore(mappedLink);
+  const clients = fakeClients({ listedTasks: [mapped, unmapped], taskById: new Map([[mapped.id, mapped], [unmapped.id, unmapped]]),
+    calendarEvents: new Map([[master.id, master]]) });
+  const pair = await clients.factory();
+  let inventoryReads = 0;
+  pair.calendar.listDelta = async () => { inventoryReads += 1; return { items: [master] }; };
+  clients.factory = async () => pair;
+  let recurrenceInventory;
+  const reconcileRecurrence = async (_profile, inventory) => {
+    recurrenceInventory = inventory;
+    return { total: 0, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 0 };
+  };
+
+  await makeReconciler({ state, store, clients, reconcileRecurrence }).reconcile("home");
+
+  assert.equal(inventoryReads, 1);
+  assert.equal(recurrenceInventory[0], master);
+  assert.equal(clients.metrics.calendarUpdates.length, 0);
+});
+
 test("snapshot recovery does not adopt an untagged event whose master alias has a comment-only owner", async () => {
   const t = task({ content: "Existing appointment", description: "", due: { date: "2099-01-11" } });
   const e = event({ id: "comment-owned-event", summary: t.content, description: "", start: { date: "2099-01-11" },

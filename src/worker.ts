@@ -199,7 +199,7 @@ async function processReconciliationInScope(
     budgetedClientFactory,
     undefined,
     (repairDelivery) => new ProjectAwareSynchronizer(state, undefined, budgetedClientFactory).process(repairDelivery),
-    (profile) => new Synchronizer(state, undefined, budgetedClientFactory).reconcile(profile),
+    (profile, calendarInventory) => new Synchronizer(state, undefined, budgetedClientFactory).reconcile(profile, calendarInventory),
   );
 
   const { generation, reason, continuation } = delivery.reconcile;
