@@ -1577,6 +1577,74 @@ test("Calendar-owned native task creation echo never PUTs the generated Calendar
   assert.equal(state.audits.at(-1).action, "calendar_owned_todoist_echo_ignored");
 });
 
+test("Calendar-owned occurrence move and restore resolve from bounded live evidence without active-instance metadata", async () => {
+  const originalStart = "2099-01-01T10:00:00";
+  const movedStart = "2099-01-01T10:30:00";
+  const event = { id: "daily-current", status: "confirmed", recurringEventId: MASTER,
+    iCalUID: SERIES, originalStartTime: { dateTime: originalStart, timeZone: "Europe/London" },
+    start: { dateTime: originalStart, timeZone: "Europe/London" },
+    end: { dateTime: "2099-01-01T10:30:00", timeZone: "Europe/London" },
+    summary: "Daily reminder", description: "", etag: '"daily-v1"', updated: "2098-12-01T10:01:00Z" };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: '"master-v1"',
+    summary: event.summary, description: event.description,
+    start: { dateTime: originalStart, timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=DAILY"] };
+  const task = { id: "daily-task", project_id: profiles[PROFILE].todoistProjectId,
+    content: event.summary, description: event.description,
+    due: { datetime: originalStart, timezone: "Europe/London", string: "every day at 10am", is_recurring: true },
+    updated_at: "2098-12-01T10:00:00Z" };
+  const link = { profile: PROFILE, owner: "calendar", seriesId: SERIES, masterEventId: MASTER,
+    eventId: MASTER, taskId: task.id, syncedDue: originalStart,
+    syncBaseline: providerSyncBaseline(task, event, master), updatedAt: "2098-12-01T10:00:00Z" };
+  const state = new FakeState(link);
+  state.links[0].syncBaseline = link.syncBaseline;
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const instances = [structuredClone(event)];
+  const clients = fakeClients(state, instances, tasks, undefined, [master]);
+  const { calendar } = clients;
+  calendar.listExplicitSeriesExceptions = async () => {
+    const live = clients.events.get(event.id);
+    return live && live.start.dateTime !== master.start.dateTime ? [structuredClone(live)] : [];
+  };
+  let delta;
+  calendar.listDelta = async () => ({ items: delta ? [structuredClone(delta)] : [], nextSyncToken: "next" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  const moved = { ...structuredClone(event), start: { dateTime: movedStart, timeZone: "Europe/London" },
+    end: { dateTime: "2099-01-01T11:00:00", timeZone: "Europe/London" },
+    etag: '"daily-v2"', updated: "2098-12-01T10:01:00Z" };
+  clients.events.set(event.id, structuredClone(moved));
+  delta = moved;
+  await sync.process({ id: "daily-calendar-move", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2098-12-01T10:02:00Z", headers: {}, body: "" });
+  assert.equal(tasks.get(task.id).due.datetime, movedStart);
+  assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
+  assert.equal(state.mappingsByTask.get(task.id).originalStart, undefined);
+  assert.equal(state.mappingsByTask.get(task.id).activeEffectiveStart, undefined);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_recurrence_active_exception_applied"), true);
+
+  // The occurrence expansion intentionally remains one version behind the
+  // direct resource read, matching the short Calendar list/get race seen in
+  // production. The stable baseline proves Todoist did not move independently.
+  instances[0] = structuredClone(moved);
+  const restored = { ...structuredClone(event), etag: '"daily-v3"', updated: "2098-12-01T10:03:00Z" };
+  clients.events.set(event.id, structuredClone(restored));
+  delta = restored;
+  await sync.process({ id: "daily-calendar-restore", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2098-12-01T10:04:00Z", headers: {}, body: "" });
+  assert.equal(tasks.get(task.id).due.datetime, originalStart,
+    JSON.stringify(state.audits.slice(-5)));
+  assert.equal(state.mappingsByTask.get(task.id).activeInstanceId, undefined);
+  assert.equal(state.mappingsByTask.get(task.id).originalStart, undefined);
+  assert.equal(state.mappingsByTask.get(task.id).activeEffectiveStart, undefined);
+  const payload = JSON.parse(clients.projectComments[0].content.split("\n")[1]);
+  for (const field of ["activeInstanceId", "originalStart", "activeEffectiveStart",
+    "calendarProgressVersion", "completedThroughOriginalStart"]) assert.equal(payload[field], undefined, field);
+  assert.equal(payload.eventId, MASTER);
+  assert.deepEqual(clients.events.get(MASTER).recurrence, ["RRULE:FREQ=DAILY"]);
+  assert.equal(state.audits.filter(entry => entry.action === "calendar_recurrence_active_exception_applied").length, 2);
+});
+
 test("genuine Todoist title and description edits PATCH only the Calendar master", async () => {
   const current = instance("oct-28", "2026-10-28", "2026-10-29");
   current.summary = "Weekly test";
