@@ -13,12 +13,22 @@ const EXPECTED_DATE = "2027-03-15";
 
 function dueSummary(task) {
   const due = task?.due;
-  return due ? {
-    isRecurring: Boolean(due.is_recurring),
-    string: typeof due.string === "string" ? due.string : null,
-    date: typeof due.date === "string" ? due.date : null,
-    datetime: typeof due.datetime === "string" ? due.datetime : null,
-  } : null;
+  const flatDuePresent = task && ["due_date", "due_datetime", "due_string", "due_timezone", "is_recurring"]
+    .some(key => Object.hasOwn(task, key));
+  if (!due && !flatDuePresent) return null;
+  return {
+    isRecurring: typeof due?.is_recurring === "boolean" ? due.is_recurring
+      : typeof task?.is_recurring === "boolean" ? task.is_recurring : null,
+    string: typeof due?.string === "string" ? due.string
+      : typeof task?.due_string === "string" ? task.due_string : null,
+    date: typeof due?.date === "string" ? due.date
+      : typeof task?.due_date === "string" ? task.due_date : null,
+    datetime: typeof due?.datetime === "string" ? due.datetime
+      : typeof task?.due_datetime === "string" ? task.due_datetime : null,
+    timezone: typeof due?.timezone === "string" ? due.timezone
+      : typeof task?.due_timezone === "string" ? task.due_timezone : null,
+    shape: due ? "nested_due" : "rest_v1_flat_due",
+  };
 }
 
 function statusOf(error) {
