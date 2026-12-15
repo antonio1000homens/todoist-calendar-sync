@@ -5001,9 +5001,13 @@ export class Synchronizer {
         // Calendar projection is considered for cleanup.
       }
     }
-    // Every mutation is based on this fresh provider read. A stale queued
-    // payload is never replayed as current task state.
-    if (lifecycle.action === "upsert") {
+    // Every mutation is based on this fresh provider read. Due-removal
+    // webhooks are also revalidated: a failed recurrence write can emit a
+    // transient undated echo before its rollback restores the same task. That
+    // stale echo must never cancel a Calendar occurrence after the task has a
+    // due date again.
+    const dueRemovalDelivery = lifecycle.reason === "due_removed";
+    if (lifecycle.action === "upsert" || dueRemovalDelivery) {
       let current: TodoistTask;
       try {
         current = await (await this.clients(delivery.profile)).todoist.getTask(task.id);
@@ -5030,7 +5034,17 @@ export class Synchronizer {
         event_name: "item:updated",
         event_data: current,
       };
-      lifecycle = todoistCalendarLifecycle(currentPayload) || lifecycle;
+      const currentLifecycle = todoistCalendarLifecycle(currentPayload) || lifecycle;
+      if (dueRemovalDelivery && currentLifecycle.reason !== "due_removed") {
+        return this.state.audit(delivery.profile, "todoist_stale_due_removal_suppressed", {
+          taskId: current.id,
+          event: payload.event_name,
+          currentUpdatedAt: current.updated_at,
+          currentDue: current.due?.datetime || current.due?.date,
+          reason: "task_due_restored_before_delivery",
+        });
+      }
+      lifecycle = currentLifecycle;
       if (isLocalTodoistCompletion(lifecycle.reason)) {
         return this.state.audit(delivery.profile, "todoist_completion_local_only", {
           taskId: current.id,
@@ -5315,6 +5329,26 @@ export class Synchronizer {
       }
       if (!mapping) {
         return this.state.audit(delivery.profile, "todoist_due_removed_no_calendar", { taskId: task.id, event: payload.event_name });
+      }
+      // A Calendar-native recurring task can temporarily lose its due date
+      // while a failed recurrence conversion is rolled back. Treat that
+      // webhook as a signal to compare the live series again; deleting the
+      // mapped occurrence here would turn the transient Todoist response into
+      // a permanent Calendar cancellation.
+      if (isCalendarNativeSeries(mapping) && mapping.masterEventId) {
+        let master: CalendarEvent | undefined;
+        try {
+          master = await calendar.getEvent(mapping.masterEventId);
+        } catch (error) {
+          if (!calendarEventGoneOnDirectRead(error)) throw error;
+        }
+        if (master?.id === mapping.masterEventId && master.status === "confirmed"
+          && !master.recurringEventId && master.recurrence?.length) {
+          const outcome = await this.applyCalendarSeries(delivery, master, todoist);
+          return this.state.audit(delivery.profile, "calendar_native_due_removal_reconciled", {
+            taskId: task.id, masterEventId: master.id, outcome,
+          });
+        }
       }
       await calendar.deleteEvent(mapping.eventId).catch((error: unknown) => {
         if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
