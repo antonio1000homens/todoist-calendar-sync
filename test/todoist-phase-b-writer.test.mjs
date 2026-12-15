@@ -52,7 +52,12 @@ function setup({exception=false, lookupExisting=false, missingVersion=false,
     async findByTodoistTaskId(){return lookupExisting ? [...events.values()].find(
       e=>e.extendedProperties?.shared?.taskId===task.id) : undefined;},
     async getTimeZone(){return "Europe/London";},
-    async getEvent(id){const e=events.get(id);if(!e){const err=new Error("missing");err.status=404;throw err;}return structuredClone(e);},
+    async getEvent(id){const e=events.get(id)||instances.find(item=>item.id===id);if(!e){const err=new Error("missing");err.status=404;throw err;}
+      if(!events.has(id)&&e.recurringEventId){
+        const masterId=[...events.values()].filter(item=>item.recurrence?.length).at(-1)?.id||e.recurringEventId;
+        return {...structuredClone(e),recurringEventId:masterId};
+      }
+      return structuredClone(e);},
     async ensureTaskCorrelation(id,taskId,_expectedTaskId,mapping){
       const current=events.get(id);
       const shared={...(current.extendedProperties?.shared||{}),taskId,syncSchemaVersion:"2",
