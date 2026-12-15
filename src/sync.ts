@@ -5960,6 +5960,59 @@ export class Synchronizer {
     if (await this.state.syncBlocked(delivery.profile, { taskId: task.id, eventId: existingEvent?.id || mapping?.eventId })) {
       return this.state.audit(delivery.profile, "todoist_pair_sync_control_blocked", { taskId: task.id, eventId: existingEvent?.id || mapping?.eventId });
     }
+    // A surviving exact Todoist project mapping can restore a missing Calendar
+    // link without changing the recurring rule or field baseline. Do this
+    // before native-series paths that may otherwise return early. Require the
+    // mapped master, project, task and live cadence to agree, then use the
+    // master's current ETag and verify the provider readback.
+    if (lifecycle.action === "upsert" && task.due?.is_recurring
+      && existingEvent && mapping && isTodoistNativeSeries(mapping)
+      && existingEvent.extendedProperties?.shared?.todoistPhaseBVersion === "1"
+      && mapping.profile === delivery.profile && mapping.taskId === task.id
+      && mapping.projectId === profiles[delivery.profile].todoistProjectId
+      && task.project_id === profiles[delivery.profile].todoistProjectId
+      && mapping.eventId === existingEvent.id && mapping.masterEventId === existingEvent.id
+      && mapping.seriesId === task.id && existingEvent.status !== "cancelled"
+      && !existingEvent.recurringEventId && Boolean(existingEvent.recurrence?.length)
+      && Boolean(todoistRecurrenceToRrule(task)
+        && calendarRuleMatches(existingEvent, todoistRecurrenceToRrule(task)!)
+        && recurrenceAnchorMatches(existingEvent))) {
+      const shared = existingEvent.extendedProperties?.shared || {};
+      const conflicts = (shared.taskId !== undefined && shared.taskId !== task.id)
+        || (shared.syncTaskId !== undefined && shared.syncTaskId !== task.id)
+        || (shared.syncSeriesId !== undefined && shared.syncSeriesId !== task.id)
+        || (shared.syncMasterEventId !== undefined && shared.syncMasterEventId !== existingEvent.id)
+        || (shared.syncProfile !== undefined && shared.syncProfile !== delivery.profile)
+        || (shared.syncCalendarId !== undefined && shared.syncCalendarId !== profiles[delivery.profile].calendarId);
+      if (conflicts) {
+        return this.state.audit(delivery.profile, "todoist_calendar_series_correlation_conflict", {
+          taskId: task.id, masterEventId: existingEvent.id,
+        });
+      }
+      const missing = shared.taskId !== task.id || shared.syncTaskId !== task.id
+        || shared.syncSeriesId !== task.id || shared.syncMasterEventId !== existingEvent.id
+        || shared.syncProfile !== delivery.profile
+        || shared.syncCalendarId !== profiles[delivery.profile].calendarId;
+      if (missing && modeAllowsMutations(delivery, await this.state.mutationAllowed(delivery.profile))) {
+        if (!existingEvent.etag || typeof calendar.ensureTaskCorrelation !== "function") {
+          throw new SafeProviderReplayError("Exact Todoist series correlation repair is not safely writable");
+        }
+        const correlated = await calendar.ensureTaskCorrelation(existingEvent.id, task.id, task.id, mapping, existingEvent.etag);
+        const verified = correlated.extendedProperties?.shared || {};
+        if (correlated.id !== existingEvent.id || verified.taskId !== task.id
+          || verified.syncTaskId !== task.id || verified.syncSeriesId !== task.id
+          || verified.syncMasterEventId !== existingEvent.id
+          || verified.syncProfile !== delivery.profile
+          || verified.syncCalendarId !== profiles[delivery.profile].calendarId) {
+          throw new SafeProviderReplayError("Exact Todoist series correlation repair did not verify");
+        }
+        await this.state.recordMutation(delivery.profile);
+        existingEvent = correlated;
+        await this.state.audit(delivery.profile, "todoist_calendar_series_correlation_recovered", {
+          taskId: task.id, masterEventId: correlated.id,
+        });
+      }
+    }
     // Calendar correlation can outlive a missing Todoist project comment. Use
     // the exact task and master IDs on that surviving provider object to
     // restore the recurring mapping, then refresh Calendar's mirrored fields.

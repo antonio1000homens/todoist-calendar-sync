@@ -512,6 +512,51 @@ test("content-only edit keeps the existing Todoist recurrence anchor", async () 
   assert.equal(state.mapping.activeInstanceId, undefined);
 });
 
+test("an exact Todoist project mapping restores a missing Calendar series correlation", async () => {
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const initialMapping = { ...mapping(), projectId };
+  const oldTask = { ...recurringTask("2026-09-14"), project_id: projectId };
+  const task = { ...recurringTask("2026-09-14", "Water indoor plants", "2026-09-14T10:05:00Z"),
+    project_id: projectId };
+  const { state, sync, events, calendar } = fixture({ initialMapping });
+  const master = events.get(MASTER_ID);
+  master.extendedProperties.shared.todoistPhaseBVersion = "1";
+  delete master.extendedProperties.shared.taskId;
+  events.set(MASTER_ID, master);
+  const repaired = [];
+  calendar.ensureTaskCorrelation = async (eventId, taskId, expectedTaskId, currentMapping, expectedEtag) => {
+    assert.equal(eventId, MASTER_ID);
+    assert.equal(taskId, TASK_ID);
+    assert.equal(expectedTaskId, TASK_ID);
+    assert.equal(currentMapping.masterEventId, MASTER_ID);
+    assert.equal(expectedEtag, events.get(MASTER_ID).etag);
+    const current = events.get(eventId);
+    const shared = { ...(current.extendedProperties?.shared || {}), taskId, syncTaskId: taskId,
+      syncSeriesId: taskId, syncEventId: eventId, syncMasterEventId: eventId, syncProfile: PROFILE,
+      syncCalendarId: profiles[PROFILE].calendarId, syncSchemaVersion: "2" };
+    const next = { ...current, etag: `correlation-${repaired.length + 1}`,
+      extendedProperties: { ...current.extendedProperties, shared } };
+    events.set(eventId, next);
+    repaired.push(eventId);
+    return structuredClone(next);
+  };
+  calendar.patchEventMetadataIfUnchanged = async (eventId, etag, patch) => {
+    const current = events.get(eventId);
+    assert.equal(current.etag, etag);
+    const next = { ...current, ...patch, etag: `metadata-${repaired.length + 1}` };
+    events.set(eventId, next);
+    return structuredClone(next);
+  };
+
+  await sync.process(delivery(task, oldTask));
+
+  assert.ok(repaired.length >= 1, "the missing link is repaired from the exact project mapping");
+  assert.equal(events.get(MASTER_ID).extendedProperties.shared.taskId, TASK_ID);
+  assert.equal(events.get(MASTER_ID).extendedProperties.shared.syncTaskId, TASK_ID);
+  assert.equal(events.get(MASTER_ID).extendedProperties.shared.syncMasterEventId, MASTER_ID);
+  assert.ok(state.audits.some(record => record.action === "todoist_calendar_series_correlation_recovered"));
+});
+
 test("unsupported Todoist recurrence edits leave the existing Calendar master and mapping intact", async () => {
   const oldTask = recurringTask("2026-09-14");
   const task = recurringTask("2026-09-14", "Water plants", "2026-09-14T10:09:00Z");
