@@ -13,10 +13,10 @@ const EXPECTED_DATE = "2027-03-15";
 
 function dueSummary(task) {
   const due = task?.due;
-  const flatDuePresent = task && ["due_date", "due_datetime", "due_string", "due_timezone", "is_recurring"]
-    .some(key => Object.hasOwn(task, key));
-  if (!due && !flatDuePresent) return null;
+  const flatDueFields = ["due_date", "due_datetime", "due_string", "due_timezone", "is_recurring"];
+  const flatDuePresent = Boolean(task && flatDueFields.some(key => Object.hasOwn(task, key)));
   return {
+    present: Boolean(due || flatDuePresent),
     isRecurring: typeof due?.is_recurring === "boolean" ? due.is_recurring
       : typeof task?.is_recurring === "boolean" ? task.is_recurring : null,
     string: typeof due?.string === "string" ? due.string
@@ -28,6 +28,8 @@ function dueSummary(task) {
     timezone: typeof due?.timezone === "string" ? due.timezone
       : typeof task?.due_timezone === "string" ? task.due_timezone : null,
     shape: due ? "nested_due" : "rest_v1_flat_due",
+    flatDueFieldPresence: Object.fromEntries(flatDueFields.map(key => [key, Boolean(task && Object.hasOwn(task, key))])),
+    nestedDueIsNull: task?.due === null,
   };
 }
 
