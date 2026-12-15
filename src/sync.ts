@@ -8,7 +8,7 @@ import { attachProjectCommentReference, buildProjectMappingIndex,
   upsertProjectMappingComment, serializeMappingComment, migrateLegacyMetadataComment, MetadataMigrationDeferred } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, withTodoistInventoryScope, readScopedExactState, invalidateScopedExactState, resolveLiveRecurringCalendarAlias, AmbiguousCalendarLinkError } from "./providers.js";
 import { StateRepository } from "./repository.js";
-import { ReconciliationItemError } from "./reconciliation-diagnostics.js";
+import { ProviderMappingInventoryError, ReconciliationItemError } from "./reconciliation-diagnostics.js";
 import { normalizedDescription, normalizedStart, normalizedText } from "./security.js";
 import {
   calendarRuleMatches,
@@ -1779,9 +1779,16 @@ export class Synchronizer {
 
   private async providerCommentMappings(profile: Profile, todoist: Todoist): Promise<Mapping[]> {
     const projectId = profiles[profile].todoistProjectId;
-    const index = typeof todoist.getProjectMappingIndex === "function"
-      ? await todoist.getProjectMappingIndex(projectId)
-      : buildProjectMappingIndex(await todoist.listProjectComments(projectId));
+    let index;
+    try {
+      index = typeof todoist.getProjectMappingIndex === "function"
+        ? await todoist.getProjectMappingIndex(projectId)
+        : buildProjectMappingIndex(await todoist.listProjectComments(projectId));
+    } catch (error) {
+      const status = Number((error as {status?:unknown})?.status);
+      throw new ProviderMappingInventoryError(profile, projectId, "list_project_comments",
+        Number.isInteger(status) && status >= 400 && status < 600 ? status : undefined, undefined, {cause:error});
+    }
     return index.parsed
       .filter(entry => entry.payload.profile === profile
         && entry.payload.projectId === profiles[profile].todoistProjectId)
@@ -1889,11 +1896,6 @@ export class Synchronizer {
   }
 
   async providerMappingByTaskAnyProfile(taskId: string): Promise<Mapping | undefined> {
-    const clients = await this.clients("home");
-    if (!this.providerCommentReaderAvailable(clients.todoist)) {
-      if (this.isLegacyTestAdapter(clients.todoist)) return this.state.getMappingByTaskAnyProfile(taskId);
-      throw new Error("Todoist project comment correlation API unavailable");
-    }
     const candidates: Mapping[] = [];
     for (const profile of Object.keys(profiles) as Profile[]) {
       // Cross-profile ownership checks need the stable task/master pair only.
@@ -1909,8 +1911,6 @@ export class Synchronizer {
       throw new Error(`Todoist task ${taskId} has provider mapping comments in multiple profiles`);
     }
     if (candidates[0]) return candidates[0];
-    if (this.isLegacyTestAdapter(clients.todoist) && typeof this.state.listMappings === "function")
-      return this.state.getMappingByTaskAnyProfile(taskId);
     return undefined;
   }
 

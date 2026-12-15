@@ -11,7 +11,7 @@ import { AmbiguousCalendarLinkError, GoogleCalendar, Todoist } from "./providers
 import { StateRepository } from "./repository.js";
 import { reviewCaseEvidenceIds } from "./deleted-review-identities.js";
 import { isMutationBudgetExhausted } from "./mutation-budget.js";
-import { CalendarDurationConflictError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
+import { CalendarDurationConflictError, ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
 import { normalizedText } from "./security.js";
 import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasCanonicalState, startsMatch, Synchronizer, toCalendarEvent, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
@@ -483,7 +483,15 @@ export class SnapshotReconciler {
   }
 
   private async providerCommentMappings(profile: Profile, todoist: Todoist): Promise<Mapping[]> {
-    return buildProjectMappingIndex(await todoist.listProjectComments(profiles[profile].todoistProjectId)).parsed
+    const projectId = profiles[profile].todoistProjectId;
+    let comments;
+    try { comments = await todoist.listProjectComments(projectId); }
+    catch (error) {
+      const status = Number((error as {status?:unknown})?.status);
+      throw new ProviderMappingInventoryError(profile, projectId, "list_project_comments",
+        Number.isInteger(status) && status >= 400 && status < 600 ? status : undefined, undefined, {cause:error});
+    }
+    return buildProjectMappingIndex(comments).parsed
       .filter(entry => entry.payload.profile === profile && entry.payload.projectId === profiles[profile].todoistProjectId)
       .map(mappingFromProjectMappingComment);
   }
@@ -549,18 +557,12 @@ export class SnapshotReconciler {
   }
 
   private async providerMappingByTaskAnyProfile(taskId: string): Promise<Mapping | undefined> {
-    const client = (await this.clients("home")).todoist;
-    if (typeof client.listProjectComments !== "function") {
-      if (this.isLegacyTestAdapter(client)) for (const profile of Object.keys(profiles) as Profile[]) {
-        const mapping = await this.legacyMappingByTask(profile, taskId);
-        if (mapping) return mapping;
-      }
-      if (!(this.isLegacyTestAdapter(client))) throw new Error("Todoist project comment correlation API unavailable");
-      return undefined;
+    const values: Mapping[] = [];
+    for (const profile of Object.keys(profiles) as Profile[]) {
+      const value = await this.providerMappingByTask(profile, taskId);
+      if (value) values.push(value);
     }
-    const values = (await Promise.all((Object.keys(profiles) as Profile[]).map(async profile =>
-      this.providerMappingByTask(profile, taskId)))).filter((value): value is Mapping => Boolean(value));
-    if (values.length > 1) return undefined;
+    if (values.length > 1) throw new Error(`Todoist task ${taskId} has provider mappings in multiple profiles`);
     return values[0];
   }
 

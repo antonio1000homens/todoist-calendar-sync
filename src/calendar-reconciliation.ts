@@ -26,7 +26,7 @@ import {
 import { normalizedDescription, normalizedText } from "./security.js";
 import { hasLegacyRawMetadata, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
-import { ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
+import { ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
 import { calendarEventHasElapsed, calendarOwnedMetadataResolution, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist } from "./todoist-recurrence.js";
@@ -152,8 +152,12 @@ export async function reconcileUnmappedCalendar(
     return summary;
   }
 
-  const pair = await createBudgetedClientFactory(mutationBudget, clientFactory)(profile);
-  const mappingSync = new Synchronizer(state, undefined, async () => pair);
+  const profileClients = createBudgetedClientFactory(mutationBudget, clientFactory);
+  const pair = await profileClients(profile);
+  // Cross-profile ownership checks must use the credentials and project from
+  // each profile's own provider pair. Reusing the active profile pair turns
+  // an unrelated project 404 into either false absence or false failure.
+  const mappingSync = new Synchronizer(state, undefined, async candidateProfile => profileClients(candidateProfile));
   const tasks = await pair.todoist.listTasks();
   const snapshot = await pair.calendar.listDelta();
   const eventsById = new Map(snapshot.items.map((event) => [event.id, event]));
@@ -1191,6 +1195,12 @@ export async function reconcileUnmappedCalendar(
         summary.blocked += 1;
         logEvent("calendar_snapshot_reconcile_cleanup_blocked", { profile, ...detail }, "reconciliation");
         await state.audit(profile, "calendar_snapshot_reconcile_cleanup_blocked", detail);
+      } else if (error instanceof ProviderMappingInventoryError) {
+        const detail = reconciliationFailureDetails(new ReconciliationItemError(error, { stage: "calendar", eventId: event.id }));
+        summary.blocked += 1;
+        logEvent("calendar_snapshot_reconcile_item_failed", { profile, ...detail }, "reconciliation");
+        try { await state.audit(profile, "calendar_snapshot_reconcile_item_failed", detail); }
+        catch { logEvent("calendar_snapshot_reconcile_failure_audit_failed", { profile, ...detail }, "reconciliation"); }
       } else if (!isMutationBudgetExhausted(error)) {
         const failure = new ReconciliationItemError(error, { stage: "calendar", eventId: event.id });
         const detail = reconciliationFailureDetails(failure);
