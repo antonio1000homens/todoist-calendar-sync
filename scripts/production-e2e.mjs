@@ -309,10 +309,17 @@ async function readCorrelationRecoveryState({ profile, config, calendar, todoist
     calendar.getEvent(eventId), todoist.getTask(taskId),
     providerMapping(todoist, config.todoistProjectId, eventId, taskId),
   ]);
-  const actualScheduleFingerprint = await recurrenceScheduleFingerprint(calendar, event);
+  const common = { task, event, mapping, profile, config, taskId, eventId, latestDescription, expectedDue,
+    expectedRecurrence, expectedStart, expectedEnd, expectedScheduleFingerprint };
+  const basic = correlationReadbackComparisons({ ...common, actualScheduleFingerprint: "" });
+  const scheduleReady = basic.taskDescriptionMatches && basic.calendarDescriptionMatches
+    && basic.correlationMatches && basic.dueMatches && basic.recurrenceMatches
+    && basic.metadataBaselineMatchesTodoist && basic.metadataBaselineMatchesCalendar
+    && (!mapping?.syncBaseline || (basic.syncBaselineMatchesTodoist && basic.syncBaselineMatchesCalendar));
+  const actualScheduleFingerprint = scheduleReady
+    ? await recurrenceScheduleFingerprint(calendar, event) : "";
   return { event, task, mapping, checks: correlationReadbackComparisons({
-    task, event, mapping, profile, config, taskId, eventId, latestDescription, expectedDue,
-    expectedRecurrence, expectedStart, expectedEnd, expectedScheduleFingerprint, actualScheduleFingerprint,
+    ...common, actualScheduleFingerprint,
   }) };
 }
 
