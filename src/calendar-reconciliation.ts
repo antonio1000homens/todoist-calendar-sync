@@ -798,7 +798,11 @@ export async function reconcileUnmappedCalendar(
         if (!matchesRuleAtActive && !matchesCalendarOwnedRecurringRule(currentTask, recurrence, seriesTimeZone)) {
           const baseline = existingMapping.syncBaseline;
           const observed = providerSyncBaseline(currentTask, active, master);
-          const recurrenceChanges = providerRecurrenceChanges(currentTask, master, baseline, existingMapping);
+          const occurrenceIdentity = {
+            originalStart: active.originalStartTime?.dateTime || active.originalStartTime?.date,
+            activeEffectiveStart: active.start?.dateTime || active.start?.date,
+          };
+          const recurrenceChanges = providerRecurrenceChanges(currentTask, master, baseline, occurrenceIdentity);
           const authority = calendarRecurrenceRepairAuthority(existingMapping, currentTask, master);
           const competing = recurringTaskIdentityCandidates(active, tasks).filter(id => id !== currentTask.id);
           if (!baseline?.todoist.due || !baseline.todoist.recurrence || !recurrenceChanges
@@ -819,7 +823,7 @@ export async function reconcileUnmappedCalendar(
           if (!await canMutate(master.id, currentTask.id)) return;
           const liveTask = await pair.todoist.getTask(currentTask.id);
           const liveObserved = providerSyncBaseline(liveTask, active, master);
-          const liveRecurrenceChanges = providerRecurrenceChanges(liveTask, master, baseline, existingMapping);
+          const liveRecurrenceChanges = providerRecurrenceChanges(liveTask, master, baseline, occurrenceIdentity);
           if (liveTask.updated_at !== currentTask.updated_at
             || liveObserved.todoist.due !== observed.todoist.due
             || !liveRecurrenceChanges || liveRecurrenceChanges.todoistChanged) {

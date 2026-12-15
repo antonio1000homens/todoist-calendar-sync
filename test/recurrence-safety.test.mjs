@@ -608,6 +608,99 @@ test("Calendar series rule edit updates the exact native Todoist task in place",
   assert.equal(state.audits.some((entry) => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
 });
 
+test("Calendar-owned four-week rule accepts a moved historical occurrence and stays a no-op", async () => {
+  const taskId = "four-week-moved-occurrence-task";
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "four-week-master-v1",
+    updated: "2026-12-15T17:00:00Z", summary: "Four-week review", description: "Keep series notes",
+    start: { dateTime: "2026-12-03T10:00:00+00:00", timeZone: "Europe/London" },
+    end: { dateTime: "2026-12-03T11:00:00+00:00", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4;BYDAY=TH"],
+    extendedProperties: { shared: { taskId, syncSeriesId: SERIES, syncMasterEventId: MASTER,
+      syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId, syncTaskId: taskId,
+      syncEventId: MASTER, syncSchemaVersion: "2" } } };
+  const active = { id: "four-week-instance-dec31", status: "confirmed", recurringEventId: MASTER,
+    iCalUID: SERIES, etag: "four-week-instance-v1",
+    originalStartTime: { dateTime: "2026-12-31T10:00:00+00:00" },
+    start: { dateTime: "2027-01-08T10:00:00+00:00", timeZone: "Europe/London" },
+    end: { dateTime: "2027-01-08T11:00:00+00:00", timeZone: "Europe/London" },
+    summary: master.summary, description: master.description };
+  const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId,
+    content: master.summary, description: master.description, updated_at: "2026-12-15T17:01:00Z",
+    due: { datetime: "2027-01-08T10:00:00+00:00", timezone: "Europe/London",
+      string: "every 4 weeks at 10am", is_recurring: true } };
+  const link = { ...linkFor(active, taskId), syncedTitle: task.content, syncedDescription: task.description,
+    syncedDue: task.due.datetime, activeInstanceId: active.id,
+    originalStart: active.originalStartTime.dateTime, activeEffectiveStart: active.start.dateTime };
+  link.syncBaseline = providerSyncBaseline(task, active, master);
+  const state = new FakeState(link);
+  state.storeMapping({ ...mappingFromLink(link), projectId: task.project_id, calendarId: profiles[PROFILE].calendarId });
+  state.links[0].syncBaseline = structuredClone(link.syncBaseline);
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const delivery = { id: "four-week-calendar-only-replay", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-15T17:02:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { update_intent: "item_updated" } }) };
+  await sync.process(delivery);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"
+    && entry.detail.reason === "native_rule_changed_or_unsupported"), false, JSON.stringify(state.audits));
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(tasks.get(taskId).id, taskId);
+  assert.equal(tasks.get(taskId).due.datetime, "2027-01-08T10:00:00+00:00");
+  const resolvedMapping = await sync.providerMappingByTask(PROFILE, taskId, clients.todoist);
+  assert.ok(resolvedMapping?.originalStart?.startsWith("2026-12-31"));
+  assert.equal(await sync.verifyTodoistSeriesPair(PROFILE, taskId, MASTER, clients.calendar, clients.todoist, {
+    taskUpdatedAt: task.updated_at, masterUpdated: master.updated, mapping: resolvedMapping,
+  }), "converged", "readback verifies recurrence against the moved exception's immutable original start");
+  const commentBeforeReplay = clients.projectComments[0].content;
+  await sync.process({ ...delivery, id: "four-week-no-op-replay" });
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.projectComments[0].content, commentBeforeReplay);
+});
+
+test("finite weekly end mismatch preserves the native Todoist recurrence and advancement", async () => {
+  const taskId = "finite-weekly-unbounded-native-task";
+  const makeInstance = date => ({ id: `finite-weekly-${date}`, status: "confirmed", recurringEventId: MASTER,
+    iCalUID: SERIES, originalStartTime: { date }, start: { date }, end: { date: addDay(date) },
+    summary: "Finite weekly series", description: "Keep completion progress" });
+  const instances = [makeInstance("2026-12-03"), makeInstance("2026-12-10"), makeInstance("2026-12-17")];
+  const active = instances[1];
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "finite-weekly-master-v1",
+    updated: "2026-12-15T18:00:00Z", summary: active.summary, description: active.description,
+    start: { date: "2026-12-03" }, end: { date: "2026-12-04" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=3"],
+    extendedProperties: { shared: { taskId, syncSeriesId: SERIES, syncMasterEventId: MASTER,
+      syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId, syncTaskId: taskId,
+      syncEventId: MASTER, syncSchemaVersion: "2" } } };
+  for (const instance of instances) { instance.summary = master.summary; instance.description = master.description; }
+  const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId,
+    content: master.summary, description: master.description, updated_at: "2026-12-15T18:01:00Z",
+    due: { date: "2026-12-10", string: "every Thursday", is_recurring: true } };
+  const link = { ...linkFor(active, taskId), syncedTitle: task.content, syncedDescription: task.description,
+    syncedDue: "2026-12-10", activeInstanceId: active.id,
+    originalStart: active.originalStartTime.date, activeEffectiveStart: active.start.date };
+  link.syncBaseline = providerSyncBaseline(task, active, master);
+  const state = new FakeState(link);
+  state.storeMapping({ ...mappingFromLink(link), projectId: task.project_id, calendarId: profiles[PROFILE].calendarId });
+  state.links[0].syncBaseline = structuredClone(link.syncBaseline);
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, instances, tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const resolvedMapping = await sync.providerMappingByTask(PROFILE, taskId, clients.todoist);
+  assert.equal(await sync.verifyTodoistSeriesPair(PROFILE, taskId, MASTER, clients.calendar, clients.todoist, {
+    taskUpdatedAt: task.updated_at, masterUpdated: master.updated, mapping: resolvedMapping,
+  }), "unsupported");
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.todoistRecurringUpdates.length, 0);
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(tasks.get(taskId).due.date, "2026-12-10");
+  assert.ok(state.audits.some(entry => entry.action === "todoist_recurrence_finite_boundary_not_mirrored"
+    && entry.detail.existingMirrorPreserved === true));
+});
+
 test("Calendar recurrence echoes cannot overwrite metadata on a Todoist Phase B series", async () => {
   const start = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const active = { ...instance("phase-b-current", start, addDay(start)),

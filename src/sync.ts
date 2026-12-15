@@ -42,6 +42,7 @@ import {
   isPhaseCNativeCandidate,
   matchesCalendarOwnedRecurringRule,
   matchesCalendarOwnedRecurringRuleAtOccurrence,
+  matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence,
   matchesCalendarOwnedRecurringTask,
   resolveCalendarTimeZone,
 } from "./calendar-owned-todoist-recurrence.js";
@@ -1668,9 +1669,54 @@ export class Synchronizer {
       || mapping?.taskId !== taskId || mapping?.masterEventId !== masterEventId) reasons.push("mapping_identity_mismatch");
     if (!task.due?.is_recurring || master.status === "cancelled" || !master.recurrence?.length)
       reasons.push("recurrence_object_not_live");
-    if (!calendarRecurrenceMatchesTodoist(master, task)) reasons.push("recurrence_rule_mismatch");
+    let recurrenceMatches = calendarRecurrenceMatchesTodoist(master, task);
+    let finiteBoundaryMismatch = false;
+    if (!recurrenceMatches && expectedRule && task.due?.is_recurring
+      && typeof calendar.listInstancesInWindow === "function") {
+      // The task due may be the effective date of a moved Calendar exception,
+      // while recurrence identity remains its historical originalStartTime.
+      // Compare the rule at that exact live occurrence before declaring drift.
+      const due = taskDateTime(task) || task.due.date;
+      if (due) {
+        let zone = master.start?.timeZone || task.due.timezone;
+        let instances: CalendarEvent[];
+        if (finiteWeeklyCalendarRuleCandidate(master, zone) && typeof calendar.listInstances === "function")
+          instances = await calendar.listInstances(master.id);
+        else instances = await listBoundedRecurrenceInstances(calendar, master.id, due);
+        const candidates = instances.filter(instance => instance.status === "confirmed"
+          && instance.recurringEventId === master.id && startsMatch(instance, task));
+        if (candidates.length === 1) {
+          const listed = candidates[0];
+          const active = await calendar.getEvent(listed.id);
+          if (active.id === listed.id && active.etag === listed.etag
+            && active.status === "confirmed" && active.recurringEventId === master.id
+            && sameOccurrenceStart(recurrenceOriginalStart(active), recurrenceOriginalStart(listed))) {
+            const [calendarTimeZone, todoistTimeZone] = await Promise.all([
+              zone ? Promise.resolve(zone) : calendar.getTimeZone(), todoist.getTimeZone(),
+            ]);
+            if (calendarTimeZone === todoistTimeZone) {
+              const recurrence = await verifiedCalendarOwnedRecurrence(master, instances, calendarTimeZone,
+                calendar.listExplicitSeriesExceptions?.bind(calendar));
+              recurrenceMatches = Boolean(recurrence
+                && matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, recurrence, calendarTimeZone));
+              finiteBoundaryMismatch = Boolean(!recurrenceMatches && recurrence
+                && finiteWeeklyCalendarRuleCandidate(master, calendarTimeZone)
+                && matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(task, active, recurrence, calendarTimeZone));
+            }
+          }
+        }
+      }
+    }
+    if (!recurrenceMatches) reasons.push("recurrence_rule_mismatch");
     if (!exactSeriesId || !exactMappingEvent || !exactMasterCorrelation) reasons.push("provider_correlation_mismatch");
     if (reasons.length) {
+      if (finiteBoundaryMismatch && reasons.length === 1 && reasons[0] === "recurrence_rule_mismatch") {
+        await this.state.audit(profile, "todoist_recurrence_finite_boundary_not_mirrored", {
+          taskId, masterEventId, existingMirrorPreserved: true,
+          outcome: "unsupported", nonBlocking: true,
+        });
+        return "unsupported";
+      }
       if (task.due?.is_recurring && !expectedRule
         && reasons.length === 1 && reasons[0] === "recurrence_rule_mismatch") {
         await this.state.audit(profile, "todoist_recurrence_unsupported_rule", {
@@ -4549,7 +4595,9 @@ export class Synchronizer {
     if (mappedTask?.due?.is_recurring && existing?.taskId === mappedTask.id && existing.syncBaseline
       && occurrenceTimingWinner(existing, active, mappedTask) === "todoist"
       && !instances.some(instance => instance.id !== active.id && instance.status === "confirmed" && startsMatch(instance, mappedTask))) {
-      const changes = providerRecurrenceChanges(mappedTask, master, existing.syncBaseline, existing);
+      const changes = providerRecurrenceChanges(mappedTask, master, existing.syncBaseline, {
+        originalStart: recurrenceOriginalStart(active), activeEffectiveStart: eventEffectiveStart(active),
+      });
       if (changes && !changes.todoistChanged && !changes.calendarChanged) {
         await this.state.audit(delivery.profile, "calendar_recurrence_active_todoist_due_preserved", {
           taskId: mappedTask.id, eventId: active.id, masterEventId: master.id,
@@ -4598,7 +4646,9 @@ export class Synchronizer {
       }
       const baseline = providerMapping?.syncBaseline;
       const observed = providerSyncBaseline(task, active, master);
-      const recurrenceChanges = providerRecurrenceChanges(task, master, baseline, providerMapping);
+      const occurrenceIdentity = { originalStart: recurrenceOriginalStart(active),
+        activeEffectiveStart: eventEffectiveStart(active) };
+      const recurrenceChanges = providerRecurrenceChanges(task, master, baseline, occurrenceIdentity);
       const calendarWinsConcurrentRuleEdit = Boolean(recurrenceChanges?.todoistChanged
         && recurrenceChanges.calendarChanged
         && recurrenceEditWinner(task.updated_at, master.updated) === "calendar");
@@ -4627,7 +4677,7 @@ export class Synchronizer {
       const [liveTask, liveMaster] = await Promise.all([
         todoist.getTask(task.id), calendar.getEvent(master.id),
       ]);
-      const liveChanges = providerRecurrenceChanges(liveTask, master, baseline, providerMapping);
+      const liveChanges = providerRecurrenceChanges(liveTask, master, baseline, occurrenceIdentity);
       if (liveTask.updated_at !== priorTask.updated_at
         || liveMaster.etag !== master.etag || liveMaster.updated !== master.updated
         || liveMaster.id !== master.id || liveMaster.status !== master.status
