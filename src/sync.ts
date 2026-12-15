@@ -215,6 +215,13 @@ function localDateTime(value: string, timeZone: string): string {
   return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}:${values.second}`;
 }
 
+function localCalendarDate(value: string | undefined, timeZone: string): string | undefined {
+  if (!value) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const local = localDateTime(value, timeZone);
+  return /^\d{4}-\d{2}-\d{2}T/.test(local) ? local.slice(0, 10) : undefined;
+}
+
 function occurrenceDueInstant(value: string, timeZone?: string): number {
   if (hasOffset(value) || /^\d{4}-\d{2}-\d{2}$/.test(value)) return Date.parse(value);
   if (!timeZone || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(value)) return NaN;
@@ -1049,7 +1056,7 @@ export class Synchronizer {
 
   async persistProviderMapping(mapping: Mapping, todoist?: Todoist, guard?: {
     masterEtag: string; task: TodoistTask; occurrence: CalendarEvent; previous?: Mapping;
-  }, observed?: Mapping): Promise<Mapping> {
+  }, observed?: Mapping, observedOccurrence?: CalendarEvent): Promise<Mapping> {
     const projectId = mapping.projectId || profiles[mapping.profile].todoistProjectId;
     let next: Mapping = { ...mapping, projectId, calendarId: profiles[mapping.profile].calendarId };
     delete next.recurrenceOwner;
@@ -1073,9 +1080,17 @@ export class Synchronizer {
         next.masterEventId && next.masterEventId !== next.eventId
           ? clients.calendar.getEvent(next.masterEventId) : Promise.resolve(undefined),
       ]);
-      const active = next.activeInstanceId && next.activeInstanceId !== next.eventId
-        ? await clients.calendar.getEvent(next.activeInstanceId).catch(() => undefined)
-        : undefined;
+      let active: CalendarEvent | undefined;
+      if (observedOccurrence) {
+        active = await clients.calendar.getEvent(observedOccurrence.id);
+      } else if (next.activeInstanceId && next.activeInstanceId !== next.eventId) {
+        active = await clients.calendar.getEvent(next.activeInstanceId).catch(() => undefined);
+      }
+      if (observedOccurrence && (!active || active.id !== observedOccurrence.id || active.etag !== observedOccurrence.etag
+        || active.status !== "confirmed" || active.recurringEventId !== next.masterEventId
+        || !sameOccurrenceStart(recurrenceOriginalStart(active), recurrenceOriginalStart(observedOccurrence)))) {
+        throw new SafeProviderReplayError("Observed Calendar occurrence changed before mapping baseline write");
+      }
       if (active && (!next.masterEventId || active.recurringEventId !== next.masterEventId
         || active.status === "cancelled")) {
         throw new Error("Active Calendar occurrence does not belong to the correlated series");
@@ -2126,13 +2141,7 @@ export class Synchronizer {
     calendar: GoogleCalendar,
     todoist: Todoist,
   ): Promise<void> {
-    if (changedInstance.id !== mapping.activeInstanceId) {
-      return this.state.audit(delivery.profile, "calendar_recurrence_future_instance_deferred", {
-        masterEventId: mapping.masterEventId, eventId: changedInstance.id,
-        activeInstanceId: mapping.activeInstanceId,
-      });
-    }
-    if (!mapping.masterEventId || !mapping.seriesId || !mapping.originalStart) {
+    if (!mapping.masterEventId || !mapping.seriesId) {
       return this.state.audit(delivery.profile, "calendar_recurrence_instance_identity_unverified", {
         taskId: mapping.taskId, eventId: changedInstance.id,
       });
@@ -2145,8 +2154,7 @@ export class Synchronizer {
     }
     const originalStart = recurrenceOriginalStart(current);
     if (current.id !== changedInstance.id || current.status !== "confirmed"
-      || current.recurringEventId !== mapping.masterEventId || !originalStart
-      || compareLogicalStarts(originalStart, mapping.originalStart) !== 0) {
+      || current.recurringEventId !== mapping.masterEventId || !originalStart) {
       return this.state.audit(delivery.profile, "calendar_recurrence_instance_identity_unverified", {
         taskId: mapping.taskId, eventId: changedInstance.id, masterEventId: mapping.masterEventId,
       });
@@ -2171,27 +2179,68 @@ export class Synchronizer {
         taskId: mapping.taskId, masterEventId: mapping.masterEventId,
       });
     }
-    if (mapping.syncBaseline && occurrenceTimingWinner(mapping, current, task) === "todoist") {
-      return this.state.audit(delivery.profile, "calendar_recurrence_active_todoist_due_preserved", {
-        taskId: task.id, eventId: current.id, masterEventId: master.id,
-      });
-    }
     const timeZone = await this.verifiedCalendarRecurrenceTimeZone(delivery.profile, calendar, todoist, master, {
       seriesId: mapping.seriesId, masterEventId: master.id, taskId: task.id,
     });
     if (!timeZone) return;
+    const taskDue = taskDateTime(task) || task.due?.date;
+    const dueMatchesCurrent = Boolean(taskDue
+      && (sameOccurrenceStart(taskDue, eventEffectiveStart(current))
+        || sameOccurrenceStart(taskDue, originalStart)));
     const instances = finiteWeeklyCalendarRuleCandidate(master)
       ? await calendar.listInstances(master.id)
       : await listBoundedRecurrenceInstances(calendar, master.id, originalStart);
     const listedCurrent = instances.find((instance) => instance.id === current.id);
     if (!listedCurrent || listedCurrent.status !== "confirmed"
-      || compareLogicalStarts(recurrenceOriginalStart(listedCurrent) || "", originalStart) !== 0
-      || compareLogicalStarts(eventEffectiveStart(listedCurrent) || "", eventEffectiveStart(current) || "") !== 0) {
+      || compareLogicalStarts(recurrenceOriginalStart(listedCurrent) || "", originalStart) !== 0) {
       return this.state.audit(delivery.profile, "calendar_recurrence_instance_inventory_mismatch", {
         taskId: task.id, eventId: current.id, masterEventId: master.id,
       });
     }
-    const recurrence = await verifiedCalendarOwnedRecurrence(master, instances, timeZone,
+    let verifiedInstances = instances;
+    if (compareLogicalStarts(eventEffectiveStart(listedCurrent) || "", eventEffectiveStart(current) || "") !== 0) {
+      // Calendar's bounded expansion can briefly lag an exact instance read
+      // after a move/restore. Re-read the same instance and master after the
+      // inventory call; if both versions are still stable, use that exact
+      // provider object in the already bounded inventory.
+      const [currentReadback, masterReadback] = await Promise.all([
+        calendar.getEvent(current.id), calendar.getEvent(master.id),
+      ]);
+      if (currentReadback.etag !== current.etag || currentReadback.status !== "confirmed"
+        || currentReadback.recurringEventId !== master.id
+        || compareLogicalStarts(recurrenceOriginalStart(currentReadback) || "", originalStart) !== 0
+        || masterReadback.etag !== master.etag) {
+        return this.state.audit(delivery.profile, "calendar_recurrence_instance_inventory_mismatch", {
+          taskId: task.id, eventId: current.id, masterEventId: master.id,
+        });
+      }
+      verifiedInstances = instances.map(instance => instance.id === current.id ? currentReadback : instance);
+    }
+    const exactDueMatches = verifiedInstances.filter(instance => instance.status === "confirmed"
+      && instance.recurringEventId === master.id
+      && (startsMatch(instance, task) || sameOccurrenceStart(recurrenceOriginalStart(instance), taskDue)));
+    const baseline = mapping.syncBaseline;
+    const currentBaseline = providerSyncBaseline(task, current, master);
+    const todoistDueUnchanged = Boolean(taskDue && baseline
+      && currentBaseline.todoist.due === baseline.todoist.due);
+    const calendarStartChanged = Boolean(baseline
+      && currentBaseline.calendar.start !== baseline.calendar.start);
+    const dueDate = taskDue && localCalendarDate(taskDue, timeZone);
+    const sameDateInstances = dueDate ? verifiedInstances.filter(instance =>
+      instance.status === "confirmed" && instance.recurringEventId === master.id
+      && localCalendarDate(recurrenceOriginalStart(instance), timeZone) === dueDate) : [];
+    const sameDateFallback = exactDueMatches.length === 0
+      && todoistDueUnchanged && calendarStartChanged && sameDateInstances.length === 1
+      && sameDateInstances[0].id === current.id
+      && Date.parse(current.updated || "") > Date.parse(task.updated_at || "");
+    const exactCurrentMatch = dueMatchesCurrent && exactDueMatches.length === 1 && exactDueMatches[0].id === current.id;
+    if (exactDueMatches.length > 1 || (!exactCurrentMatch && !sameDateFallback)) {
+      return this.state.audit(delivery.profile, "calendar_recurrence_future_instance_deferred", {
+        taskId: task.id, eventId: current.id, masterEventId: master.id,
+        reason: exactDueMatches.length > 1 ? "outstanding_due_matches_multiple_instances" : "outstanding_occurrence_not_exactly_resolved",
+      });
+    }
+    const recurrence = await verifiedCalendarOwnedRecurrence(master, verifiedInstances, timeZone,
       calendar.listExplicitSeriesExceptions?.bind(calendar));
     if (!recurrence) {
       return this.state.audit(delivery.profile, "calendar_recurrence_unsupported_rule", {
@@ -2263,22 +2312,22 @@ export class Synchronizer {
       }
       await this.state.recordMutation(delivery.profile);
     }
+    const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+      activeEffectiveStart: _activeEffectiveStart, calendarProgressVersion: _calendarProgressVersion,
+      completedThroughOriginalStart: _completedThroughOriginalStart, ...stableMapping } = mapping;
     const nextMapping: Mapping = {
-      ...mapping,
+      ...stableMapping,
       eventId: mapping.eventId || master.id,
       taskId: task.id,
       seriesId: mapping.seriesId,
       masterEventId: master.id,
-      activeInstanceId: current.id,
-      originalStart,
-      activeEffectiveStart: eventEffectiveStart(current),
       syncedTitle: undefined,
       syncedDescription: undefined,
       metadataBaseline: nextMetadataBaseline,
       ...(eventEffectiveStart(current) ? { syncedDue: eventEffectiveStart(current) } : {}),
       updatedAt: new Date().toISOString(),
     };
-    await this.persistProviderMapping(nextMapping, todoist);
+    await this.persistProviderMapping(nextMapping, todoist, undefined, undefined, current);
     return this.state.audit(delivery.profile, currentStateMatches && metadataMatches
       ? "calendar_recurrence_active_instance_noop" : "calendar_recurrence_active_exception_applied", {
       taskId: task.id, eventId: current.id, masterEventId: master.id,
@@ -2906,11 +2955,13 @@ export class Synchronizer {
       const candidate = await this.providerMappingByTask(delivery.profile, linkedTaskId, todoist);
       if (candidate?.masterEventId === event.recurringEventId) parentMapping = candidate;
     }
-    if (parentMapping && event.recurringEventId && event.status === "confirmed") {
-      const task = await todoist.getTask(parentMapping.taskId);
+    if (parentMapping && event.recurringEventId && event.status === "confirmed"
+      && nativeRecurrenceShape(parentMapping) !== "calendar") {
+      const todoistOwnedMapping = parentMapping;
+      const task = await todoist.getTask(todoistOwnedMapping.taskId);
       const knownDue = taskDateTime(task) || task.due?.date;
       const occurrenceStarts = [recurrenceOriginalStart(event), eventEffectiveStart(event)];
-      const knownStarts = [knownDue, parentMapping.syncedDue].filter((value): value is string => Boolean(value));
+      const knownStarts = [knownDue, todoistOwnedMapping.syncedDue].filter((value): value is string => Boolean(value));
       let exactCurrentOccurrence = knownStarts.some(start =>
         occurrenceStarts.some(occurrence => sameOccurrenceStart(start, occurrence)));
       if (!exactCurrentOccurrence && knownStarts.length && recurrenceOriginalStart(event)) {
@@ -2920,7 +2971,7 @@ export class Synchronizer {
           && knownStarts.some(start => sameOccurrenceStart(start, eventEffectiveStart(live)));
       }
       if (exactCurrentOccurrence) {
-        parentMapping = await this.resolveCurrentOccurrence(delivery.profile, parentMapping, todoist,
+        parentMapping = await this.resolveCurrentOccurrence(delivery.profile, todoistOwnedMapping, todoist,
           recurrenceOriginalStart(event) || eventEffectiveStart(event));
       }
     }
