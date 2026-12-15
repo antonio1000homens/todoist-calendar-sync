@@ -12,6 +12,7 @@
     "test:operator": "npm run build && node scripts/run-tests.mjs operator",
     "test:all": "npm run build && node scripts/run-tests.mjs all",
     "e2e:production": "npm run build --silent && node scripts/production-e2e.mjs",
+    "probe:todoist-recurrence": "npm run build --silent && node scripts/todoist-recurrence-due-probe.mjs",
     "e2e:production-erasure": "npm run build --silent && node scripts/production-erasure-e2e.mjs",
     "recur:phase-b:sandbox": "npm run build --silent && node scripts/phase-b-sandbox-capture.mjs",
     "migrate:profile-lookup-index": "npm run build --silent && node scripts/backfill-profile-lookup-index.mjs",

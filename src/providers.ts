@@ -1663,6 +1663,31 @@ export class Todoist {
     await this.request<void>(`/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
   }
 
+  /** Delete one disposable task outside the configured sync project only after
+   * its exact project and unique marker have been re-read. This is used by
+   * provider acceptance probes; ordinary sync cleanup must use deleteTask. */
+  async deleteTaskFromExactNonSyncProject(taskId: string, projectId: string, expectedContent: string): Promise<void> {
+    const syncProjectId = todoistProjectForToken(this.token);
+    if (!taskId || !projectId || !expectedContent || !syncProjectId || projectId === syncProjectId)
+      throw new Error("Disposable Todoist cleanup requires an exact non-sync project and content marker");
+    const current = await this.getTask(taskId);
+    if (current.id !== taskId || current.project_id !== projectId || current.content !== expectedContent
+      || current.is_deleted || current.is_completed || current.completed_at)
+      throw new Error("Disposable Todoist cleanup refused a changed or nonmatching task");
+    let deleteError: unknown;
+    try { await this.request<void>(`/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" }); }
+    catch (error) { deleteError = error; }
+    try {
+      const after = await this.getTask(taskId);
+      if (after.id === taskId) {
+        if (deleteError) throw deleteError;
+        throw new Error("Disposable Todoist cleanup did not remove the exact task");
+      }
+    } catch (error) {
+      if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
+    }
+  }
+
   async listProjectComments(projectId: string, refresh = false): Promise<TodoistCommentRecord[]> {
     const scope = todoistInventoryScope.getStore();
     const scopeKey = `${this.pacingKey}:${projectId}`;
