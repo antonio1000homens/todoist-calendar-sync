@@ -718,6 +718,16 @@ test("clears stale timed Todoist fields when Calendar becomes all-day", () => {
     description: "",
     due_string: "every Wednesday at 2:00pm starting 4 Nov 2026 ending 25 Nov 2026",
     due_lang: "en",
+    due_datetime: "2026-11-04T14:00:00Z",
+    due_timezone: "Europe/London",
+  });
+  assert.deepEqual(todoistTaskPayload({ content: "Annual", due: {
+    date: "2027-03-15", string: "every year", is_recurring: true,
+  } }), {
+    content: "Annual",
+    description: "",
+    due_string: "every year",
+    due_date: "2027-03-15",
   });
 });
 

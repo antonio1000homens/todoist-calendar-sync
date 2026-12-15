@@ -674,7 +674,8 @@ test("cancelled recurring master retains provider identity until state purge suc
   const active = instance("retry-active", "2099-09-17", "2099-09-18");
   const link = linkFor(active, { calendarProgressVersion: 1 });
   const state = new FakeState(link);
-  const clients = fakeClients(state, [active], link, { id: MASTER, status: "cancelled", iCalUID: SERIES });
+  const clients = fakeClients(state, [active], link, { id: MASTER, status: "cancelled", iCalUID: SERIES,
+    recurrence: ["RRULE:FREQ=DAILY"], extendedProperties: { shared: { taskId: link.taskId } } });
   const providerRequests=[];
   for (const [provider,client] of [["calendar",clients.calendar],["todoist",clients.todoist]]) {
     for (const name of Object.keys(client)) if (typeof client[name] === "function") {
@@ -689,6 +690,7 @@ test("cancelled recurring master retains provider identity until state purge suc
     assert.ok(input.eventIds.includes(MASTER));
     assert.ok(!input.eventIds.includes(active.id), "purge relies on stable master identity, not persisted occurrence identity");
     assert.ok(input.seriesIds.includes(SERIES));
+    assert.equal(input.verifiedLegacyRecurrenceEventId, MASTER);
     if (attempts === 1) throw new Error("injected purge failure");
     return true;
   };

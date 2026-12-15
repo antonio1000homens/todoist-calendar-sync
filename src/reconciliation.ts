@@ -84,7 +84,7 @@ interface ReconciliationStore {
 type ClientPair = { calendar: GoogleCalendar; todoist: Todoist };
 type ClientFactory = (profile: Profile) => Promise<ClientPair>;
 type RepairCurrentState = (delivery: Delivery) => Promise<void>;
-type ReconcileRecurrence = (profile: Profile) => Promise<RecurrenceReconciliationSummary | void>;
+type ReconcileRecurrence = (profile: Profile, calendarInventory?: CalendarEvent[]) => Promise<RecurrenceReconciliationSummary | void>;
 
 type ReconcileOutcome =
   | "noop"
@@ -712,9 +712,9 @@ export class SnapshotReconciler {
     throw failure;
   }
 
-  private async reconcileExistingRecurrence(profile: Profile): Promise<RecurrenceReconciliationSummary | void> {
-    if (this.reconcileRecurrence) return this.reconcileRecurrence(profile);
-    return new Synchronizer(this.state).reconcile(profile);
+  private async reconcileExistingRecurrence(profile: Profile, calendarInventory?: CalendarEvent[]): Promise<RecurrenceReconciliationSummary | void> {
+    if (this.reconcileRecurrence) return this.reconcileRecurrence(profile, calendarInventory);
+    return new Synchronizer(this.state).reconcile(profile, calendarInventory);
   }
 
   private reconcileDelivery(profile: Profile, task: TodoistTask, oldProjectId: string, suffix: string): Delivery {
@@ -2969,10 +2969,6 @@ export class SnapshotReconciler {
     // reconciliation gets a fresh provider inventory.
     this.clientPairs.clear();
     const clients = await this.clients(profile);
-    const recurrence = continuation?.recurrence
-      ?? (await this.reconcileExistingRecurrence(profile))
-      ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
-
     const tasks = (await clients.todoist.listTasks()).slice();
     // A partially handled task can disappear from the inventory between chunks.
     // Re-read its exact ID before treating absence as terminal; never recreate
@@ -2985,9 +2981,19 @@ export class SnapshotReconciler {
     tasks.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const taskById = new Map(tasks.map((task) => [task.id, task]));
     const mappings = (await this.providerMappings(profile, clients.todoist)).slice().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
-    await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
     const mappedTaskIds = new Set(mappings.map((mapping) => mapping.taskId));
     const unmappedTasks = tasks.filter((task) => !mappedTaskIds.has(task.id));
+    // One bounded Calendar snapshot serves recurrence alias recovery and the
+    // ordinary unmapped-candidate pass below. Do not fetch a second complete
+    // history inventory later in the same reconciliation.
+    const needsCalendarInventory = unmappedTasks.length > 0
+      || mappings.some(mapping => Boolean(mapping.seriesId && mapping.masterEventId));
+    let calendarInventory = needsCalendarInventory && typeof clients.calendar.listDelta === "function"
+      ? (await clients.calendar.listDelta()).items : undefined;
+    const recurrence = continuation?.recurrence
+      ?? (await this.reconcileExistingRecurrence(profile, calendarInventory))
+      ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
+    await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
     const counts = emptyCounts();
     if (!continuation?.recurrence && recurrence) {
       counts.recurrence_reported = 1;
@@ -3072,8 +3078,12 @@ export class SnapshotReconciler {
       ...(retryTaskId && mappedTaskIds.has(retryTaskId) ? [retryTaskId] : []),
     ])].filter(id=>!afterUnmappedTaskId || id>afterUnmappedTaskId).sort();
     let lastCompletedUnmappedId = afterUnmappedTaskId;
-    const calendarInventory = unmappedCandidates.length && typeof clients.calendar.listDelta === "function"
-      ? (await clients.calendar.listDelta()).items : undefined;
+    if (!calendarInventory && unmappedCandidates.length && typeof clients.calendar.listDelta === "function") {
+      // A retry-only continuation may not have appeared in the active task
+      // snapshot used above. Fetch once only if that exact candidate now needs
+      // discovery, then reuse the result for every remaining candidate.
+      calendarInventory = (await clients.calendar.listDelta()).items;
+    }
     for (let index = 0; index < unmappedCandidates.length; index += 1) {
       const taskId = unmappedCandidates[index], task = taskById.get(taskId);
       let outcome: ReconcileOutcome;

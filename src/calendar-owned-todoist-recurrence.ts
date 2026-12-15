@@ -498,7 +498,10 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
       || (fields.BYMONTH && fields.BYMONTH !== String(month))
       || (fields.BYMONTHDAY && fields.BYMONTHDAY !== String(day))) return undefined;
     return { ...base, frequency: "yearly", dayOfMonth: day, month,
-      dueString: `every ${interval > 1 ? `${interval} years` : `${day} ${monthNames[month - 1]}`}${timePhrase} starting ${startPhrase}` };
+      // The date in the starting clause anchors month/day. Todoist's REST
+      // update endpoint accepts this explicit cadence, while `every 15 Mar`
+      // can return HTTP 200 and silently remove a past-start task's due.
+      dueString: `every ${interval > 1 ? `${interval} years` : "year"}${timePhrase} starting ${startPhrase}` };
   }
   return undefined;
 }

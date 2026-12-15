@@ -1324,7 +1324,7 @@ test(`missing Calendar-native recurring mirror retires stale correlation, then f
   assert.equal(state.mappings[0].activeInstanceId, undefined);
   assert.equal(state.mappings[0].originalStart, undefined);
   assert.equal(clients.tasks[0].due.is_recurring, true);
-  assert.equal(clients.tasks[0].due.string, "every 15 Jan starting 15 Jan 2099");
+  assert.equal(clients.tasks[0].due.string, "every year starting 15 Jan 2099");
   await reconcileUnmappedCalendar("home",state,async()=>clients.pair);
   assert.equal(clients.created,1);
 });

@@ -13,6 +13,8 @@ const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MAX_ERASURE_AUDIT_PROJECTS=2048;
 const MAX_ERASURE_AUDIT_COMMENTS=100000;
 const MAX_TODOIST_INVENTORY_RESPONSE_BYTES=16*1024*1024;
+const MAX_CALENDAR_LIST_PAGES=40;
+const MAX_CALENDAR_LIST_EVENTS=100000;
 type TodoistInventoryScope = {
   comments: Map<string, Promise<TodoistCommentRecord[]>>;
   tasks: Map<string, Promise<TodoistTask[]>>;
@@ -573,15 +575,44 @@ export class GoogleCalendar {
   async listDelta(syncToken?: string): Promise<{ items: CalendarEvent[]; nextSyncToken?: string }> {
     const query = new URLSearchParams({ showDeleted: "true", singleEvents: "false", maxResults: "2500" });
     if (syncToken) query.set("syncToken", syncToken);
-    const items: CalendarEvent[] = [];
-    do {
+    const items = new Map<string, CalendarEvent>();
+    const seenPageTokens = new Set<string>();
+    for (let page = 0; page < MAX_CALENDAR_LIST_PAGES; page += 1) {
       const response = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events?${query}`,
       );
-      items.push(...(response.items || []));
-      if (response.nextPageToken) query.set("pageToken", response.nextPageToken);
-      else return { items, nextSyncToken: response.nextSyncToken };
-    } while (true);
+      if (response.items !== undefined && !Array.isArray(response.items))
+        throw new Error("Calendar inventory returned invalid items");
+      for (const event of response.items || []) {
+        if (!event || typeof event.id !== "string" || !event.id)
+          throw new Error("Calendar inventory returned an unidentified event");
+        const previous = items.get(event.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(event))
+          throw new Error("Calendar inventory returned conflicting versions of one event");
+        items.set(event.id, event);
+        if (items.size > MAX_CALENDAR_LIST_EVENTS)
+          throw new Error("Calendar inventory exceeded its event limit");
+      }
+      const next = response.nextPageToken;
+      if (next === undefined || next === null) {
+        if (response.nextSyncToken !== undefined
+          && (typeof response.nextSyncToken !== "string" || !response.nextSyncToken))
+          throw new Error("Calendar inventory returned an invalid sync token");
+        return { items: [...items.values()], nextSyncToken: response.nextSyncToken };
+      }
+      if (typeof next !== "string" || !next || seenPageTokens.has(next))
+        throw new Error("Calendar inventory returned an invalid or repeated page token");
+      if (page === MAX_CALENDAR_LIST_PAGES - 1)
+        throw new Error("Calendar inventory exceeded its page limit");
+      seenPageTokens.add(next);
+      query.set("pageToken", next);
+    }
+    throw new Error("Calendar inventory exceeded its page limit");
+  }
+
+  /** Complete, bounded one-snapshot event inventory for exact task-ID alias recovery. */
+  async listTaskLinkInventory(): Promise<CalendarEvent[]> {
+    return (await this.listDelta()).items;
   }
 
   /**
@@ -1931,6 +1962,14 @@ export function todoistTaskPayload(task: Omit<TodoistTask, "id">): Record<string
   if (task.due?.is_recurring && task.due.string) {
     payload.due_string = task.due.string;
     if (task.due.lang) payload.due_lang = task.due.lang;
+    // Keep the exact active occurrence alongside the rule. Parsing the rule
+    // alone can advance a past-start recurrence to its next future date.
+    if (task.due.datetime) {
+      payload.due_datetime = task.due.datetime;
+      payload.due_timezone = task.due.timezone || "Europe/London";
+    } else if (task.due.date) {
+      payload.due_date = task.due.date;
+    }
     return payload;
   }
   if (task.due?.datetime) {

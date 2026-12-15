@@ -307,6 +307,9 @@ function fakeClients(state, instances, tasks = new Map(), deltaEvent, extraEvent
     async listDelta() {
       return { items: deltaEvent ? [structuredClone(deltaEvent)] : [], nextSyncToken: "sync-next" };
     },
+    async listTaskLinkInventory() {
+      return [...events.values()].map(event => structuredClone(event));
+    },
     async deleteEvent(id) {
       calendarDeletes.push(id);
       events.delete(id);
@@ -674,6 +677,369 @@ test("scheduled reconciliation repairs a missing project mapping from the exact 
   assert.equal(clients.projectComments.length, 1, JSON.stringify(state.audits));
   assert.equal(parseMappingComment(clients.projectComments[0])?.payload.taskId, task.id);
   assert.equal(state.audits.some((entry) => entry.action === "calendar_snapshot_recurring_identity_conflict"), false);
+});
+
+test("ordinary recurrence reconciliation skips exact linked one-off tasks", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-annual-task";
+  const master = {
+    id: MASTER, iCalUID: SERIES, status: "confirmed", summary: "IFTTT renewal reminder",
+    description: "Review the IFTTT subscription before renewal and cancel auto-renewal if no longer needed.",
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" },
+    recurrence: ["RRULE:FREQ=YEARLY;INTERVAL=1"], etag: "ifttt-master-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const active = {
+    ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, iCalUID: SERIES, etag: "ifttt-instance-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const next = { ...active, id: `${MASTER}_20280315`, originalStartTime: { date: "2028-03-15" },
+    start: { date: "2028-03-15" }, end: { date: "2028-03-16" }, etag: "ifttt-instance-v2" };
+  const task = {
+    id: taskId, content: master.summary, description: master.description,
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "2026-12-15T09:19:00Z",
+    due: { date: "2027-03-15", is_recurring: false },
+  };
+  const state = new FakeState();
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, [active, next], tasks, undefined, [master]);
+  let aliasLookups = 0;
+  const exactAliasLookup = clients.calendar.listLinkedEventsByTodoistTaskId.bind(clients.calendar);
+  clients.calendar.listLinkedEventsByTodoistTaskId = async id => {
+    aliasLookups += 1;
+    return exactAliasLookup(id);
+  };
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  await sync.reconcile(PROFILE);
+  assert.equal(aliasLookups, 0, "ordinary one-offs do not cause recurrence alias lookups");
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.has(taskId), false);
+});
+
+test("ordinary reconciliation repairs a linked Calendar-owned legacy one-off once", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "legacy-calendar-owned-one-off";
+  const master = { id: MASTER, iCalUID: SERIES, etag: "legacy-calendar-master-v1", status: "confirmed",
+    summary: "IFTTT renewal reminder", description: "Updated Calendar notes", updated: "2026-12-15T09:20:00Z",
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId } } };
+  const active = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, etag: "legacy-calendar-active-v1",
+    extendedProperties: { shared: { taskId } } };
+  const task = { id: taskId, content: master.summary, description: "Pre-edit Todoist notes",
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "2026-12-15T09:19:00Z",
+    due: { date: "2027-03-15", is_recurring: false } };
+  const state = new FakeState({ profile: PROFILE, owner: "calendar", seriesId: SERIES,
+    masterEventId: MASTER, eventId: active.id, taskId, updatedAt: "2026-12-14T09:00:00Z",
+    syncBaseline: providerSyncBaseline(task, active, master) });
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  const first = await sync.reconcile(PROFILE);
+  assert.equal(first.repaired, 1, JSON.stringify({ first, audits: state.audits }));
+  assert.equal(clients.todoistUpserts.length, 1);
+  assert.equal(clients.todoistUpserts[0].id, taskId);
+  assert.equal(clients.todoistUpserts[0].payload.description, "Updated Calendar notes");
+  assert.equal(tasks.get(taskId).due.is_recurring, true);
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+
+  const second = await sync.reconcile(PROFILE);
+  assert.equal(second.repaired, 0);
+  assert.equal(second.converged, 1);
+  assert.equal(clients.todoistUpserts.length, 1, "the verified second pass is a no-op");
+});
+
+test("Calendar rule edit recovers a Todoist rollback even when Todoist updated_at is later", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-rollback-order-task";
+  const baselineMaster = { id: MASTER, iCalUID: SERIES, etag: "ifttt-master-before", status: "confirmed",
+    summary: "IFTTT renewal reminder", description: "Review the subscription before renewal.",
+    updated: "2026-12-15T09:09:00Z", start: { date: "2026-03-15" }, end: { date: "2026-03-16" },
+    extendedProperties: { shared: { taskId } } };
+  const master = { ...baselineMaster, etag: "ifttt-master-after", updated: "2026-12-15T09:10:00Z",
+    recurrence: ["RRULE:FREQ=YEARLY;INTERVAL=1"] };
+  const active = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, etag: "ifttt-active-v1",
+    extendedProperties: { shared: { taskId } } };
+  const baselineTask = { id: taskId, content: master.summary, description: master.description,
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-03-15", is_recurring: false } };
+  // The provider write that rolled back the failed recurrence conversion is
+  // newer than the Calendar edit, but the recurrence field is still exactly
+  // at its shared baseline. Timestamp ordering must not misclassify it as a
+  // user's recurrence removal.
+  const task = { ...baselineTask, updated_at: "2026-12-15T09:11:00Z" };
+  const state = new FakeState({ profile: PROFILE, owner: "calendar", seriesId: SERIES,
+    masterEventId: MASTER, eventId: active.id, taskId, updatedAt: "2026-12-15T09:08:00Z",
+    syncBaseline: providerSyncBaseline(baselineTask, active, baselineMaster) });
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  const outcome = await sync.reconcile(PROFILE);
+
+  assert.equal(outcome.repaired, 1, JSON.stringify({ outcome, audits: state.audits }));
+  assert.equal(tasks.get(taskId).due.is_recurring, true);
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+  assert.equal(clients.todoistUpserts.length, 1);
+});
+
+test("a newer Todoist recurrence removal wins against the legacy Calendar baseline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "legacy-calendar-user-removal";
+  const master = { id: MASTER, iCalUID: SERIES, etag: "legacy-removal-master-v1", status: "confirmed",
+    summary: "Annual review", description: "Notes", updated: "2026-12-15T09:10:00Z",
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId } } };
+  const active = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, etag: "legacy-removal-active-v1",
+    extendedProperties: { shared: { taskId } } };
+  const recurringBaselineTask = { id: taskId, content: master.summary,
+    description: master.description, project_id: profiles[PROFILE].todoistProjectId,
+    due: { date: "2027-03-15", string: "every year starting 15 Mar 2027", is_recurring: true } };
+  const task = { ...recurringBaselineTask, updated_at: "2026-12-15T09:19:00Z",
+    due: { date: "2027-03-15", is_recurring: false } };
+  const state = new FakeState({ profile: PROFILE, owner: "calendar", seriesId: SERIES,
+    masterEventId: MASTER, eventId: active.id, taskId, updatedAt: "2026-12-14T09:00:00Z",
+    syncBaseline: providerSyncBaseline(recurringBaselineTask, active, master) });
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  await sync.reconcile(PROFILE);
+
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.equal(clients.todoistUpserts.some(write => write.payload.due?.is_recurring), false,
+    "a stale legacy Calendar link cannot re-promote a newer Todoist recurrence removal");
+  assert.ok(state.audits.some(entry => entry.action === "todoist_updated_calendar"
+    || entry.action === "todoist_recurrence_updated_calendar_series"
+    || entry.action === "todoist_recurrence_calendar_master_updated"
+    || entry.action === "calendar_recurrence_one_off_task_alias_preserved"), JSON.stringify(state.audits));
+});
+
+test("failed past-start annual conversion records its exact due payload and does not churn on echoes", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-annual-task";
+  const master = {
+    id: MASTER, iCalUID: SERIES, status: "confirmed", summary: "IFTTT renewal reminder",
+    description: "Review the IFTTT subscription before renewal and cancel auto-renewal if no longer needed.",
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" },
+    recurrence: ["RRULE:FREQ=YEARLY;INTERVAL=1"], etag: "ifttt-master-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const active = {
+    ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    summary: master.summary, description: master.description, iCalUID: SERIES, etag: "ifttt-instance-v1",
+    extendedProperties: { shared: { taskId } },
+  };
+  const next = { ...active, id: `${MASTER}_20280315`, originalStartTime: { date: "2028-03-15" },
+    start: { date: "2028-03-15" }, end: { date: "2028-03-16" }, etag: "ifttt-instance-v2" };
+  const task = {
+    id: taskId, content: master.summary, description: "Pre-edit Todoist description",
+    project_id: profiles[PROFILE].todoistProjectId, updated_at: "2026-12-15T09:19:00Z",
+    due: { date: "2027-03-15", is_recurring: false },
+  };
+  const state = new FakeState();
+  const tasks = new Map([[task.id, structuredClone(task)]]);
+  const clients = fakeClients(state, [active, next], tasks, undefined, [master]);
+  clients.todoist.upsertTask = async (payload, existingId) => {
+    clients.todoistUpserts.push({ id: existingId, payload: structuredClone(payload), existingId });
+    if (payload.due?.is_recurring) {
+      const before = tasks.get(existingId);
+      const damaged = { ...before, content: payload.content, description: payload.description,
+        due: { date: "2027-03-16", is_recurring: false }, updated_at: "2026-12-15T09:20:01Z" };
+      tasks.set(existingId, structuredClone(damaged));
+      return structuredClone(damaged);
+    }
+    const before = tasks.get(existingId);
+    const restored = { ...before, content: payload.content, description: payload.description,
+      due: { date: payload.due?.date || null, is_recurring: false }, updated_at: "2026-12-15T09:20:02Z" };
+    tasks.set(existingId, structuredClone(restored));
+    return structuredClone(restored);
+  };
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  const outcome = await sync.applyCalendarEvent({ id: "ifttt-description-update", kind: "calendar",
+    profile: PROFILE, mode: "aws", receivedAt: "2026-12-15T09:20:00Z", headers: {} },
+  master, clients.calendar, clients.todoist, () => {});
+
+  assert.equal(outcome, undefined);
+  assert.equal(clients.todoistUpserts.length, 2, "failed conversion causes one attempted write and one rollback");
+  assert.equal(clients.todoistUpserts[0].payload.due.string, "every year starting 15 Mar 2027");
+  const mismatch = state.audits.find(entry => entry.action === "calendar_recurrence_todoist_readback_mismatch");
+  assert.equal(mismatch.detail.attemptedDueString, "every year starting 15 Mar 2027");
+  assert.deepEqual(mismatch.detail.observed, { recurring: false, dueDate: "2027-03-16", recurrenceParsed: false });
+  assert.deepEqual(mismatch.detail.writeResponse, mismatch.detail.observed);
+  assert.equal(tasks.get(taskId).id, taskId);
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.equal(tasks.get(taskId).due.date, "2027-03-15");
+  assert.equal(tasks.get(taskId).description, "Pre-edit Todoist description",
+    "a failed Calendar description edit rolls Todoist metadata back to its pre-edit value");
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.has(taskId), false);
+
+  const writesAfterFailure = clients.todoistUpserts.length;
+  await sync.reconcile(PROFILE);
+  assert.equal(clients.todoistUpserts.length, writesAfterFailure,
+    "reconciliation does not repeat a failed conversion for an unlinked one-off task");
+
+  await sync.process({ id: "ifttt-rollback-due-echo", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-15T09:21:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: tasks.get(taskId),
+      event_data_extra: { old_item: { ...task, due: { ...task.due, is_recurring: true, string: "every year" } }, update_intent: "item_updated" } }) });
+  assert.equal(clients.todoistUpserts.length, writesAfterFailure);
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.ok(state.audits.some(entry => entry.action === "calendar_recurrence_one_off_task_alias_preserved"));
+});
+
+test("failed annual conversion retains an existing legacy mapping comment", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-legacy-comment-task";
+  const task = { id: taskId, content: "IFTTT legacy renewal", description: "Pre-edit legacy Todoist notes",
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-03-15", is_recurring: false } };
+  const master = { id: MASTER, iCalUID: SERIES, etag: "legacy-master-v1", status: "confirmed",
+    summary: task.content, description: "Updated Calendar renewal notes", start: { date: "2026-03-15" },
+    end: { date: "2026-03-16" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId } } };
+  const active = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"),
+    etag: "legacy-active-v1", summary: task.content, description: "Updated Calendar renewal notes",
+    extendedProperties: { shared: { taskId } } };
+  const state = new FakeState({ profile: PROFILE, owner: "calendar", seriesId: SERIES,
+    eventId: MASTER, masterEventId: MASTER, taskId, updatedAt: "2026-12-14T09:00:00Z" });
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const comment = clients.projectComments[0];
+  const [marker, serialized] = comment.content.split("\n");
+  const legacyPayload = { ...JSON.parse(serialized), schemaVersion: 1, recurrenceOwner: "calendar" };
+  delete legacyPayload.metadataBaseline;
+  delete legacyPayload.syncBaseline;
+  comment.content = `${marker}\n${JSON.stringify(legacyPayload)}`;
+  const originalComment = comment.content;
+  clients.todoist.upsertTask = async (payload, existingId) => {
+    clients.todoistUpserts.push({ id: existingId, payload: structuredClone(payload), existingId });
+    return structuredClone(tasks.get(existingId));
+  };
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  await sync.applyCalendarEvent({ id: "legacy-calendar-description-edit", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-15T09:20:00Z", headers: {} },
+  master, clients.calendar, clients.todoist, () => {});
+
+  assert.equal(clients.todoistUpserts.length, 2, "one conversion attempt and one rollback");
+  assert.equal(clients.todoistUpserts[0].payload.due.string, "every year starting 15 Mar 2027");
+  assert.equal(clients.projectComments[0].content, originalComment,
+    "a failed conversion leaves the pre-existing legacy mapping unchanged");
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.equal(tasks.get(taskId).description, "Pre-edit legacy Todoist notes");
+});
+
+test("an exact linked standalone task remains on the ordinary one-off update path", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ordinary-linked-one-off";
+  const task = { id: taskId, content: "One-off renewal", description: "Before",
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-03-15", is_recurring: false } };
+  const standalone = { id: "one-off-event", status: "confirmed", etag: "one-off-v1",
+    summary: task.content, description: task.description, start: { date: "2027-03-15" }, end: { date: "2027-03-16" },
+    extendedProperties: { shared: { taskId } } };
+  const state = new FakeState();
+  const tasks = new Map([[taskId, { ...task, description: "After" }]]);
+  const clients = fakeClients(state, [], tasks, undefined, [standalone]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+  await sync.process({ id: "ordinary-one-off-update", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-15T09:20:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: tasks.get(taskId),
+      event_data_extra: { old_item: task, update_intent: "item_updated" } }) });
+  assert.equal(clients.calendarUpserts.length, 1);
+  assert.equal(clients.calendarUpserts[0].id, standalone.id);
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(state.audits.some(entry => String(entry.action).includes("recurrence")), false);
+});
+
+test("cancelled-only recurring aliases do not promote a one-off task", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-cancelled-alias-task";
+  const task = { id: taskId, content: "IFTTT renewal reminder", description: "",
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-03-15", is_recurring: false } };
+  const master = { id: MASTER, status: "cancelled", summary: task.content, description: "",
+    start: { date: "2026-03-15" }, recurrence: ["RRULE:FREQ=YEARLY"], etag: "cancelled-master",
+    extendedProperties: { shared: { taskId } } };
+  const cancelled = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16", "cancelled"),
+    extendedProperties: { shared: { taskId } } };
+  const state = new FakeState();
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [cancelled], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+  await sync.process({ id: "cancelled-alias-one-off", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-15T09:20:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { old_item: task, update_intent: "item_updated" } }) });
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.has(taskId), false);
+});
+
+test("an intentional recurring-to-one-off edit is preserved without re-promotion", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-15T09:20:00Z") });
+  const taskId = "ifttt-intentional-one-off-task";
+  const recurringBeforeEdit = { date: "2027-03-15", string: "every 15 Mar", is_recurring: true };
+  const task = { id: taskId, content: "IFTTT renewal reminder", description: "Review renewal",
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-03-15", is_recurring: false } };
+  const master = { id: MASTER, iCalUID: SERIES, etag: "intentional-master-v1", status: "confirmed", summary: task.content, description: task.description,
+    start: { date: "2026-03-15" }, end: { date: "2026-03-16" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId } } };
+  const active = { ...instance(`${MASTER}_20270315`, "2027-03-15", "2027-03-16"), recurringEventId: MASTER, iCalUID: SERIES,
+    extendedProperties: { shared: { taskId } } };
+  const state = new FakeState();
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist,
+    calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  await sync.process({ id: "intentional-one-off-edit", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-15T09:20:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { old_item: { ...task, due: recurringBeforeEdit }, update_intent: "item_updated" } }) });
+
+  assert.equal(tasks.get(taskId).due.is_recurring, false);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.calendarDeletes.length, 0);
+  assert.equal(state.mappingsByTask.has(taskId), false);
+  assert.ok(state.audits.some(entry => entry.action === "calendar_recurrence_one_off_task_alias_preserved"
+    && entry.detail.reason === "one_off_recurrence_intent_requires_calendar_edit_evidence"), JSON.stringify(state.audits));
 });
 
 test("scheduled reconciliation creates one native Calendar master for a supported unlinked Todoist series", async () => {
@@ -1200,6 +1566,7 @@ test("cancelled Calendar master still terminates a Calendar-owned recurrence", a
     summary: current.summary,
     status: "cancelled",
     recurrence: ["RRULE:FREQ=DAILY;COUNT=3"],
+    extendedProperties: { shared: { taskId: link.taskId } },
   };
   const clients = fakeClients(state, [current], tasks, cancelledMaster);
   const sync = new Synchronizer(state, undefined, async () => clients);
@@ -1221,7 +1588,32 @@ test("cancelled Calendar master still terminates a Calendar-owned recurrence", a
   assert.ok(purges[0].eventIds.includes(MASTER));
   assert.ok(!purges[0].eventIds.includes(current.id));
   assert.ok(purges[0].seriesIds.includes(SERIES));
+  assert.equal(purges[0].verifiedLegacyRecurrenceEventId, MASTER,
+    "the exact directly verified cancelled master authorizes legacy event-key cleanup");
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_master_deleted"), true);
+});
+
+test("cancelled master delta cannot clean recurrence state without a fresh cancelled-master read", async () => {
+  const current = instance("current", "2099-01-01", "2099-01-02");
+  const link = linkFor(current, "task-current");
+  const state = new FakeState(link);
+  let purgeCount = 0;
+  state.purgeDeletedPair = async () => { purgeCount++; return true; };
+  const task = { id: link.taskId, content: current.summary, description: "", due: { date: current.start.date } };
+  const tasks = new Map([[task.id, task]]);
+  const cancelledDelta = { id: MASTER, iCalUID: SERIES, summary: current.summary,
+    status: "cancelled", recurrence: ["RRULE:FREQ=DAILY;COUNT=3"],
+    extendedProperties: { shared: { taskId: link.taskId } } };
+  const clients = fakeClients(state, [current], tasks, cancelledDelta);
+  clients.events.set(MASTER, { ...cancelledDelta, status: "confirmed", etag: "live-master" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await assert.rejects(sync.process({ id: "stale-master-cancellation", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2099-01-01T12:00:00Z", headers: {}, body: "" }),
+  error => error.message.includes("SafeCalendarDeletionReplayError"));
+
+  assert.deepEqual(clients.todoistDeletes, []);
+  assert.equal(purgeCount, 0);
 });
 
 test("explicit deletion of the currently mapped Calendar-owned mirror still deletes the Calendar master", async () => {
@@ -1926,7 +2318,7 @@ test("an explicit annual Todoist cadence edit creates a Calendar-owned future su
   clients.calendar.listDelta = async () => ({ items: [structuredClone(calendarEditBack)], nextSyncToken: "sync-next" });
   await sync.process({ ...delivery, id: "calendar-edit-back", kind: "calendar", body: "",
     receivedAt: "2026-11-28T10:03:00Z" });
-  assert.equal(tasks.get(task.id).due.string, "every 1 Jan starting 1 Jan 2027");
+  assert.equal(tasks.get(task.id).due.string, "every year starting 1 Jan 2027");
   assert.deepEqual(tasks.get(task.id).labels, ["annual", "work"]);
   assert.equal(tasks.get(task.id).priority, 3);
   assert.equal(state.mappingsByTask.get(task.id).masterEventId, newMaster.id);
