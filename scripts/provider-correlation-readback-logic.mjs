@@ -51,6 +51,9 @@ export function summarizeProviderCorrelation({
       dueDateTime: task?.due?.datetime || null,
       dueString: task?.due?.string || null,
       recurring: Boolean(task?.due?.is_recurring),
+      completed: task?.is_completed === true,
+      deleted: task?.is_deleted === true,
+      completedAtPresent: typeof task?.completed_at === "string",
     },
     masterEvidence: {
       id: master?.id || null,
@@ -148,6 +151,33 @@ export function summarizeProviderCorrelation({
       && originalStart === mapping.originalStart),
     activeOccurrenceStartMatchesTodoistDue: Boolean(occurrenceStart && taskDue && occurrenceStart === taskDue),
   };
+}
+
+export function summarizeAuditLogEvents(events, profile, taskId) {
+  const allowed = new Set([
+    "calendar_recurrence_legacy_occurrence_identity_unverified",
+    "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
+    "todoist_snapshot_reconcile_completed_retirement_deferred",
+    "todoist_snapshot_reconcile_completion_evidence_deferred",
+    "todoist_snapshot_reconcile_completed_mapping_retired",
+  ]);
+  const selected = [];
+  for (const event of events) {
+    let record;
+    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    if (!allowed.has(record.event) || record.profile !== profile || record.taskId !== taskId) continue;
+    selected.push({
+      timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
+      event: record.event,
+      reason: typeof record.reason === "string" ? record.reason : null,
+      checks: record.checks && typeof record.checks === "object" ? Object.fromEntries(
+        Object.entries(record.checks).filter(([name, value]) => ["completed", "deleted", "recurring",
+          "validCompletionAge", "projectMatches", "mappingProfileMatches", "calendarConfirmed",
+          "calendarIdentityMatches", "calendarIdentityCompatible", "retainedEvidencePresent"].includes(name)
+          && typeof value === "boolean")) : undefined,
+    });
+  }
+  return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-30);
 }
 
 export function summarizeSplitRepairLogEvents(events, profile, taskId) {

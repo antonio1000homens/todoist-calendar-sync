@@ -4,7 +4,7 @@ import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
 import { SyncControls } from "../dist/review-store.js";
-import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
 
 const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
@@ -29,6 +29,41 @@ async function readSplitRepairDiagnostics() {
       nextToken = result.nextToken;
     }
     return { status: "readback_completed", events: summarizeSplitRepairLogEvents(events, profile, taskId), truncated: Boolean(nextToken) };
+  } catch {
+    return { status: "read_unavailable", events: [] };
+  }
+}
+
+async function readAuditDiagnostics() {
+  const logGroupName = process.env.RECONCILER_LOG_GROUP;
+  if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
+  try {
+    const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
+    const startTime = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const auditEvents = [
+      "calendar_recurrence_legacy_occurrence_identity_unverified",
+      "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
+      "todoist_snapshot_reconcile_completed_retirement_deferred",
+      "todoist_snapshot_reconcile_completion_evidence_deferred",
+      "todoist_snapshot_reconcile_completed_mapping_retired",
+    ];
+    const results = await Promise.all(auditEvents.map(async eventName => {
+      const events = [];
+      let nextToken;
+      for (let page = 0; page < 10; page += 1) {
+        const result = await client.send(new FilterLogEventsCommand({
+          logGroupName, startTime,
+          filterPattern: `{ $.event = "${eventName}" && $.profile = "${profile}" && $.taskId = "${taskId}" }`,
+          limit: 1000, nextToken,
+        }));
+        events.push(...(result.events || []));
+        if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
+        nextToken = result.nextToken;
+      }
+      return { events, truncated: Boolean(nextToken) };
+    }));
+    return { status: "readback_completed", events: summarizeAuditLogEvents(results.flatMap(result => result.events), profile, taskId),
+      truncated: results.some(result => result.truncated) };
   } catch {
     return { status: "read_unavailable", events: [] };
   }
@@ -85,10 +120,10 @@ async function readback() {
       profile, projectId: config.todoistProjectId, calendarId: config.calendarId,
       task, master, mappings, activeOccurrence,
     });
-    const [splitRepairDiagnostics, syncControlDiagnostics] = await Promise.all([
-      readSplitRepairDiagnostics(), readSyncControlDiagnostics(mapping, activeOccurrence),
+    const [splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics] = await Promise.all([
+      readSplitRepairDiagnostics(), readAuditDiagnostics(), readSyncControlDiagnostics(mapping, activeOccurrence),
     ]);
-    return { ...summary, splitRepairDiagnostics, syncControlDiagnostics };
+    return { ...summary, splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics };
   } catch (error) {
     return { status: "read_failed", failure: safeError(error) };
   }
