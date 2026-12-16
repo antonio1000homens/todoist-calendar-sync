@@ -2668,6 +2668,7 @@ export class Synchronizer {
     // then promote the existing comment under revision/ETag guards. Keep the
     // active occurrence transient; the durable comment stores only the series.
     const promotedLegacyTaskIds = new Set<string>();
+    const reconciledLegacyOneOffMasterIds = new Set<string>();
     const markLegacyOccurrenceUnverified = async (taskId: string, eventId: string, reason: string,
       mismatchCategories: string[] = []) => {
       await this.state.audit(profile, "calendar_recurrence_legacy_occurrence_identity_unverified", {
@@ -2742,6 +2743,110 @@ export class Synchronizer {
         ...(!calendarRecurrenceMatchesTodoist(master, task) ? ["recurrence_mismatch"] : []),
       ];
       if (mismatchCategories.length) {
+        // A legacy occurrence comment can be the only surviving exact link
+        // for a Calendar-owned series whose Todoist task was flattened to a
+        // one-off. Upgrade it only when the linked occurrence is still the
+        // task's exact due, the content agrees, and the full Calendar rule
+        // (including explicit exceptions) is supported. This preserves the
+        // task ID while refusing title/date-based recovery.
+        const occurrenceShared = occurrence.extendedProperties?.shared || {};
+        const convertibleLegacyMismatch = mismatchCategories.length > 0
+          && mismatchCategories.every(category => ["task_due_not_recurring", "master_owner_missing", "recurrence_mismatch"].includes(category))
+          && !task.is_deleted && !task.is_completed && !task.completed_at
+          && task.project_id === projectId && !task.due?.is_recurring
+          && occurrence.status === "confirmed" && occurrence.recurringEventId === master.id
+          && master.status === "confirmed" && master.etag && master.recurrence?.length && !master.recurringEventId
+          && linkedIds.length === 0
+          && (!shared.syncProfile || shared.syncProfile === profile)
+          && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+          && (!shared.syncMasterEventId || shared.syncMasterEventId === master.id)
+          && (!shared.syncSeriesId || shared.syncSeriesId === (master.iCalUID || master.id))
+          && (!occurrenceShared.taskId || occurrenceShared.taskId === task.id)
+          && (!occurrenceShared.syncTaskId || occurrenceShared.syncTaskId === task.id)
+          && (!occurrenceShared.syncProfile || occurrenceShared.syncProfile === profile)
+          && (!occurrenceShared.syncCalendarId || occurrenceShared.syncCalendarId === profiles[profile].calendarId)
+          && (!occurrenceShared.syncMasterEventId || occurrenceShared.syncMasterEventId === master.id)
+          && (!occurrenceShared.syncSeriesId || occurrenceShared.syncSeriesId === (master.iCalUID || master.id))
+          && startsMatch(occurrence, task)
+          && normalizedText(occurrence.summary) === normalizedText(task.content)
+          && normalizedDescription(occurrence.description) === normalizedDescription(task.description)
+          && !(providerMappings.some(entry => entry.payload.taskId !== task.id
+            && (entry.payload.masterEventId === master.id
+              || entry.payload.seriesId === (master.iCalUID || master.id))));
+        if (convertibleLegacyMismatch) {
+          const occurrenceStart = occurrence.start?.dateTime || occurrence.start?.date;
+          const timeZone = await this.verifiedCalendarRecurrenceTimeZone(profile, calendar, todoist, master, {
+            seriesId: master.iCalUID || master.id, masterEventId: master.id,
+          });
+          const instances = occurrenceStart
+            ? await listBoundedRecurrenceInstances(calendar, master.id, occurrenceStart) : [];
+          const exactOccurrences = instances.filter(item => item.id === occurrence.id
+            && item.status === "confirmed" && item.recurringEventId === master.id && startsMatch(item, task));
+          const recurrence = timeZone && exactOccurrences.length === 1
+            ? await verifiedCalendarOwnedRecurrence(master, instances, timeZone,
+              calendar.listExplicitSeriesExceptions?.bind(calendar)) : undefined;
+          if (recurrence && occurrence.etag) {
+            const [freshTask, freshMaster, freshOccurrence, freshComment] = await Promise.all([
+              todoist.getTask(task.id), calendar.getEvent(master.id), calendar.getEvent(occurrence.id),
+              todoist.getComment(entries[0].comment.id),
+            ]);
+            const freshParsed = parseMappingComment(freshComment);
+            if (freshTask.updated_at === task.updated_at && !freshTask.due?.is_recurring
+              && sameCalendarDeltaTaskEvidence(task, freshTask)
+              && freshMaster.etag === master.etag && freshMaster.status === "confirmed"
+              && freshOccurrence.etag === occurrence.etag && freshOccurrence.status === "confirmed"
+              && freshOccurrence.recurringEventId === master.id && startsMatch(freshOccurrence, freshTask)
+              && (!freshOccurrence.extendedProperties?.shared?.taskId
+                || freshOccurrence.extendedProperties.shared.taskId === freshTask.id)
+              && (!freshOccurrence.extendedProperties?.shared?.syncTaskId
+                || freshOccurrence.extendedProperties.shared.syncTaskId === freshTask.id)
+              && (!freshOccurrence.extendedProperties?.shared?.syncProfile
+                || freshOccurrence.extendedProperties.shared.syncProfile === profile)
+              && (!freshOccurrence.extendedProperties?.shared?.syncCalendarId
+                || freshOccurrence.extendedProperties.shared.syncCalendarId === profiles[profile].calendarId)
+              && freshParsed && !("error" in freshParsed)
+              && freshComment.id === legacy.projectCommentId && freshComment.project_id === projectId
+              && freshParsed.payload.taskId === task.id && freshParsed.payload.eventId === occurrence.id
+              && freshParsed.payload.mappingRevision === legacy.mappingRevision
+              && freshParsed.payload.updatedAt === legacy.updatedAt
+              && !await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id })
+              && !await this.state.syncBlocked(profile, { taskId: task.id, eventId: occurrence.id })
+              && await this.state.mutationAllowed(profile)) {
+              const stableSeriesId = master.iCalUID || master.id;
+              const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+                activeEffectiveStart: _activeEffectiveStart, ...stableLegacy } = legacy;
+              const promoted: Mapping = {
+                ...stableLegacy, profile, projectId, calendarId: profiles[profile].calendarId,
+                eventId: master.id, masterEventId: master.id, seriesId: stableSeriesId,
+                updatedAt: new Date().toISOString(),
+              };
+              const saved = await this.persistProviderMapping(promoted, todoist, {
+                masterEtag: freshMaster.etag!, task: freshTask, occurrence: freshOccurrence, previous: legacy,
+              }, legacy, freshOccurrence);
+              if (saved.eventId !== master.id || saved.masterEventId !== master.id
+                || saved.seriesId !== stableSeriesId || saved.activeInstanceId || saved.originalStart
+                || saved.activeEffectiveStart)
+                throw new Error("Legacy one-off mapping promotion did not verify stable series identity");
+              await this.state.recordMutation(profile);
+              promotedLegacyTaskIds.add(taskId);
+              await this.state.audit(profile, "todoist_recurrence_legacy_one_off_mapping_promoted", {
+                taskId, masterEventId: master.id, eventId: occurrence.id,
+              });
+              const delivery: Delivery = {
+                id: `snapshot-reconcile:${profile}:legacy-one-off-conversion:${master.id}:${task.id}:${new Date().toISOString()}`,
+                kind: "calendar", profile, mode: "aws", receivedAt: new Date().toISOString(), headers: {},
+                body: JSON.stringify({ kind: "calendar", event: master }),
+              };
+              try {
+                recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic, freshOccurrence));
+              } catch (error) {
+                throw new ReconciliationItemError(error, { stage: "recurrence", taskId: task.id, eventId: master.id });
+              }
+              reconciledLegacyOneOffMasterIds.add(master.id);
+              continue;
+            }
+          }
+        }
         await markLegacyOccurrenceUnverified(taskId, legacy.eventId,
           "provider_identity_or_recurrence_mismatch", mismatchCategories);
         continue;
@@ -2886,6 +2991,7 @@ export class Synchronizer {
       }
     }
     for (const masterEventId of masterIds) {
+      if (reconciledLegacyOneOffMasterIds.has(masterEventId)) continue;
       let master: CalendarEvent;
       try { master = await calendar.getEvent(masterEventId); }
       catch (error) {
@@ -4783,7 +4889,8 @@ export class Synchronizer {
   }
 
   private async applyCalendarSeries(delivery: Delivery, master: CalendarEvent, todoist: Todoist,
-    onDiagnostic?: (outcome: "stale", reason: string) => void): Promise<RecurrenceReconciliationOutcome> {
+    onDiagnostic?: (outcome: "stale", reason: string) => void,
+    expectedOccurrence?: CalendarEvent): Promise<RecurrenceReconciliationOutcome> {
     const { calendar } = await this.clients(delivery.profile);
     let providerChanged = false;
     // A queued delta can outlive a cancellation or a recurrence flattening.
@@ -4858,6 +4965,19 @@ export class Synchronizer {
       });
     }
     let active = selectCalendarRecurrenceInstance(instances, undefined, Date.now(), calendarTimeZone);
+    if (expectedOccurrence) {
+      const liveOccurrence = await calendar.getEvent(expectedOccurrence.id);
+      if (liveOccurrence.id !== expectedOccurrence.id || liveOccurrence.etag !== expectedOccurrence.etag
+        || liveOccurrence.status !== "confirmed" || liveOccurrence.recurringEventId !== master.id
+        || !instances.some(instance => instance.id === liveOccurrence.id && instance.etag === liveOccurrence.etag
+          && instance.status === "confirmed" && instance.recurringEventId === master.id)) {
+        await this.state.audit(delivery.profile, "calendar_recurrence_expected_occurrence_changed", {
+          masterEventId: master.id,
+        });
+        return "unverified";
+      }
+      active = liveOccurrence;
+    }
     if (!modeAllowsMutations(delivery, await this.state.mutationAllowed(delivery.profile))) {
       await this.state.audit(delivery.profile, "calendar_recurrence_mutation_suppressed", { seriesId, mode: delivery.mode });
       return "blocked";
@@ -4890,9 +5010,15 @@ export class Synchronizer {
         return "stale";
       }
     }
+    if (expectedOccurrence && (!task || !startsMatch(active!, task))) {
+      await this.state.audit(delivery.profile, "calendar_recurrence_expected_occurrence_due_mismatch", {
+        masterEventId: master.id, taskId: task?.id,
+      });
+      return "unverified";
+    }
     const outstanding = nativeRecurrence || finiteWeekly
       ? selectMappedOutstandingOccurrence(instances, task, existing, master, delivery.profile) : undefined;
-    if (outstanding) active = outstanding;
+    if (outstanding && !expectedOccurrence) active = outstanding;
     if (active && await this.state.syncBlocked(delivery.profile, { eventId: active.id }, true)) {
       await this.state.audit(delivery.profile, "calendar_deleted_conflict_review_blocked", { masterEventId: master.id, eventId: active.id });
       return this.recurrenceControlOutcome(delivery.profile, { eventId: active.id });
