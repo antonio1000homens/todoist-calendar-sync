@@ -97,6 +97,8 @@ function fixture() {
   f.mapped=mapped;
   f.sync=sync;
   f.calendar=calendar;
+  f.todoist=todoist;
+  f.delivery=delivery;
   return f;
 }
 test("verified adjacent historical and successor series rebind the same task and preserve the Jan 5 due",async()=>{
@@ -133,6 +135,17 @@ test("normal incremental Calendar processing uses the bounded continuation guard
   assert.equal(f.mapped().masterEventId,masterId,JSON.stringify(f.audits));
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.task.due.date,"2027-01-05");
+});
+test("finite successor reaches guarded split repair before the generic cadence mismatch guard",async()=>{
+  const f=fixture(),repairs=[];
+  const repair=f.sync.repairStaleWeeklySplit.bind(f.sync);
+  f.sync.repairStaleWeeklySplit=async(...args)=>{repairs.push(args[2]?.id);return repair(...args);};
+  const outcome=await f.sync.applyCalendarSeries(f.delivery,structuredClone(f.events.get(masterId)),f.todoist);
+  assert.equal(outcome,"repaired",JSON.stringify(f.audits));
+  assert.deepEqual(repairs,[masterId]);
+  assert.equal(f.mapped().masterEventId,masterId);
+  assert.deepEqual(f.task.due,{date:"2027-01-05",is_recurring:true,string:"every Tue"});
+  assert.deepEqual(f.writes,[masterId,oldId,"task","comment"]);
 });
 test("scheduled reconciliation finds and guards a bounded continuation linked to the mapped task",async()=>{
   const f=fixture();
