@@ -16,22 +16,22 @@ function fixture() {
   const old = { id: oldId, status: "confirmed", etag: "old-1", summary: "School swimming", description: "",
     start: {date:"2026-12-01"}, end:{date:"2026-12-02"},
     recurrence:["RRULE:FREQ=WEEKLY;UNTIL=20261228;BYDAY=TU"],
-    iCalUID:oldId+"@google.com", creator:{email:"antonio1000homens@example.test"},
+    iCalUID:oldId+"@calendar.example.test", creator:{email:"creator-a@example.test"},
     extendedProperties:{shared:{taskId,syncTaskId:taskId,syncSchemaVersion:"2",syncProfile:profile,
-      syncCalendarId:calendarId,syncEventId:oldId,syncMasterEventId:oldId,syncSeriesId:oldId+"@google.com",humanKey:"preserve"}} };
-  const master = { ...structuredClone(old), id: masterId, etag:"new-1", iCalUID:masterId+"@google.com",
-    creator:{email:"gary@example.test"},
+      syncCalendarId:calendarId,syncEventId:oldId,syncMasterEventId:oldId,syncSeriesId:oldId+"@calendar.example.test",humanKey:"preserve"}} };
+  const master = { ...structuredClone(old), id: masterId, etag:"new-1", iCalUID:masterId+"@calendar.example.test",
+    creator:{email:"creator-b@example.test"},
     start:{date:"2026-12-29"},end:{date:"2026-12-30"},
     recurrence:["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"],description:"Weekly school swimming lesson",
     extendedProperties:{shared:{taskId,syncTaskId:taskId,syncSchemaVersion:"2",syncProfile:profile,
-      syncCalendarId:calendarId,syncEventId:oldId,syncMasterEventId:oldId,syncSeriesId:oldId+"@google.com",humanKey:"preserve"}} };
+      syncCalendarId:calendarId,syncEventId:oldId,syncMasterEventId:oldId,syncSeriesId:oldId+"@calendar.example.test",humanKey:"preserve"}} };
   const active = {id:activeId,etag:"active-1",status:"confirmed",recurringEventId:masterId,
     summary:master.summary,description:master.description,originalStartTime:{date:"2027-01-05"},
     start:{date:"2027-01-05"},end:{date:"2027-01-06"}};
   const oldHistory = {id:oldId+"_20261222",etag:"old-history-1",status:"confirmed",recurringEventId:oldId,
     summary:old.summary,description:old.description,originalStartTime:{date:"2026-12-22"},
     start:{date:"2026-12-22"},end:{date:"2026-12-23"}};
-  const stale = {profile,calendarId,projectId,taskId,eventId:oldId,masterEventId:oldId,seriesId:oldId+"@google.com",
+  const stale = {profile,calendarId,projectId,taskId,eventId:oldId,masterEventId:oldId,seriesId:oldId+"@calendar.example.test",
     originalStart:"2026-12-08",activeEffectiveStart:"2026-12-08",syncedTitle:old.summary,syncedDue:"2026-12-08",
     mappingRevision:21,projectCommentId:"mapping-comment",updatedAt:"2026-11-26T09:09:07.553Z"};
   const f = {events:new Map([[oldId,old],[masterId,master],[activeId,active]]),
