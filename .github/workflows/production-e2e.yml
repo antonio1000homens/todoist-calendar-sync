@@ -146,7 +146,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$PROVIDER_READBACK_TASK_ID" =~ ^[A-Za-z0-9_-]{4,120}$ || ! "$PROVIDER_READBACK_MASTER_EVENT_ID" =~ ^[A-Za-z0-9_-]{4,120}$ ]]; then
+          if [[ "$PROVIDER_READBACK_AUDIT_ONLY" != 'true' && ( ! "$PROVIDER_READBACK_TASK_ID" =~ ^[A-Za-z0-9_-]{4,120}$ || ! "$PROVIDER_READBACK_MASTER_EVENT_ID" =~ ^[A-Za-z0-9_-]{4,120}$ ) ]]; then
             echo 'Provider readback requires exact task and master event IDs.' >&2
             exit 1
           fi
