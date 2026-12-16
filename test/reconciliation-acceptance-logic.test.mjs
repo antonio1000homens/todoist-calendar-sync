@@ -52,6 +52,56 @@ test('production acceptance fails when the second full reconciliation still chan
   assert.equal(result.profiles.antonio.length, 2);
 });
 
+test('production acceptance requests recovery before waiting on a stale pending generation', async () => {
+  let current = { generation: 'stale-generation', pending: true, status: 'queued' };
+  const requests = [];
+  const result = await runReconciliationAcceptance({
+    state: { async getReconciliationState() { return current; } },
+    profiles: ['home'],
+    timeoutMs: 1_000,
+    pollIntervalMs: 1,
+    requestProfileReconciliation: async profile => {
+      requests.push(profile);
+      const generation = `fresh-${requests.length}`;
+      current = { generation, pending: false, status: 'succeeded', unresolved: 0,
+        result: { recurrence_reported: 1, recurrence_total: 0 } };
+      return { queued: true, generation };
+    },
+  });
+
+  assert.equal(result.status, 'passed');
+  assert.deepEqual(requests, ['home', 'home']);
+  assert.equal(result.profiles.home.length, 2);
+});
+
+test('production acceptance coalesces a fresh pending generation before requesting the next pass', async () => {
+  let current = { generation: 'active-generation', pending: true, status: 'running' };
+  let requestCount = 0;
+  const result = await runReconciliationAcceptance({
+    state: { async getReconciliationState() { return current; } },
+    profiles: ['home'],
+    timeoutMs: 1_000,
+    pollIntervalMs: 1,
+    requestProfileReconciliation: async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        setTimeout(() => {
+          current = { generation: 'active-generation', pending: false, status: 'succeeded', unresolved: 0,
+            result: { recurrence_reported: 1, recurrence_total: 0 } };
+        }, 5);
+        return { queued: false, coalesced: true, generation: 'active-generation' };
+      }
+      current = { generation: 'second-generation', pending: false, status: 'succeeded', unresolved: 0,
+        result: { recurrence_reported: 1, recurrence_total: 0 } };
+      return { queued: true, generation: 'second-generation' };
+    },
+  });
+
+  assert.equal(result.status, 'passed');
+  assert.equal(requestCount, 3);
+  assert.equal(result.profiles.home.length, 2);
+});
+
 test('production acceptance rejects a failed recurrence even when the reconciliation reports no conflicts', async () => {
   const current = new Map();
   let requestCount = 0;
