@@ -176,6 +176,7 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId) 
     "calendar_recurrence_reconciliation_unverified",
     "calendar_recurrence_recovery_stale_master",
     "calendar_recurrence_provider_correlation_stale",
+    "calendar_snapshot_recurring_identity_conflict",
     "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
     "todoist_snapshot_reconcile_completed_retirement_deferred",
     "todoist_snapshot_reconcile_completion_evidence_deferred",
