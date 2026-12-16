@@ -39,7 +39,7 @@ async function readAuditDiagnostics() {
   if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   try {
     const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
-    const startTime = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const startTime = Date.now() - 24 * 60 * 60 * 1000;
     const auditEvents = [
       "calendar_recurrence_legacy_occurrence_identity_unverified",
       "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
