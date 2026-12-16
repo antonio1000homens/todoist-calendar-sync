@@ -4319,7 +4319,7 @@ export class Synchronizer {
     };
     if (!oldId || oldId === master.id || stale.eventId !== oldId
       || stale.profile !== profile || stale.calendarId !== calendarId || stale.projectId !== projectId
-      || stale.taskId !== task.id || stale.seriesId !== task.id || !stale.projectCommentId
+      || stale.taskId !== task.id || !stale.seriesId || !stale.projectCommentId
       || !Number.isSafeInteger(stale.mappingRevision) || !stale.mappingRevision
       || stale.todoistPhaseBVersion
       || !calendar.listLinkedEventsByTodoistTaskId || !calendar.listExplicitSeriesExceptions
@@ -4364,6 +4364,7 @@ export class Synchronizer {
       ? date(`${successorRule.until.slice(0, 4)}-${successorRule.until.slice(4, 6)}-${successorRule.until.slice(6, 8)}`)
       : undefined;
     if (old.id !== oldId || current.id !== master.id || occurrence.id !== active.id
+      || ![task.id, old.iCalUID || old.id].includes(stale.seriesId || "")
       || old.status !== "confirmed" || current.status !== "confirmed" || occurrence.status !== "confirmed"
       || old.recurringEventId || current.recurringEventId || occurrence.recurringEventId !== current.id
       || !old.etag || !current.etag || !occurrence.etag || current.etag !== master.etag
@@ -4392,15 +4393,26 @@ export class Synchronizer {
     const linked = (s: Record<string, string>) => s.taskId === task.id || s.syncTaskId === task.id;
     const exactHistory = oldShared.syncHistoryOnly === "true" && oldShared.syncHistoryTaskId === task.id
       && oldShared.syncHistorySuccessorId === current.id && oldShared.syncHistoryCutoff === previous;
-    const reciprocal = exactHistory && shared.syncHistoryMasterId === oldId && shared.syncSplitVersion === "1";
-    const googleSplit = current.id === oldId + "_R" + current.start!.date!.replace(/-/g, "")
-      && (linked(oldShared) || exactHistory) && linked(shared);
+    const reciprocal = (exactHistory && shared.syncHistoryMasterId === oldId && shared.syncSplitVersion === "1")
+      || (linked(oldShared) && linked(shared) && shared.syncHistoryMasterId === oldId
+        && shared.syncHistoryCutoff === previous && shared.syncSplitVersion === "1");
+    // Google may create a split successor with an opaque ID and a different
+    // creator. Accept that native shape only when the successor still carries
+    // the exact task/profile/calendar correlation copied from the mapped old
+    // master, and the live task's due resolves to this successor occurrence.
+    const providerLinkedSplit = linked(oldShared) && linked(shared)
+      && oldShared.syncProfile === profile && shared.syncProfile === profile
+      && oldShared.syncCalendarId === calendarId && shared.syncCalendarId === calendarId
+      && oldShared.syncSchemaVersion === "2" && shared.syncSchemaVersion === "2"
+      && shared.syncEventId === oldId && shared.syncMasterEventId === oldId
+      && shared.syncSeriesId === (old.iCalUID || old.id)
+      && liveTask.due?.date === occurrence.originalStartTime?.date;
     const foreign = (s: Record<string, string>) =>
       [s.taskId, s.syncTaskId, s.syncHistoryTaskId].some(id => Boolean(id && id !== task.id))
       || Boolean(s.syncProfile && s.syncProfile !== profile)
       || Boolean(s.syncCalendarId && s.syncCalendarId !== calendarId)
       || Boolean(s.syncSchemaVersion && s.syncSchemaVersion !== "2");
-    if ((!reciprocal && !googleSplit) || foreign(oldShared) || foreign(shared) || foreign(instanceShared)
+    if ((!reciprocal && !providerLinkedSplit) || foreign(oldShared) || foreign(shared) || foreign(instanceShared)
       || otherProfileCalendarOrganizer(profile, old) || otherProfileCalendarOrganizer(profile, current)
       || (oldShared.syncHistoryOnly !== undefined && !exactHistory)
       || (oldShared.syncHistorySuccessorId && oldShared.syncHistorySuccessorId !== current.id)
