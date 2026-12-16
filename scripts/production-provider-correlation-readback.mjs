@@ -36,8 +36,11 @@ async function readSplitRepairDiagnostics() {
 }
 
 async function readAuditDiagnostics(profileOnly = false) {
-  const logGroupName = process.env.WORKER_LOG_GROUP || process.env.RECONCILER_LOG_GROUP;
-  if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
+  const logGroups = [
+    { source: "worker", name: process.env.WORKER_LOG_GROUP },
+    { source: "reconciler", name: process.env.RECONCILER_LOG_GROUP },
+  ].filter(group => typeof group.name === "string" && group.name.length > 0);
+  if (!logGroups.length || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   try {
     const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
     const now = Date.now();
@@ -47,21 +50,32 @@ async function readAuditDiagnostics(profileOnly = false) {
     const requestedEnd = Number(process.env.PROVIDER_READBACK_AUDIT_END_TIME);
     const endTime = Number.isSafeInteger(requestedEnd) && requestedEnd >= startTime && requestedEnd <= now
       ? requestedEnd : undefined;
-    const events = [];
-    let nextToken;
-    for (let page = 0; page < 10; page += 1) {
-      const result = await client.send(new FilterLogEventsCommand({
-        logGroupName, startTime, ...(endTime === undefined ? {} : { endTime }),
-        filterPattern: profileOnly ? `{ $.profile = "${profile}" }`
-          : `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
-        limit: 10000, nextToken,
-      }));
-      events.push(...(result.events || []));
-      if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
-      nextToken = result.nextToken;
-    }
-    return { status: "readback_completed", events: summarizeAuditLogEvents(events, profile, taskId, masterEventId, profileOnly),
-      truncated: Boolean(nextToken) };
+    const results = await Promise.all(logGroups.map(async group => {
+      const events = [];
+      let nextToken;
+      try {
+        for (let page = 0; page < 10; page += 1) {
+          const result = await client.send(new FilterLogEventsCommand({
+            logGroupName: group.name, startTime, ...(endTime === undefined ? {} : { endTime }),
+            filterPattern: profileOnly ? `{ $.profile = "${profile}" }`
+              : `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
+            limit: 10000, nextToken,
+          }));
+          events.push(...(result.events || []));
+          if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
+          nextToken = result.nextToken;
+        }
+        return { source: group.source, status: "readback_completed", events,
+          truncated: Boolean(nextToken) };
+      } catch {
+        return { source: group.source, status: "read_unavailable", events: [], truncated: false };
+      }
+    }));
+    const events = results.flatMap(result => summarizeAuditLogEvents(result.events, profile, taskId, masterEventId, profileOnly)
+      .map(event => ({ ...event, source: result.source })));
+    return { status: "readback_completed", events,
+      sources: Object.fromEntries(results.map(result => [result.source, result.status])),
+      truncated: results.some(result => result.truncated) };
   } catch {
     return { status: "read_unavailable", events: [] };
   }
