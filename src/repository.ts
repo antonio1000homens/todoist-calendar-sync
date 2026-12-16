@@ -3265,12 +3265,13 @@ export class StateRepository {
    * so calendar reconciliation cannot import the retired occurrence again.
    */
   async retireVerifiedCompletedOccurrenceMapping(
-    mapping: Mapping, completedAt: string, reservationToken: string,
+    mapping: Mapping, completedAt: string, reservationToken: string, terminalFiniteSeriesNoFuture = false,
   ): Promise<boolean> {
     if (!reservationToken || !mapping.updatedAt || !mapping.projectCommentId
       || !mapping.recurrenceId || !mapping.seriesId || !mapping.masterEventId || !mapping.originalStart
       || mapping.recurrenceOwner === "todoist" || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion
-      || !Number.isFinite(Date.parse(completedAt)) || Date.now() - Date.parse(completedAt) < standaloneGraceMs) return false;
+      || !Number.isFinite(Date.parse(completedAt)) || Date.now() - Date.parse(completedAt) < standaloneGraceMs
+      || terminalFiniteSeriesNoFuture && mapping.recurrenceId !== mapping.masterEventId) return false;
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
     const table = this.ensureTable();
     const snapshot = await this.mappingRetirementSnapshot(mapping, reservationToken);
@@ -3285,7 +3286,8 @@ export class StateRepository {
       && row.completedAt===completedAt && row.seriesId===mapping.seriesId
       && row.masterEventId===mapping.masterEventId && row.originalStart===mapping.originalStart
       && row.reopenedAt===undefined);
-    if (!markerReads.some(read=>validMarker(read.Item)) || markerReads.some(read=>read.Item&&!validMarker(read.Item))) return false;
+    if (!terminalFiniteSeriesNoFuture && !markerReads.some(read=>validMarker(read.Item))
+      || markerReads.some(read=>read.Item&&!validMarker(read.Item))) return false;
     const baselineKey=key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`,"RECONCILE");
     const baselineRead=await client.send(new GetCommand({TableName:table,Key:baselineKey,ConsistentRead:true}));
     const baseline=baselineRead.Item;
@@ -3298,24 +3300,41 @@ export class StateRepository {
         ":event":mapping.eventId,":completed":completedAt,":series":mapping.seriesId,
         ":master":mapping.masterEventId,":start":mapping.originalStart},
     }:{ConditionExpression:"attribute_not_exists(pk)"};
+    const terminalRecurrenceRow = snapshot.recurrenceRow;
+    if (terminalFiniteSeriesNoFuture && terminalRecurrenceRow
+      && (terminalRecurrenceRow.profile !== mapping.profile || terminalRecurrenceRow.owner !== "calendar"
+        || terminalRecurrenceRow.seriesId !== mapping.seriesId || terminalRecurrenceRow.taskId !== mapping.taskId
+        || terminalRecurrenceRow.masterEventId !== mapping.masterEventId
+        || ![mapping.eventId, mapping.masterEventId].includes(String(terminalRecurrenceRow.eventId))
+        || terminalRecurrenceRow.activeInstanceId !== undefined
+          && ![mapping.eventId, mapping.activeInstanceId].includes(String(terminalRecurrenceRow.activeInstanceId))
+        || terminalRecurrenceRow.originalStart !== undefined && terminalRecurrenceRow.originalStart !== mapping.originalStart)) return false;
     const items:NonNullable<TransactWriteCommandInput["TransactItems"]>=[
       ...mapKeys.map((Key,index)=>({Delete:{TableName:table,Key,...(snapshot.completedRows![index]
         ? observedRetirementCondition(snapshot.completedRows![index]!) : {ConditionExpression:"attribute_not_exists(pk)"})}})),
-      ...(snapshot.recurrenceRow&&staleHistoricalOccurrenceRecurrenceRow(snapshot.recurrenceRow,mapping)
+      ...(snapshot.recurrenceRow&&(terminalFiniteSeriesNoFuture
+        || staleHistoricalOccurrenceRecurrenceRow(snapshot.recurrenceRow,mapping))
         ?[{Delete:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
           ...recurrenceObservedCondition(snapshot.recurrenceRow)}}]
         :[{ConditionCheck:{TableName:table,Key:key(`RECURRENCE#${mapping.profile}#${mapping.seriesId}`),
           ...recurrenceObservedCondition(snapshot.recurrenceRow||null)}}]),
-      ...markerKeys.map((Key,index)=>({ConditionCheck:{TableName:table,Key,...markerCondition(markerReads[index].Item)}})),
+      ...markerKeys.map((Key,index)=>terminalFiniteSeriesNoFuture
+        ? markerReads[index].Item
+          ? {Delete:{TableName:table,Key,...markerCondition(markerReads[index].Item)}}
+          : {ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}}
+        : {ConditionCheck:{TableName:table,Key,...markerCondition(markerReads[index].Item)}}),
       {ConditionCheck:{TableName:table,Key:key(`CALENDAR_WRITE#${mapping.taskId}`),
         ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":Date.now()}}},
       {ConditionCheck:{TableName:table,Key:key(`ERASURE#${mapping.profile}`,"FENCE"),ConditionExpression:"attribute_not_exists(pk)"}},
-      ...[`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,`SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`]
+      ...[...new Set([`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,
+        `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`,
+        `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.masterEventId}`])]
         .map(pk=>({ConditionCheck:{TableName:table,Key:key(pk),
           ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
           ExpressionAttributeValues:{":no":false}}})),
       ...allProfiles.filter(p=>p!==mapping.profile).flatMap(p=>[
-        key(`TASK#${p}#${mapping.taskId}`,"MAP"),key(`EVENT#${p}#${mapping.eventId}`,"MAP")])
+        key(`TASK#${p}#${mapping.taskId}`,"MAP"),key(`EVENT#${p}#${mapping.eventId}`,"MAP"),
+        key(`RECURRENCE#${p}#${mapping.seriesId}`)])
         .map(Key=>({ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}})),
       {Delete:{TableName:table,Key:key(`MAPPING_RETIREMENT#${mapping.taskId}`),
         ConditionExpression:"#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",

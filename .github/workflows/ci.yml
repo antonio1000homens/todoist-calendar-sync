@@ -129,7 +129,8 @@ jobs:
           set -euo pipefail
           npm test
           npm run check:capacity
-          docker run --detach --name retirement-dynamodb-local --publish 127.0.0.1:8000:8000 amazon/dynamodb-local:2.6.1 -jar DynamoDBLocal.jar -inMemory -sharedDb
+          docker logout public.ecr.aws >/dev/null 2>&1 || true
+          docker run --detach --name retirement-dynamodb-local --publish 127.0.0.1:8000:8000 public.ecr.aws/aws-dynamodb-local/aws-dynamodb-local:2.6.1 -jar DynamoDBLocal.jar -inMemory -sharedDb
           trap 'docker rm -f retirement-dynamodb-local >/dev/null 2>&1 || true' EXIT
           ready=false
           for attempt in {1..30}; do

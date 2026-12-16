@@ -494,7 +494,7 @@ test("a fresh exact completed standalone pair retires its mapping after seven fu
 
   const result = await makeReconciler({ state, store, clients }).reconcile("home");
 
-  assert.equal(result.counts.completed_retired, 1);
+  assert.equal(result.counts.completed_retired, 1, JSON.stringify({ counts: result.counts, audits: state.audits }));
   assert.equal(state.mapping, undefined);
   assert.equal(state.retirement.completedAt, completedAt);
   assert.equal(state.retirement.baselineUpdatedAt, undefined, "fresh terminal evidence supersedes legacy baseline chronology");
@@ -728,6 +728,132 @@ test("completed recurring mappings without terminal-series proof are preserved",
 
   assert.equal(result.counts.recurrence_unverified + result.counts.recurrence_blocked + result.counts.blocked > 0, true);
   assert.equal(state.mapping.taskId, m.taskId);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
+async function runFiniteSeriesRetirementCase({ futureOccurrence = false, incompleteInventory = false,
+  ambiguousOwner = false, concurrentChange = false } = {}) {
+  const completedAt = new Date(Date.now() - 10 * 24 * 60 * 60_000).toISOString();
+  const originalStart = new Date(Date.now() - 20 * 24 * 60 * 60_000).toISOString();
+  const occurrenceId = `master-1_${originalStart.replace(/[-:]/g, "").replace(".000", "")}`;
+  const m = { profile: "home", projectId: HOME, calendarId: profiles.home.calendarId,
+    taskId: "terminal-task", eventId: occurrenceId, projectCommentId: "terminal-comment",
+    mappingRevision: 7, seriesId: "finite-series-uid", masterEventId: "master-1",
+    originalStart, updatedAt: new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString() };
+  const completed = task({ id: m.taskId, is_completed: true, completed_at: completedAt,
+    due: { date: originalStart.slice(0, 10), is_recurring: false } });
+  const shared = { taskId: ambiguousOwner ? "other-task" : m.taskId, syncTaskId: m.taskId, syncProfile: "home",
+    syncCalendarId: profiles.home.calendarId, syncSchemaVersion: "2", syncEventId: "master-1",
+    syncMasterEventId: "master-1", syncSeriesId: m.seriesId };
+  const until = new Date(Date.now() + (futureOccurrence ? 2 : -2) * 24 * 60 * 60_000).toISOString()
+    .slice(0, 19).replace(/[-:]/g, "") + "Z";
+  const master = { id: m.masterEventId, status: "confirmed", etag: "master-v1", iCalUID: m.seriesId,
+    recurrence: [`RRULE:FREQ=WEEKLY;BYDAY=TH;UNTIL=${until}`],
+    start: { dateTime: originalStart }, end: { dateTime: originalStart },
+    extendedProperties: { shared: { ...shared } } };
+  const occurrence = { id: occurrenceId, status: "confirmed", etag: "occurrence-v1", recurringEventId: master.id,
+    originalStartTime: { dateTime: originalStart }, start: { dateTime: originalStart },
+    end: { dateTime: originalStart }, extendedProperties: { shared: { ...shared } } };
+  const comment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
+  const calendarEvents = new Map([[master.id, master], [occurrence.id, occurrence]]);
+  const state = new FakeState(m);
+  state.mutationAllowed = async () => true;
+  state.retireVerifiedCompletedOccurrenceMapping = async (mapping, at, token, terminal) => {
+    state.terminalRetirement = { mapping, at, token, terminal };
+    state.mapping = undefined;
+    return true;
+  };
+  const store = new FakeStore(m);
+  const clients = fakeClients({ listedTasks: [completed], taskById: new Map([[completed.id, completed]]),
+    calendarEvents, projectComment: comment });
+  const originalFactory = clients.factory;
+  clients.factory = async profile => {
+    const pair = await originalFactory(profile);
+    if (profile !== "home") return pair;
+    clients.metrics.calendarMetadataUpdates = [];
+    pair.calendar.getTimeZone = async () => "Europe/London";
+    const inventory = [occurrence, ...(futureOccurrence ? [{ id: "future-live",
+      status: "confirmed", recurringEventId: master.id,
+      start: { dateTime: new Date(Date.now() + 24 * 60 * 60_000).toISOString() } }] : [])];
+    pair.calendar.listEventInstances = async id => {
+      if (incompleteInventory) throw new Error("Calendar instance inventory exceeded page limit");
+      return id === master.id ? inventory.map(value => structuredClone(value)) : [];
+    };
+    pair.calendar.listLinkedEventsByTodoistTaskId = async id => id === m.taskId
+      ? [...calendarEvents.values()].filter(value => value.extendedProperties?.shared?.taskId === id)
+        .map(value => structuredClone(value)) : [];
+    let masterReads = 0;
+    const getEvent = pair.calendar.getEvent.bind(pair.calendar);
+    pair.calendar.getEvent = async id => {
+      if (concurrentChange && id === master.id && ++masterReads === 2) master.etag = "master-v2";
+      return getEvent(id);
+    };
+    pair.calendar.updateSharedEventPropertiesIfUnchanged = async (id, etag, changes) => {
+      const current = calendarEvents.get(id);
+      assert.equal(current.etag, etag);
+      clients.metrics.calendarMetadataUpdates.push({ id, changes });
+      for (const key of Object.keys(changes)) delete current.extendedProperties.shared[key];
+      current.etag = `${etag}-retired`;
+      return structuredClone(current);
+    };
+    return pair;
+  };
+
+  const result = await makeReconciler({ state, store, clients,
+    reconcileRecurrence: async () => ({ total: 1, converged: 0, repaired: 0, unsupported: 0,
+      excluded: 1, blocked: 0, stale: 0, unverified: 0 }) }).reconcile("home");
+  return { result, state, comment, clients, master, occurrence, calendarEvents };
+}
+
+test("retires an expired completed task's finite Calendar correlation without deleting series history", async () => {
+  const { result, state, comment, clients, master, occurrence, calendarEvents } = await runFiniteSeriesRetirementCase();
+
+  assert.equal(result.counts.completed_retired, 1, JSON.stringify({ counts: result.counts, audits: state.audits }));
+  assert.equal(state.terminalRetirement.terminal, true);
+  assert.equal(comment.is_deleted, true);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+  assert.equal(clients.metrics.calendarMetadataUpdates.length > 0, true);
+  assert.equal(calendarEvents.get(master.id).recurrence[0], master.recurrence[0]);
+  assert.equal(calendarEvents.get(master.id).status, "confirmed");
+  assert.equal(calendarEvents.get(occurrence.id).status, "confirmed");
+  assert.equal(calendarEvents.get(master.id).extendedProperties.shared.taskId, undefined);
+  assert.equal(calendarEvents.get(occurrence.id).extendedProperties.shared.taskId, undefined);
+});
+
+test("finite-series retirement keeps correlations when the instance inventory is incomplete", async () => {
+  const { state, comment, clients } = await runFiniteSeriesRetirementCase({ incompleteInventory: true });
+  assert.equal(state.terminalRetirement, undefined);
+  assert.equal(comment.is_deleted, undefined);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.calendarMetadataUpdates, []);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
+test("finite-series retirement preserves a series with a future live occurrence", async () => {
+  const { state, comment, clients } = await runFiniteSeriesRetirementCase({ futureOccurrence: true });
+  assert.equal(state.terminalRetirement, undefined);
+  assert.equal(comment.is_deleted, undefined);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.calendarMetadataUpdates, []);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
+test("finite-series retirement rejects contradictory Calendar ownership", async () => {
+  const { state, comment, clients } = await runFiniteSeriesRetirementCase({ ambiguousOwner: true });
+  assert.equal(state.terminalRetirement, undefined);
+  assert.equal(comment.is_deleted, undefined);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.calendarMetadataUpdates, []);
+  assert.deepEqual(clients.metrics.commentDeletes, []);
+});
+
+test("finite-series retirement preserves correlations when provider versions change concurrently", async () => {
+  const { state, comment, clients } = await runFiniteSeriesRetirementCase({ concurrentChange: true });
+  assert.equal(state.terminalRetirement, undefined);
+  assert.equal(comment.is_deleted, undefined);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.calendarMetadataUpdates, []);
   assert.deepEqual(clients.metrics.commentDeletes, []);
 });
 
