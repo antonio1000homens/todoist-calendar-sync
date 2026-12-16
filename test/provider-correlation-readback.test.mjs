@@ -6,7 +6,7 @@ test("provider readback recognizes a legacy occurrence comment only when the mas
   const task = { id: "task-1234", project_id: "project-1234", content: "private task title",
     due: { date: "2027-10-28", string: "every year", is_recurring: true } };
   const master = { id: "master-1234", iCalUID: "series-1234", status: "confirmed", created: "2026-01-01T00:00:00Z",
-    creator: { email: "owner@example.com" }, summary: "private calendar title", description: "private notes",
+    creator: { email: "owner@example.test" }, summary: "private calendar title", description: "private notes",
     recurrence: ["RRULE:FREQ=YEARLY"],
     extendedProperties: { shared: { syncSchemaVersion: "2", syncProfile: "antonio",
       syncCalendarId: "calendar-1234", taskId: task.id, syncTaskId: task.id,
@@ -33,7 +33,7 @@ test("provider readback recognizes a legacy occurrence comment only when the mas
   assert.deepEqual(result.sharedCorrelation, { schemaVersion: "2", profile: "antonio", calendarId: "calendar-1234",
     taskId: "task-1234", syncTaskId: "task-1234", eventId: "master-1234", masterEventId: "master-1234", seriesId: "task-1234" });
   assert.equal(result.projectMapping.mappingRevision, 7);
-  assert.equal(result.masterEvidence.creatorEmail, "owner@example.com");
+  assert.equal(result.masterEvidence.creatorEmail, "owner@example.test");
   assert.equal(result.masterEvidence.recurrence[0], "RRULE:FREQ=YEARLY");
   assert.equal(result.taskEvidence.dueDate, "2027-10-28");
   assert.equal(JSON.stringify(result).includes("private task title"), false);
