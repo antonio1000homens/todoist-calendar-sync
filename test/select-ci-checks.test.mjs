@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
+import { partitionTestFiles } from "../scripts/ci-test-suites.mjs";
 
 function select(...files) {
   const output = execFileSync(process.execPath, ["scripts/select-ci-checks.mjs", ...files], { encoding: "utf8" });
@@ -99,9 +102,10 @@ test("runner falls back for unknown scripts and deleted or renamed tests", () =>
 });
 
 test("core and operator execution partitions cover each discovered test exactly once", () => {
-  const list = (suite) => execFileSync(process.execPath, ["scripts/run-tests.mjs", suite, "--list"], { encoding: "utf8" })
-    .trim().split("\n").filter(Boolean).map((path) => path.slice(path.indexOf("test/")));
-  const core = list("core"), operator = list("operator"), all = list("all");
+  const discovered = readdirSync("test")
+    .filter(file => file.endsWith(".test.mjs"))
+    .map(file => resolve("test", file));
+  const { core, operator, all } = partitionTestFiles(discovered);
   assert.equal(new Set([...core, ...operator]).size, all.length);
-  assert.deepEqual([...core, ...operator].sort(), all.slice().sort());
+  assert.deepEqual([...core, ...operator].sort(), all);
 });

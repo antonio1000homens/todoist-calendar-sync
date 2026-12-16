@@ -12,3 +12,16 @@ export const operatorTests = new Set([
   "test/erasure-cross-profile-live-audit.test.mjs",
   "test/erasure-lambda-codedeploy-audit.test.mjs",
 ]);
+
+function testPath(file) {
+  return file.replaceAll("\\", "/").split("/").slice(-2).join("/");
+}
+
+export function partitionTestFiles(files) {
+  const all = [...files].sort();
+  return {
+    all,
+    core: all.filter(file => !operatorTests.has(testPath(file))),
+    operator: all.filter(file => operatorTests.has(testPath(file))),
+  };
+}
