@@ -290,8 +290,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "production reconciliation convergence must be dispatchable without the disposable provider journey");
   assert.match(e2eWorkflow, /reconciliation_scope:[\s\S]*?default: all[\s\S]*?options:[\s\S]*?- all[\s\S]*?- home[\s\S]*?- work[\s\S]*?RECONCILIATION_PROFILES: \$\{\{ inputs\.reconciliation_scope \|\| 'all' \}\}/,
     "the default acceptance remains all-profile while Home and Work can be checked independently");
-  assert.match(e2eWorkflow, /role-duration-seconds: 14400/,
-    "production acceptance needs a single OIDC session long enough for its 3.5-hour bounded wait");
+  assert.match(e2eWorkflow, /role-duration-seconds: \$\{\{ inputs\.provider_readback_only == true[\s\S]*?\? 3600 : 14400 \}\}/,
+    "long reconciliation acceptance gets four hours while bounded diagnostic runs retain one-hour sessions");
   assert.match(deployPolicy, /MaxSessionDuration: 14400/,
     "the OIDC role maximum must permit the requested four-hour acceptance session");
   assert.match(productionReconciliation, /sanitizedAcceptanceFailure\(error, failureContext\)/,
