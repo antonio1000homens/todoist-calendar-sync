@@ -1651,19 +1651,44 @@ export class Synchronizer {
       }
       throw error;
     }
-    const mapping = await this.providerMappingByTask(profile, taskId, todoist);
+    let mapping = await this.providerMappingByTask(profile, taskId, todoist);
     const shared = master.extendedProperties?.shared || {};
     const expectedRule = todoistRecurrenceToRrule(task);
     const projectId = profiles[profile].todoistProjectId;
     const calendarId = profiles[profile].calendarId;
     const exactSeriesId = Boolean(mapping?.seriesId
       && (mapping.seriesId === taskId || mapping.seriesId === (master.iCalUID || master.id)));
-    const exactMappingEvent = Boolean(mapping?.eventId === master.id);
+    let exactMappingEvent = Boolean(mapping?.eventId === master.id);
     const exactMasterCorrelation = Boolean(mapping && shared.syncSchemaVersion === "2"
       && shared.syncProfile === profile && shared.syncCalendarId === calendarId
       && shared.taskId === taskId && shared.syncTaskId === taskId
       && shared.syncEventId === master.id && shared.syncMasterEventId === master.id
       && mapping?.seriesId === shared.syncSeriesId);
+    // Older project comments sometimes stored the current occurrence as
+    // eventId. Accept that shape only when the stable series correlation and
+    // the live occurrence are independently verified, then rewrite the
+    // comment into the stable master-only form.
+    if (!exactMappingEvent && mapping && exactSeriesId && exactMasterCorrelation
+      && mapping.eventId === mapping.activeInstanceId && mapping.activeInstanceId
+      && mapping.profile === profile && mapping.projectId === projectId
+      && mapping.taskId === taskId && mapping.masterEventId === master.id) {
+      const due = taskDateTime(task) || task.due?.date;
+      const originalStart = mapping.originalStart;
+      const effectiveStart = mapping.activeEffectiveStart;
+      const active = await calendar.getEvent(mapping.activeInstanceId).catch(() => undefined);
+      if (active && active.id === mapping.eventId && active.status === "confirmed"
+        && active.recurringEventId === master.id
+        && sameOccurrenceStart(recurrenceOriginalStart(active), originalStart)
+        && sameOccurrenceStart(eventEffectiveStart(active), effectiveStart)
+        && startsMatch(active, task) && due
+        && sameOccurrenceStart(eventEffectiveStart(active), due)) {
+        const { activeInstanceId: _activeInstanceId, activeEffectiveStart: _activeEffectiveStart,
+          originalStart: _originalStart, ...stableMapping } = mapping;
+        mapping = await this.persistProviderMapping({ ...stableMapping, eventId: master.id }, todoist,
+          undefined, mapping);
+        exactMappingEvent = mapping.eventId === master.id;
+      }
+    }
     const reasons: string[] = [];
     if (task.project_id !== projectId || mapping?.profile !== profile || mapping?.projectId !== projectId
       || mapping?.taskId !== taskId || mapping?.masterEventId !== masterEventId) reasons.push("mapping_identity_mismatch");
