@@ -117,7 +117,10 @@ jobs:
 
       - name: Validate production E2E harness syntax
         if: steps.verify.outputs.reusable != 'true' && steps.select.outputs.e2eSyntax == 'true'
-        run: node --check scripts/production-e2e.mjs
+        run: |
+          node --check scripts/production-e2e.mjs
+          node --check scripts/production-provider-correlation-readback.mjs
+          node --check scripts/provider-correlation-readback-logic.mjs
 
       - name: Build and test
         if: steps.verify.outputs.reusable != 'true' && steps.select.outputs.full == 'true'
