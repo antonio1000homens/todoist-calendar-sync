@@ -1,7 +1,7 @@
 import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 
 export function summarizeProviderCorrelation({
-  profile, projectId, calendarId, task, master, mappings, activeOccurrence,
+  profile, projectId, calendarId, task, master, mappings, activeOccurrence, seriesInstances = [],
 }) {
   const candidates = mappings.filter(entry => entry.payload.profile === profile
     && entry.payload.projectId === projectId && entry.payload.taskId === task?.id);
@@ -33,6 +33,15 @@ export function summarizeProviderCorrelation({
     || activeOccurrence?.originalStartTime?.dateTime;
   const taskDue = task?.due?.date || task?.due?.datetime;
   const occurrenceStart = activeOccurrence?.start?.date || activeOccurrence?.start?.dateTime;
+  const taskDueMs = taskDue ? Date.parse(taskDue) : NaN;
+  const relatedInstances = Array.isArray(seriesInstances)
+    ? seriesInstances.filter(instance => instance?.recurringEventId === master?.id) : [];
+  const laterConfirmedInstances = relatedInstances.filter(instance => {
+    if (instance?.status !== "confirmed") return false;
+    const start = instance.start?.dateTime || instance.start?.date;
+    const startMs = start ? Date.parse(start) : NaN;
+    return Number.isFinite(startMs) && Number.isFinite(taskDueMs) && startMs > taskDueMs;
+  });
   const metadata = mapping ? mirroredMetadataBaseline(mapping) : undefined;
   const metadataEvidence = metadata ? {
     titleBaselinePresent: metadata.title !== undefined,
@@ -51,6 +60,9 @@ export function summarizeProviderCorrelation({
       dueDateTime: task?.due?.datetime || null,
       dueString: task?.due?.string || null,
       recurring: Boolean(task?.due?.is_recurring),
+      completed: task?.is_completed === true,
+      deleted: task?.is_deleted === true,
+      completedAtPresent: typeof task?.completed_at === "string",
     },
     masterEvidence: {
       id: master?.id || null,
@@ -110,6 +122,14 @@ export function summarizeProviderCorrelation({
         syncTaskId: activeShared.syncTaskId || null,
       },
     } : null,
+    seriesInstanceEvidence: Array.isArray(seriesInstances) ? {
+      count: relatedInstances.length,
+      confirmedCount: relatedInstances.filter(instance => instance.status === "confirmed").length,
+      cancelledCount: relatedInstances.filter(instance => instance.status === "cancelled").length,
+      laterConfirmedCount: laterConfirmedInstances.length,
+      latestLaterConfirmedStart: laterConfirmedInstances.map(instance => instance.start?.dateTime || instance.start?.date)
+        .filter(value => typeof value === "string").sort().at(-1) || null,
+    } : null,
     taskFound: Boolean(task),
     taskInConfiguredProject: task?.project_id === projectId,
     taskRecurring: Boolean(task?.due?.is_recurring),
@@ -148,6 +168,40 @@ export function summarizeProviderCorrelation({
       && originalStart === mapping.originalStart),
     activeOccurrenceStartMatchesTodoistDue: Boolean(occurrenceStart && taskDue && occurrenceStart === taskDue),
   };
+}
+
+export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, profileOnly = false) {
+  const allowed = new Set([
+    "calendar_recurrence_legacy_occurrence_identity_unverified",
+    "calendar_recurrence_reconciliation_unverified",
+    "calendar_recurrence_recovery_stale_master",
+    "calendar_recurrence_provider_correlation_stale",
+    "calendar_snapshot_recurring_identity_conflict",
+    "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
+    "todoist_snapshot_reconcile_completed_retirement_deferred",
+    "todoist_snapshot_reconcile_completion_evidence_deferred",
+    "todoist_snapshot_reconcile_completed_mapping_retired",
+  ]);
+  const selected = [];
+  for (const event of events) {
+    let record;
+    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    if (!allowed.has(record.event) || record.profile !== profile
+      || !profileOnly && record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
+    selected.push({
+      timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
+      event: record.event,
+      taskId: typeof record.taskId === "string" ? record.taskId : null,
+      masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
+      reason: typeof record.reason === "string" ? record.reason : null,
+      checks: record.checks && typeof record.checks === "object" ? Object.fromEntries(
+        Object.entries(record.checks).filter(([name, value]) => ["completed", "deleted", "recurring",
+          "validCompletionAge", "projectMatches", "mappingProfileMatches", "calendarConfirmed",
+          "calendarIdentityMatches", "calendarIdentityCompatible", "retainedEvidencePresent"].includes(name)
+          && typeof value === "boolean")) : undefined,
+    });
+  }
+  return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-30);
 }
 
 export function summarizeSplitRepairLogEvents(events, profile, taskId) {

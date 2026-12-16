@@ -4,15 +4,16 @@ import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
 import { SyncControls } from "../dist/review-store.js";
-import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
 
 const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
 const masterEventId = process.env.PROVIDER_READBACK_MASTER_EVENT_ID || "";
 const resultFile = process.env.PROVIDER_READBACK_RESULT_FILE || "provider-correlation-readback.json";
+const auditOnly = process.env.PROVIDER_READBACK_AUDIT_ONLY === "true";
 
 async function readSplitRepairDiagnostics() {
-  const logGroupName = process.env.RECONCILER_LOG_GROUP;
+  const logGroupName = process.env.WORKER_LOG_GROUP || process.env.RECONCILER_LOG_GROUP;
   if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   try {
     const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
@@ -29,6 +30,52 @@ async function readSplitRepairDiagnostics() {
       nextToken = result.nextToken;
     }
     return { status: "readback_completed", events: summarizeSplitRepairLogEvents(events, profile, taskId), truncated: Boolean(nextToken) };
+  } catch {
+    return { status: "read_unavailable", events: [] };
+  }
+}
+
+async function readAuditDiagnostics(profileOnly = false) {
+  const logGroups = [
+    { source: "worker", name: process.env.WORKER_LOG_GROUP },
+    { source: "reconciler", name: process.env.RECONCILER_LOG_GROUP },
+  ].filter(group => typeof group.name === "string" && group.name.length > 0);
+  if (!logGroups.length || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
+  try {
+    const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
+    const now = Date.now();
+    const requestedStart = Number(process.env.PROVIDER_READBACK_AUDIT_START_TIME);
+    const startTime = Number.isSafeInteger(requestedStart) && requestedStart >= now - 7 * 24 * 60 * 60 * 1000
+      && requestedStart <= now ? requestedStart : now - 24 * 60 * 60 * 1000;
+    const requestedEnd = Number(process.env.PROVIDER_READBACK_AUDIT_END_TIME);
+    const endTime = Number.isSafeInteger(requestedEnd) && requestedEnd >= startTime && requestedEnd <= now
+      ? requestedEnd : undefined;
+    const results = await Promise.all(logGroups.map(async group => {
+      const events = [];
+      let nextToken;
+      try {
+        for (let page = 0; page < 10; page += 1) {
+          const result = await client.send(new FilterLogEventsCommand({
+            logGroupName: group.name, startTime, ...(endTime === undefined ? {} : { endTime }),
+            filterPattern: profileOnly ? `{ $.profile = "${profile}" }`
+              : `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
+            limit: 10000, nextToken,
+          }));
+          events.push(...(result.events || []));
+          if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
+          nextToken = result.nextToken;
+        }
+        return { source: group.source, status: "readback_completed", events,
+          truncated: Boolean(nextToken) };
+      } catch {
+        return { source: group.source, status: "read_unavailable", events: [], truncated: false };
+      }
+    }));
+    const events = results.flatMap(result => summarizeAuditLogEvents(result.events, profile, taskId, masterEventId, profileOnly)
+      .map(event => ({ ...event, source: result.source })));
+    return { status: "readback_completed", events,
+      sources: Object.fromEntries(results.map(result => [result.source, result.status])),
+      truncated: results.some(result => result.truncated) };
   } catch {
     return { status: "read_unavailable", events: [] };
   }
@@ -59,7 +106,9 @@ function safeError(error) {
 }
 
 async function readback() {
-  if (!Object.hasOwn(profiles, profile) || !/^[A-Za-z0-9_-]{4,120}$/.test(taskId)
+  if (!Object.hasOwn(profiles, profile)) return { status: "invalid_readback_scope" };
+  if (auditOnly) return { status: "audit_readback_completed", auditDiagnostics: await readAuditDiagnostics(true) };
+  if (!/^[A-Za-z0-9_-]{4,120}$/.test(taskId)
     || !/^[A-Za-z0-9_-]{4,120}$/.test(masterEventId)) {
     return { status: "invalid_readback_scope" };
   }
@@ -72,6 +121,10 @@ async function readback() {
     const [task, master, comments] = await Promise.all([
       todoist.getTask(taskId), calendar.getEvent(masterEventId), todoist.listProjectComments(config.todoistProjectId, true),
     ]);
+    let seriesInstances;
+    let seriesInstanceReadStatus = "readback_completed";
+    try { seriesInstances = await calendar.listInstances(masterEventId); }
+    catch { seriesInstanceReadStatus = "read_unavailable"; }
     const index = buildProjectMappingIndex(comments);
     const mappings = index.byTaskId.get(taskId) || [];
     const matching = mappings.filter(entry => entry.payload.profile === profile
@@ -83,12 +136,12 @@ async function readback() {
     }
     const summary = summarizeProviderCorrelation({
       profile, projectId: config.todoistProjectId, calendarId: config.calendarId,
-      task, master, mappings, activeOccurrence,
+      task, master, mappings, activeOccurrence, seriesInstances,
     });
-    const [splitRepairDiagnostics, syncControlDiagnostics] = await Promise.all([
-      readSplitRepairDiagnostics(), readSyncControlDiagnostics(mapping, activeOccurrence),
+    const [splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics] = await Promise.all([
+      readSplitRepairDiagnostics(), readAuditDiagnostics(), readSyncControlDiagnostics(mapping, activeOccurrence),
     ]);
-    return { ...summary, splitRepairDiagnostics, syncControlDiagnostics };
+    return { ...summary, seriesInstanceReadStatus, splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics };
   } catch (error) {
     return { status: "read_failed", failure: safeError(error) };
   }
@@ -97,4 +150,4 @@ async function readback() {
 const result = await readback();
 await writeFile(resultFile, `${JSON.stringify(result, null, 2)}\n`);
 console.log(JSON.stringify(result));
-if (result.status !== "readback_completed") process.exitCode = 1;
+if (!new Set(["readback_completed", "audit_readback_completed"]).has(result.status)) process.exitCode = 1;

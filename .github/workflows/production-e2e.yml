@@ -57,6 +57,11 @@ on:
         required: false
         default: false
         type: boolean
+      provider_readback_audit_only:
+        description: Read sanitized recurrence audit events for one profile and short time window only
+        required: false
+        default: false
+        type: boolean
       provider_readback_task_id:
         description: Exact task ID for provider_readback_only
         required: false
@@ -64,6 +69,16 @@ on:
         type: string
       provider_readback_master_event_id:
         description: Exact recurring master event ID for provider_readback_only
+        required: false
+        default: ''
+        type: string
+      provider_readback_audit_start_time:
+        description: Optional CloudWatch audit start in epoch milliseconds (within 7 days)
+        required: false
+        default: ''
+        type: string
+      provider_readback_audit_end_time:
+        description: Optional CloudWatch audit end in epoch milliseconds
         required: false
         default: ''
         type: string
@@ -87,6 +102,7 @@ jobs:
       SSM_PREFIX: ${{ vars.SSM_PREFIX }}
       RESOURCE_NAME_PREFIX: ${{ vars.RESOURCE_NAME_PREFIX }}
       RECONCILER_LOG_GROUP: /aws/lambda/${{ vars.RESOURCE_NAME_PREFIX }}-reconciler-production
+      WORKER_LOG_GROUP: /aws/lambda/${{ vars.RESOURCE_NAME_PREFIX }}-worker-production
       SYNC_PROFILE_CONFIG_JSON: ${{ vars.SYNC_PROFILE_CONFIG_JSON }}
       E2E_RESULT_FILE: e2e-result.json
       RECONCILIATION_RESULT_FILE: reconciliation-acceptance-result.json
@@ -124,12 +140,47 @@ jobs:
         env:
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+          PROVIDER_READBACK_AUDIT_ONLY: ${{ inputs.provider_readback_audit_only }}
+          PROVIDER_READBACK_AUDIT_START_TIME: ${{ inputs.provider_readback_audit_start_time }}
+          PROVIDER_READBACK_AUDIT_END_TIME: ${{ inputs.provider_readback_audit_end_time }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ ! "$PROVIDER_READBACK_TASK_ID" =~ ^[A-Za-z0-9_-]{4,120}$ || ! "$PROVIDER_READBACK_MASTER_EVENT_ID" =~ ^[A-Za-z0-9_-]{4,120}$ ]]; then
             echo 'Provider readback requires exact task and master event IDs.' >&2
             exit 1
+          fi
+          if [[ "$PROVIDER_READBACK_AUDIT_ONLY" == 'true' && ( -z "$PROVIDER_READBACK_AUDIT_START_TIME" || -z "$PROVIDER_READBACK_AUDIT_END_TIME" ) ]]; then
+            echo 'Audit-only readback requires an exact start and end time.' >&2
+            exit 1
+          fi
+          if [[ -n "$PROVIDER_READBACK_AUDIT_START_TIME" && ! "$PROVIDER_READBACK_AUDIT_START_TIME" =~ ^[0-9]{13}$ ]]; then
+            echo 'Audit window start must be epoch milliseconds.' >&2
+            exit 1
+          fi
+          if [[ -n "$PROVIDER_READBACK_AUDIT_END_TIME" && ! "$PROVIDER_READBACK_AUDIT_END_TIME" =~ ^[0-9]{13}$ ]]; then
+            echo 'Audit window end must be epoch milliseconds.' >&2
+            exit 1
+          fi
+          if [[ -n "$PROVIDER_READBACK_AUDIT_END_TIME" && -z "$PROVIDER_READBACK_AUDIT_START_TIME" ]]; then
+            echo 'Audit window end requires an audit start.' >&2
+            exit 1
+          fi
+          if [[ -n "$PROVIDER_READBACK_AUDIT_START_TIME" ]]; then
+            now_ms=$(date +%s%3N)
+            oldest_ms=$((now_ms - 7 * 24 * 60 * 60 * 1000))
+            if (( PROVIDER_READBACK_AUDIT_START_TIME < oldest_ms || PROVIDER_READBACK_AUDIT_START_TIME > now_ms )); then
+              echo 'Audit window start must be within the past seven days.' >&2
+              exit 1
+            fi
+            if [[ -n "$PROVIDER_READBACK_AUDIT_END_TIME" ]] && (( PROVIDER_READBACK_AUDIT_END_TIME < PROVIDER_READBACK_AUDIT_START_TIME || PROVIDER_READBACK_AUDIT_END_TIME > now_ms )); then
+              echo 'Audit window end must be after its start and no later than now.' >&2
+              exit 1
+            fi
+            if [[ "$PROVIDER_READBACK_AUDIT_ONLY" == 'true' ]] && (( PROVIDER_READBACK_AUDIT_END_TIME - PROVIDER_READBACK_AUDIT_START_TIME > 15 * 60 * 1000 )); then
+              echo 'Audit-only readback window cannot exceed 15 minutes.' >&2
+              exit 1
+            fi
           fi
 
       - name: Configure AWS credentials through GitHub OIDC
@@ -207,6 +258,9 @@ jobs:
           PROVIDER_READBACK_PROFILE: ${{ inputs.provider_readback_profile || 'antonio' }}
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+          PROVIDER_READBACK_AUDIT_ONLY: ${{ inputs.provider_readback_audit_only }}
+          PROVIDER_READBACK_AUDIT_START_TIME: ${{ inputs.provider_readback_audit_start_time }}
+          PROVIDER_READBACK_AUDIT_END_TIME: ${{ inputs.provider_readback_audit_end_time }}
         run: node scripts/production-provider-correlation-readback.mjs
 
       - name: Run targeted correlation recovery diagnostic
