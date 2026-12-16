@@ -60,6 +60,13 @@ test("legacy cutover inventory includes consumed confirmation records", () => {
   assert.match(legacyCutoverAuditSource, /startsWith\("ERASURE_CONFIRMATION#"\)/);
 });
 
+test("production provider diagnostics can read only application Lambda log events", () => {
+  const logReadPolicy = deployPolicy.match(/- Sid: ManageApplicationLogGroups[\s\S]*?- Sid: InspectLogGroups/)?.[0] || "";
+  assert.match(logReadPolicy, /logs:FilterLogEvents/);
+  assert.match(logReadPolicy, /Resource:[\s\S]*?log-group:\/aws\/lambda\/\$\{ResourceNamePrefix\}-\*/);
+  assert.doesNotMatch(logReadPolicy, /Resource:\s*"\*"/);
+});
+
 test("FIFO ordering is isolated by profile", () => {
   assert.equal(syncMessageGroupId("home"), "sync:home");
   assert.equal(syncMessageGroupId("antonio"), "sync:antonio");
