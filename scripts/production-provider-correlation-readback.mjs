@@ -46,31 +46,18 @@ async function readAuditDiagnostics() {
     const requestedEnd = Number(process.env.PROVIDER_READBACK_AUDIT_END_TIME);
     const endTime = Number.isSafeInteger(requestedEnd) && requestedEnd >= startTime && requestedEnd <= now
       ? requestedEnd : undefined;
-    const auditEvents = [
-      "calendar_recurrence_legacy_occurrence_identity_unverified",
-      "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
-      "todoist_snapshot_reconcile_completed_retirement_deferred",
-      "todoist_snapshot_reconcile_completion_evidence_deferred",
-      "todoist_snapshot_reconcile_completed_mapping_retired",
-    ];
-    const results = await Promise.all(auditEvents.map(async eventName => {
-      const events = [];
-      let nextToken;
-      for (let page = 0; page < 10; page += 1) {
-        const result = await client.send(new FilterLogEventsCommand({
-          logGroupName, startTime,
-          ...(endTime === undefined ? {} : { endTime }),
-          filterPattern: `{ $.event = "${eventName}" && $.profile = "${profile}" && $.taskId = "${taskId}" }`,
-          limit: 1000, nextToken,
-        }));
-        events.push(...(result.events || []));
-        if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
-        nextToken = result.nextToken;
-      }
-      return { events, truncated: Boolean(nextToken) };
-    }));
-    return { status: "readback_completed", events: summarizeAuditLogEvents(results.flatMap(result => result.events), profile, taskId),
-      truncated: results.some(result => result.truncated) };
+    const events = [];
+    let nextToken;
+    for (let page = 0; page < 10; page += 1) {
+      const result = await client.send(new FilterLogEventsCommand({
+        logGroupName, startTime, ...(endTime === undefined ? {} : { endTime }), limit: 1000, nextToken,
+      }));
+      events.push(...(result.events || []));
+      if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
+      nextToken = result.nextToken;
+    }
+    return { status: "readback_completed", events: summarizeAuditLogEvents(events, profile, taskId),
+      truncated: Boolean(nextToken) };
   } catch {
     return { status: "read_unavailable", events: [] };
   }
