@@ -46,6 +46,35 @@ test("occurrence retirement CAS-deletes only captured task mapping rows and reta
     .every(item=>/updatedAt = :updated/.test(item.Delete.ConditionExpression)));
 });
 
+test("finite-series terminal retirement needs no durable completion marker and CAS-deletes exact legacy recurrence state",async t=>{
+  const rows=[row("2026-10-01T10:01:00Z",{recurrenceId:"master",seriesId:"ical",masterEventId:"master",originalStart:mapping.originalStart}),
+    row("2026-10-01T10:02:00Z",{recurrenceId:"master"}),row("2026-10-01T10:03:00Z")];
+  const recurrenceRow={profile:mapping.profile,owner:"calendar",seriesId:mapping.seriesId,taskId:mapping.taskId,
+    eventId:mapping.eventId,masterEventId:mapping.masterEventId,activeInstanceId:mapping.eventId,
+    originalStart:mapping.originalStart,updatedAt:"2026-10-01T10:04:00Z"};
+  const persistedSnapshot=JSON.stringify({eventUpdatedAt:rows[0].updatedAt,taskUpdatedAt:rows[1].updatedAt,
+    ownerUpdatedAt:rows[2].updatedAt,completedRows:rows,recurrenceRow});
+  let transaction;
+  t.mock.method(documentClient,"send",async command=>{
+    if(command instanceof GetCommand){
+      if(command.input.Key.pk===`MAPPING_RETIREMENT#${mapping.taskId}`)return {Item:{token,profile:mapping.profile,
+        taskId:mapping.taskId,eventId:mapping.eventId,projectId:mapping.projectId,projectCommentId:mapping.projectCommentId,
+        mappingRevision:mapping.mappingRevision,kind:"occurrence",persistedSnapshot}};
+      if(command.input.Key.pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`)return {Item:recurrenceRow};
+      return {};
+    }
+    if(command instanceof TransactWriteCommand){transaction=command.input.TransactItems;return {};}
+    throw new Error("Unexpected command "+command.constructor.name);
+  });
+  assert.equal(await state.retireVerifiedCompletedOccurrenceMapping(mapping,completedAt,token,true),true);
+  assert.equal(transaction.filter(item=>item.Delete?.Key.sk==="MAP").length,3);
+  assert.ok(transaction.some(item=>item.Delete?.Key.pk===`RECURRENCE#${mapping.profile}#${mapping.seriesId}`));
+  assert.equal(transaction.filter(item=>item.Delete?.Key.pk.startsWith("COMPLETED_")).length,0,
+    "missing markers remain missing; terminal proof is supplied by the live provider verification");
+  assert.equal(transaction.filter(item=>item.ConditionCheck?.Key.pk.startsWith("COMPLETED_")
+    && item.ConditionCheck.ConditionExpression==="attribute_not_exists(pk)").length,2);
+});
+
 test("reopened or conflicting occurrence completion proof prevents retirement",async t=>{
   const persistedSnapshot=JSON.stringify({eventUpdatedAt:"v1",taskUpdatedAt:"v2",ownerUpdatedAt:"v3",
     completedRows:[row("v1"),row("v2"),row("v3")],recurrenceRow:null});
