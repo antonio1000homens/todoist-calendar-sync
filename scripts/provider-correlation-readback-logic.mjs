@@ -1,3 +1,5 @@
+import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
+
 export function summarizeProviderCorrelation({
   profile, projectId, calendarId, task, master, mappings, activeOccurrence,
 }) {
@@ -30,6 +32,15 @@ export function summarizeProviderCorrelation({
     || activeOccurrence?.originalStartTime?.dateTime;
   const taskDue = task?.due?.date || task?.due?.datetime;
   const occurrenceStart = activeOccurrence?.start?.date || activeOccurrence?.start?.dateTime;
+  const metadata = mapping ? mirroredMetadataBaseline(mapping) : undefined;
+  const metadataEvidence = metadata ? {
+    titleBaselinePresent: metadata.title !== undefined,
+    descriptionBaselinePresent: metadata.description !== undefined,
+    titleMatchesTask: metadata.title === undefined ? null : metadata.title === mirroredMetadataHash("title", task?.content),
+    titleMatchesMaster: metadata.title === undefined ? null : metadata.title === mirroredMetadataHash("title", master?.summary),
+    descriptionMatchesTask: metadata.description === undefined ? null : metadata.description === mirroredMetadataHash("description", task?.description),
+    descriptionMatchesMaster: metadata.description === undefined ? null : metadata.description === mirroredMetadataHash("description", master?.description),
+  } : null;
   return {
     status: "readback_completed",
     taskEvidence: {
@@ -72,10 +83,10 @@ export function summarizeProviderCorrelation({
       originalStart: mapping.originalStart || null,
       activeEffectiveStart: mapping.activeEffectiveStart || null,
       hasTodoistPhaseBVersion: Boolean(mapping.todoistPhaseBVersion),
-      hasSyncBaseline: Boolean(mapping.syncBaseline),
       mappingRevision: Number.isFinite(mapping.mappingRevision) ? mapping.mappingRevision : null,
       updatedAt: mapping.updatedAt || null,
     } : null,
+    metadataEvidence,
     activeOccurrenceEvidence: activeOccurrence ? {
       id: activeOccurrence.id || null,
       status: activeOccurrence.status || null,

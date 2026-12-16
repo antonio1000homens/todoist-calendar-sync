@@ -34,7 +34,7 @@ test("provider readback recognizes a legacy occurrence comment only when the mas
     taskId: "task-1234", syncTaskId: "task-1234", eventId: "master-1234", masterEventId: "master-1234", seriesId: "task-1234" });
   assert.equal(result.projectMapping.mappingRevision, 7);
   assert.equal(result.projectMapping.hasTodoistPhaseBVersion, false);
-  assert.equal(result.projectMapping.hasSyncBaseline, false);
+  assert.deepEqual(result.metadataEvidence, null);
   assert.equal(result.masterEvidence.creatorEmail, "owner@example.test");
   assert.equal(result.masterEvidence.recurrence[0], "RRULE:FREQ=YEARLY");
   assert.equal(result.taskEvidence.dueDate, "2027-10-28");
@@ -46,14 +46,15 @@ test("provider readback recognizes a legacy occurrence comment only when the mas
 test("provider readback exposes only the presence of legacy phase-B and baseline flags", () => {
   const mapping = { profile: "home", projectId: "project-1234", calendarId: "calendar-1234", taskId: "task-1234",
     eventId: "old-master", masterEventId: "old-master", seriesId: "old-series", todoistPhaseBVersion: "1",
-    syncBaseline: { private: "value" } };
+    syncedTitle: "private", syncedDescription: "private notes" };
   const result = summarizeProviderCorrelation({ profile: "home", projectId: "project-1234", calendarId: "calendar-1234",
-    task: { id: "task-1234" }, master: { id: "new-master" }, mappings: [{ payload: mapping }] });
+    task: { id: "task-1234", content: "private", description: "private notes" },
+    master: { id: "new-master", summary: "private", description: "private notes" }, mappings: [{ payload: mapping }] });
 
   assert.equal(result.projectMapping.hasTodoistPhaseBVersion, true);
-  assert.equal(result.projectMapping.hasSyncBaseline, true);
+  assert.deepEqual(result.metadataEvidence, { titleBaselinePresent: true, descriptionBaselinePresent: true,
+    titleMatchesTask: true, titleMatchesMaster: true, descriptionMatchesTask: true, descriptionMatchesMaster: true });
   assert.equal(JSON.stringify(result).includes("private"), false);
-  assert.equal(JSON.stringify(result).includes('"1"'), false);
 });
 
 test("provider readback rejects a contradictory master shared task identity", () => {
