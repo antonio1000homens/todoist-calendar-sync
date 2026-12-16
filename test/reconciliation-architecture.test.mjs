@@ -274,8 +274,14 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "live acceptance must allow the delayed Google Calendar notification window and its bounded retry margin");
   assert.match(e2eWorkflow, /reconciliation_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
     "production reconciliation convergence must be dispatchable without the disposable provider journey");
-  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.reconciliation_only != true \}\}/,
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.reconciliation_only != true \}\}/,
     "reconciliation-only acceptance must not create disposable provider fixtures");
-  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| inputs\.correlation_recovery_only != true\) \}\}/,
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| inputs\.correlation_recovery_only != true\) \}\}/,
     "the reconciliation-only path must run the existing all-profile two-pass acceptance");
+  assert.match(e2eWorkflow, /provider_readback_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
+    "exact provider correlation readback must be independently dispatchable");
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
+    "readback-only dispatch must not create provider fixtures");
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
+    "readback-only dispatch must not start reconciliation or provider writes");
 });

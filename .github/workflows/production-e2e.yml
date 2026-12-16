@@ -36,6 +36,21 @@ on:
         required: false
         default: false
         type: boolean
+      provider_readback_only:
+        description: Read exact Todoist and Calendar correlation records without modifying providers
+        required: false
+        default: false
+        type: boolean
+      provider_readback_task_id:
+        description: Exact task ID for provider_readback_only
+        required: false
+        default: ''
+        type: string
+      provider_readback_master_event_id:
+        description: Exact recurring master event ID for provider_readback_only
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
   id-token: write
@@ -57,6 +72,7 @@ jobs:
       SYNC_PROFILE_CONFIG_JSON: ${{ vars.SYNC_PROFILE_CONFIG_JSON }}
       E2E_RESULT_FILE: e2e-result.json
       RECONCILIATION_RESULT_FILE: reconciliation-acceptance-result.json
+      PROVIDER_READBACK_RESULT_FILE: provider-correlation-readback.json
       E2E_RUN_TAG: gh-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Validate protected environment configuration
@@ -84,6 +100,19 @@ jobs:
 
       - name: Build production client code
         run: npm run build
+
+      - name: Validate provider readback inputs
+        if: ${{ inputs.provider_readback_only == true }}
+        env:
+          PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
+          PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$PROVIDER_READBACK_TASK_ID" =~ ^[A-Za-z0-9_-]{4,120}$ || ! "$PROVIDER_READBACK_MASTER_EVENT_ID" =~ ^[A-Za-z0-9_-]{4,120}$ ]]; then
+            echo 'Provider readback requires exact task and master event IDs.' >&2
+            exit 1
+          fi
 
       - name: Configure AWS credentials through GitHub OIDC
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -147,15 +176,23 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Probe Todoist annual recurrence REST adapter
-        if: ${{ inputs.adapter_probe_task_ids != '' }}
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids != '' }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           TODOIST_ADAPTER_PROBE_TASK_IDS: ${{ inputs.adapter_probe_task_ids }}
           TODOIST_ADAPTER_PROBE_RESULT_FILE: todoist-adapter-probe-result.json
         run: node scripts/todoist-recurrence-adapter-probe.mjs
 
+      - name: Run read-only provider correlation readback
+        if: ${{ inputs.provider_readback_only == true }}
+        env:
+          PROVIDER_READBACK_PROFILE: ${{ inputs.profile || 'antonio' }}
+          PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
+          PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+        run: node scripts/production-provider-correlation-readback.mjs
+
       - name: Run targeted correlation recovery diagnostic
-        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only == true && inputs.reconciliation_only != true }}
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only == true && inputs.reconciliation_only != true }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -163,7 +200,7 @@ jobs:
         run: node scripts/production-e2e.mjs --correlation-recovery-only
 
       - name: Run full provider journey
-        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true && inputs.reconciliation_only != true }}
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true && inputs.reconciliation_only != true }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -171,13 +208,13 @@ jobs:
         run: node scripts/production-e2e.mjs
 
       - name: Verify two consecutive clean reconciliations for every profile
-        if: ${{ inputs.adapter_probe_task_ids == '' && (inputs.reconciliation_only == true || inputs.correlation_recovery_only != true) }}
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && (inputs.reconciliation_only == true || inputs.correlation_recovery_only != true) }}
         env:
           RECONCILIATION_ACCEPTANCE_TIMEOUT_MS: '12600000'
         run: node scripts/production-reconciliation-acceptance.mjs
 
       - name: Publish standalone reconciliation summary
-        if: ${{ always() && inputs.reconciliation_only == true && hashFiles('reconciliation-acceptance-result.json') != '' }}
+        if: ${{ always() && inputs.provider_readback_only != true && inputs.reconciliation_only == true && hashFiles('reconciliation-acceptance-result.json') != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -195,15 +232,33 @@ jobs:
           }
           NODE
 
+      - name: Publish provider correlation readback summary
+        if: ${{ always() && inputs.provider_readback_only == true && hashFiles('provider-correlation-readback.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE' >> "$GITHUB_STEP_SUMMARY"
+          const fs = require('node:fs');
+          const result = JSON.parse(fs.readFileSync(process.env.PROVIDER_READBACK_RESULT_FILE, 'utf8'));
+          console.log('## Read-only provider correlation readback');
+          console.log('');
+          console.log(`Status: **${result.status}**`);
+          console.log('');
+          for (const [key, value] of Object.entries(result)) {
+            if (key === 'status') continue;
+            console.log(`- ${key}: **${String(value)}**`);
+          }
+          NODE
+
       - name: Publish adapter probe summary
-        if: ${{ always() && inputs.adapter_probe_task_ids != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
+        if: ${{ always() && inputs.provider_readback_only != true && inputs.adapter_probe_task_ids != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
         shell: bash
         run: |
           set -euo pipefail
           node -e 'const r=require("./todoist-adapter-probe-result.json"); console.log("## Todoist annual recurrence REST adapter probe\n\nStatus: **"+r.status+"**\n\n| Requested phrase | Response | Fresh readback |\n| --- | --- | --- |\n"+(r.attempts||[]).map(a=>"| `"+a.requestedDueString+"` | `"+JSON.stringify(a.writeResponse||a.writeError)+"` | `"+JSON.stringify(a.freshReadback||a.readbackError)+"` |").join("\n")+"\n\nAll cleanups verified: **"+Boolean(r.cleanupVerified)+"**\n")' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish E2E summary
-        if: ${{ always() && inputs.adapter_probe_task_ids == '' && inputs.reconciliation_only != true }}
+        if: ${{ always() && inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && inputs.reconciliation_only != true }}
         shell: bash
         run: |
           set -euo pipefail
@@ -247,7 +302,7 @@ jobs:
           NODE
 
       - name: Upload adapter probe result
-        if: ${{ always() && inputs.adapter_probe_task_ids != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
+        if: ${{ always() && inputs.provider_readback_only != true && inputs.adapter_probe_task_ids != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: todoist-adapter-probe-${{ github.run_id }}-${{ github.run_attempt }}
@@ -255,7 +310,7 @@ jobs:
           retention-days: 14
 
       - name: Upload E2E result
-        if: ${{ always() && inputs.adapter_probe_task_ids == '' && hashFiles('e2e-result.json') != '' }}
+        if: ${{ always() && inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && hashFiles('e2e-result.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: production-e2e-${{ github.run_id }}-${{ github.run_attempt }}
@@ -263,9 +318,17 @@ jobs:
           retention-days: 14
 
       - name: Upload reconciliation convergence result
-        if: ${{ always() && inputs.adapter_probe_task_ids == '' && hashFiles('reconciliation-acceptance-result.json') != '' }}
+        if: ${{ always() && inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && hashFiles('reconciliation-acceptance-result.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: production-reconciliation-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
           path: reconciliation-acceptance-result.json
+          retention-days: 14
+
+      - name: Upload provider correlation readback
+        if: ${{ always() && inputs.provider_readback_only == true && hashFiles('provider-correlation-readback.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: provider-correlation-readback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: provider-correlation-readback.json
           retention-days: 14
