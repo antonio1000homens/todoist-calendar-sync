@@ -101,6 +101,10 @@ async function readback() {
     const [task, master, comments] = await Promise.all([
       todoist.getTask(taskId), calendar.getEvent(masterEventId), todoist.listProjectComments(config.todoistProjectId, true),
     ]);
+    let seriesInstances;
+    let seriesInstanceReadStatus = "readback_completed";
+    try { seriesInstances = await calendar.listInstances(masterEventId); }
+    catch { seriesInstanceReadStatus = "read_unavailable"; }
     const index = buildProjectMappingIndex(comments);
     const mappings = index.byTaskId.get(taskId) || [];
     const matching = mappings.filter(entry => entry.payload.profile === profile
@@ -112,12 +116,12 @@ async function readback() {
     }
     const summary = summarizeProviderCorrelation({
       profile, projectId: config.todoistProjectId, calendarId: config.calendarId,
-      task, master, mappings, activeOccurrence,
+      task, master, mappings, activeOccurrence, seriesInstances,
     });
     const [splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics] = await Promise.all([
       readSplitRepairDiagnostics(), readAuditDiagnostics(), readSyncControlDiagnostics(mapping, activeOccurrence),
     ]);
-    return { ...summary, splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics };
+    return { ...summary, seriesInstanceReadStatus, splitRepairDiagnostics, auditDiagnostics, syncControlDiagnostics };
   } catch (error) {
     return { status: "read_failed", failure: safeError(error) };
   }

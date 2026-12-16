@@ -1,7 +1,7 @@
 import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 
 export function summarizeProviderCorrelation({
-  profile, projectId, calendarId, task, master, mappings, activeOccurrence,
+  profile, projectId, calendarId, task, master, mappings, activeOccurrence, seriesInstances = [],
 }) {
   const candidates = mappings.filter(entry => entry.payload.profile === profile
     && entry.payload.projectId === projectId && entry.payload.taskId === task?.id);
@@ -33,6 +33,15 @@ export function summarizeProviderCorrelation({
     || activeOccurrence?.originalStartTime?.dateTime;
   const taskDue = task?.due?.date || task?.due?.datetime;
   const occurrenceStart = activeOccurrence?.start?.date || activeOccurrence?.start?.dateTime;
+  const taskDueMs = taskDue ? Date.parse(taskDue) : NaN;
+  const relatedInstances = Array.isArray(seriesInstances)
+    ? seriesInstances.filter(instance => instance?.recurringEventId === master?.id) : [];
+  const laterConfirmedInstances = relatedInstances.filter(instance => {
+    if (instance?.status !== "confirmed") return false;
+    const start = instance.start?.dateTime || instance.start?.date;
+    const startMs = start ? Date.parse(start) : NaN;
+    return Number.isFinite(startMs) && Number.isFinite(taskDueMs) && startMs > taskDueMs;
+  });
   const metadata = mapping ? mirroredMetadataBaseline(mapping) : undefined;
   const metadataEvidence = metadata ? {
     titleBaselinePresent: metadata.title !== undefined,
@@ -112,6 +121,14 @@ export function summarizeProviderCorrelation({
         taskId: activeShared.taskId || null,
         syncTaskId: activeShared.syncTaskId || null,
       },
+    } : null,
+    seriesInstanceEvidence: Array.isArray(seriesInstances) ? {
+      count: relatedInstances.length,
+      confirmedCount: relatedInstances.filter(instance => instance.status === "confirmed").length,
+      cancelledCount: relatedInstances.filter(instance => instance.status === "cancelled").length,
+      laterConfirmedCount: laterConfirmedInstances.length,
+      latestLaterConfirmedStart: laterConfirmedInstances.map(instance => instance.start?.dateTime || instance.start?.date)
+        .filter(value => typeof value === "string").sort().at(-1) || null,
     } : null,
     taskFound: Boolean(task),
     taskInConfiguredProject: task?.project_id === projectId,
