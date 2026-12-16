@@ -180,7 +180,9 @@ test("verified recurring deletion retires legacy master state and retries an int
     if(command instanceof TransactWriteCommand){
       transactions++;
       if(transactions===1)throw Object.assign(new Error("interrupted before transaction commit"),{
-        name:"TransactionCanceledException",CancellationReasons:command.input.TransactItems.map(()=>({Code:"TransactionConflict"})),
+        name:"TransactionCanceledException",CancellationReasons:command.input.TransactItems.map((_,index)=>({
+          Code:index===0?"ConditionalCheckFailed":"None",
+        })),
       });
       for(const item of command.input.TransactItems)if(item.Delete)rows.delete(item.Delete.Key.pk);
       return {};
@@ -201,6 +203,74 @@ test("verified recurring deletion retires legacy master state and retries an int
     assert.equal(rows.has("DELIVERY#obsolete-delete-1"),true,"individual quarantined delivery remains for explicit retirement");
     assert.equal(transactions,2);
   } finally {documentClient.send=old;}
+});
+
+test("verified cancelled-series cleanup retries one transient transaction lock across distinct deliveries", async t => {
+  const old = documentClient.send;
+  const masterKey = "RECURRENCE#home#cancelled-master";
+  const row = { pk: masterKey, sk: "STATE", updatedAt: base.updatedAt,
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"] };
+  const rows = new Map([[masterKey, row]]);
+  let transactions = 0;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) return { Item: rows.get(command.input.Key.pk) };
+    if (command instanceof TransactWriteCommand) {
+      transactions++;
+      if (transactions === 1) throw Object.assign(new Error("transient transaction lock"), {
+        name: "TransactionCanceledException",
+        CancellationReasons: command.input.TransactItems.map(() => ({ Code: "TransactionConflict" })),
+      });
+      for (const { Delete } of command.input.TransactItems) if (Delete) rows.delete(Delete.Key.pk);
+      return {};
+    }
+    throw new Error("unexpected DynamoDB command");
+  };
+  try {
+    const state = new StateRepository();
+    const input = { profile: "home", taskId: "cancelled-task", eventIds: ["cancelled-master"],
+      seriesIds: ["cancelled-master"], verifiedLegacyRecurrenceEventId: "cancelled-master" };
+    assert.deepEqual(await state.purgeDeletedPairWithOutcome(input),
+      { ok: true, deletedCount: 1, outcome: "deleted" });
+    assert.equal(rows.has(masterKey), false, "only the verified obsolete recurrence row is removed");
+    assert.equal(transactions, 2, "one transient transaction lock is retried with fresh exact reads");
+    assert.deepEqual(await state.purgeDeletedPairWithOutcome(input),
+      { ok: true, deletedCount: 0, outcome: "already_absent" });
+    assert.equal(transactions, 2, "a distinct repeated delivery is idempotent after the first cleanup");
+  } finally { documentClient.send = old; }
+});
+
+test("verified deletion admits only the exact task's enriched event-keyed legacy recurrence row", async t => {
+  const recurrenceKey = "RECURRENCE#home#event-1";
+  const eventKeyedRow = { pk: recurrenceKey, sk: "STATE", profile: "home", taskId: "task-1",
+    eventId: "event-1", seriesId: "task-1", masterEventId: "event-1", owner: "todoist",
+    updatedAt: base.updatedAt, recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TU"] };
+  const input = { profile: "home", taskId: "task-1", eventIds: ["event-1"],
+    seriesIds: ["task-1", "event-1"], verifiedLegacyRecurrenceEventId: "event-1" };
+  for (const [scenario, row, expected] of [
+    ["exact pair", eventKeyedRow, { ok: true, deletedCount: 1, outcome: "deleted" }],
+    ["foreign active occurrence", { ...eventKeyedRow, activeInstanceId: "foreign-instance" },
+      { ok: false, deletedCount: 0, outcome: "identity_conflict" }],
+  ]) {
+    await t.test(scenario, async t => {
+      const rows = new Map([[recurrenceKey, row]]);
+      let transactions = 0;
+      t.mock.method(documentClient, "send", async command => {
+        if (command instanceof GetCommand) return { Item: rows.get(command.input.Key.pk) };
+        assert.ok(command instanceof TransactWriteCommand);
+        transactions++;
+        for (const { Delete } of command.input.TransactItems) if (Delete) rows.delete(Delete.Key.pk);
+        return {};
+      });
+      assert.deepEqual(await new StateRepository().purgeDeletedPairWithOutcome(input), expected);
+      if (scenario === "exact pair") {
+        assert.equal(rows.has(recurrenceKey), false);
+        assert.equal(transactions, 1);
+      } else {
+        assert.equal(rows.has(recurrenceKey), true, "a recurrence row outside the verified pair is retained");
+        assert.equal(transactions, 0, "identity conflicts stop before the destructive transaction");
+      }
+    });
+  }
 });
 
 test("legacy recurrence admission requires an exact verified event key and the historical row shape", async t => {

@@ -97,6 +97,20 @@ function isLegacyEventRecurrence(row: Record<string, unknown>, profile: Profile,
     && row.recurrence.every(rule => typeof rule === "string" && rule.length > 0);
 }
 
+function isVerifiedEventKeyRecurrence(
+  row: Record<string, unknown>, profile: Profile, taskId: string, eventId: string,
+  eventIds: string[], seriesIds: string[],
+): boolean {
+  return row.pk === `RECURRENCE#${profile}#${eventId}` && row.sk === "STATE"
+    && row.profile === profile && row.taskId === taskId
+    && row.seriesId === taskId && seriesIds.includes(row.seriesId)
+    && row.masterEventId === eventId
+    && typeof row.eventId === "string" && eventIds.includes(row.eventId)
+    && [row.masterEventId, row.activeInstanceId].every(id => id === undefined
+      || typeof id === "string" && eventIds.includes(id))
+    && typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt));
+}
+
 export interface ReconciliationState {
   profile: Profile;
   pending: boolean;
@@ -1865,6 +1879,12 @@ export class StateRepository {
   }
 
   async purgeDeletedPairWithOutcome(input: DeletedPairCleanupInput): Promise<DeletedPairCleanupOutcome> {
+    return this.purgeDeletedPairWithOutcomeAttempt(input, 1);
+  }
+
+  private async purgeDeletedPairWithOutcomeAttempt(
+    input: DeletedPairCleanupInput, transactionConflictRetries: number,
+  ): Promise<DeletedPairCleanupOutcome> {
     const {profile,taskId}=input;
     const eventIds=[...new Set(input.eventIds.filter(Boolean))];
     const seriesIds=[...new Set((input.seriesIds||[]).filter(Boolean))];
@@ -1894,7 +1914,9 @@ export class StateRepository {
     const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [];
     const legacyRowIndices = new Set(keys.flatMap(({ pk }, index) => {
       const eventId = [...legacyEventIds].find(id => pk === `RECURRENCE#${profile}#${id}`);
-      return eventId && snapshots[index].Item && isLegacyEventRecurrence(snapshots[index].Item, profile, eventId) ? [index] : [];
+      const row = snapshots[index].Item;
+      return eventId && row && (isLegacyEventRecurrence(row, profile, eventId)
+        || isVerifiedEventKeyRecurrence(row, profile, taskId, eventId, eventIds, seriesIds)) ? [index] : [];
     }));
     let identityConflict=false;
     for(let i=0;i<keys.length;i++) {
@@ -1909,6 +1931,13 @@ export class StateRepository {
       if(isEvent&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId||pk.slice(`EVENT#${profile}#`.length))))) {identityConflict=true;continue;}
       if(pk===`TASK#${profile}#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
       if(pk===`TASKOWNER#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
+      if (isRecurrence && legacyRowIndices.has(i)
+        && !isLegacyEventRecurrence(row, profile, pk.slice(`RECURRENCE#${profile}#`.length))
+        && !isVerifiedEventKeyRecurrence(row, profile, taskId,
+          pk.slice(`RECURRENCE#${profile}#`.length), eventIds, seriesIds)) {
+        identityConflict = true;
+        continue;
+      }
       if (isRecurrence && !legacyRowIndices.has(i)) {
         const matchesSeries = row.profile === profile && row.taskId === taskId
           && typeof row.seriesId === "string" && seriesIds.includes(row.seriesId)
@@ -1977,6 +2006,17 @@ export class StateRepository {
     catch(error) {
       const canceled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
       const conflictCodes = ["ConditionalCheckFailed", "TransactionConflict"];
+      const reasons = canceled.CancellationReasons || [];
+      if (canceled.name === "TransactionCanceledException"
+        && transactionConflictRetries > 0
+        && reasons.some(({ Code }) => Code === "TransactionConflict")
+        && reasons.every(({ Code }) => Code === "None" || Code === "TransactionConflict")) {
+        // DynamoDB reports a transaction conflict when another transaction
+        // briefly holds one of the exact rows. Re-read every key and rebuild
+        // the CAS transaction once; identity/conditional failures still fail
+        // closed, and a persistent conflict is returned to the caller.
+        return this.purgeDeletedPairWithOutcomeAttempt(input, transactionConflictRetries - 1);
+      }
       if (canceled.name === "TransactionCanceledException"
         && canceled.CancellationReasons?.some(({ Code }) => conflictCodes.includes(Code || ""))
         && canceled.CancellationReasons.every(({ Code }) => Code === "None" || conflictCodes.includes(Code || ""))) {
