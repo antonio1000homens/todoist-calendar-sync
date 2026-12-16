@@ -44,6 +44,14 @@ on:
         required: false
         default: false
         type: boolean
+      reconciliation_scope:
+        description: Limit reconciliation-only acceptance to Home, or run the full all-profile sequence
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - home
       provider_readback_only:
         description: Read exact Todoist and Calendar correlation records without modifying providers
         required: false
@@ -219,6 +227,7 @@ jobs:
         if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && (inputs.reconciliation_only == true || inputs.correlation_recovery_only != true) }}
         env:
           RECONCILIATION_ACCEPTANCE_TIMEOUT_MS: '12600000'
+          RECONCILIATION_PROFILES: ${{ inputs.reconciliation_scope || 'all' }}
         run: node scripts/production-reconciliation-acceptance.mjs
 
       - name: Publish standalone reconciliation summary
