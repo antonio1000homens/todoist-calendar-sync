@@ -189,7 +189,7 @@ jobs:
         with:
           role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
           role-session-name: github-actions-todoist-calendar-e2e
-          role-duration-seconds: ${{ inputs.provider_readback_only == true || inputs.provider_readback_audit_only == true || inputs.adapter_probe_task_ids != '' || (inputs.correlation_recovery_only == true && inputs.reconciliation_only != true) ? 3600 : 14400 }}
+          role-duration-seconds: ${{ (inputs.provider_readback_only == true || inputs.provider_readback_audit_only == true || inputs.adapter_probe_task_ids != '' || (inputs.correlation_recovery_only == true && inputs.reconciliation_only != true)) && 3600 || 14400 }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Resolve production queue resources
