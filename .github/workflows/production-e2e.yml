@@ -10,6 +10,14 @@ on:
         type: choice
         options:
           - antonio
+      provider_readback_profile:
+        description: Profile for the read-only provider correlation readback
+        required: false
+        default: antonio
+        type: choice
+        options:
+          - antonio
+          - home
       timeout_seconds:
         description: Maximum wait for each asynchronous hop
         required: true
@@ -186,7 +194,7 @@ jobs:
       - name: Run read-only provider correlation readback
         if: ${{ inputs.provider_readback_only == true }}
         env:
-          PROVIDER_READBACK_PROFILE: ${{ inputs.profile || 'antonio' }}
+          PROVIDER_READBACK_PROFILE: ${{ inputs.provider_readback_profile || 'antonio' }}
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
         run: node scripts/production-provider-correlation-readback.mjs
