@@ -24,6 +24,11 @@ const deployScript = await readText("../deploy.sh");
 const productionWorkflow = await readText("../.github/workflows/deploy.yml");
 const productionE2e = await readText("../scripts/production-e2e.mjs");
 const productionReconciliation = await readText("../scripts/production-reconciliation-acceptance.mjs");
+const ciWorkflow = await readText("../.github/workflows/ci.yml");
+
+test("DynamoDB Local integration uses the pinned AWS public ECR image", () => {
+  assert.match(ciWorkflow, /docker logout public\.ecr\.aws[\s\S]*?public\.ecr\.aws\/aws-dynamodb-local\/aws-dynamodb-local:2\.6\.1/);
+});
 
 test("live Calendar acceptance falls back from missed push delivery to the deployed reconciliation worker", () => {
   assert.match(productionE2e, /Math\.min\(timeoutMs, 60_000\)/);
