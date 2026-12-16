@@ -3309,6 +3309,11 @@ export class SnapshotReconciler {
         "unverified_legacy_occurrence_identity", "unverified_provider_object_missing",
         "unverified_baseline_missing_or_ambiguous", "unverified_recurrence_mismatch",
         "unverified_recurrence_object_not_live", "unverified_correlation_mismatch", "unverified_other",
+        "unverified_task_identity_mismatch", "unverified_task_project_mismatch", "unverified_task_not_live_recurring",
+        "unverified_occurrence_identity_mismatch", "unverified_occurrence_not_live", "unverified_master_identity_mismatch",
+        "unverified_master_not_live_recurring", "unverified_master_owner_missing", "unverified_master_owner_mismatch",
+        "unverified_profile_correlation_mismatch", "unverified_calendar_correlation_mismatch",
+        "unverified_master_correlation_mismatch", "unverified_series_correlation_mismatch",
       ]);
       for (const [reason, count] of Object.entries(recurrence.diagnostics || {})) {
         // The recurrence synchronizer emits only bounded, identity-free reason labels.
