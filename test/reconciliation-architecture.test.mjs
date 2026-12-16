@@ -290,6 +290,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "read-only Home diagnostics must not broaden the full acceptance profile choice");
   assert.match(providerReadback, /FilterLogEventsCommand[\s\S]*?calendar_split_mapping_repair_blocked[\s\S]*?summarizeSplitRepairLogEvents/,
     "read-only provider diagnostics must retrieve only sanitized split-repair audit fields");
+  assert.match(providerReadback, /new SyncControls\(\)[\s\S]*?syncControls\.control\(entry\.ref\)/,
+    "provider diagnostics must point-read the exact profile/task/master exclusion and repair controls");
+  assert.doesNotMatch(providerReadback.match(/async function readSyncControlDiagnostics[\s\S]*?\n\}/)?.[0] || "", /blockedForReconciliation|\.allow\(|\.reject\(/,
+    "sync-control diagnostics must remain read-only");
   assert.match(e2eWorkflow, /RECONCILER_LOG_GROUP: \/aws\/lambda\/\$\{\{ vars\.RESOURCE_NAME_PREFIX \}\}-reconciler-production/,
     "provider readback uses the configured production reconciler log group");
   assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,

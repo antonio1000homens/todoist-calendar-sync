@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents } from "../scripts/provider-correlation-readback-logic.mjs";
+import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
   const task = { id: "task-1234", project_id: "project-1234", content: "private task title",
@@ -107,4 +107,15 @@ test("provider readback exposes only the exact split lineage and occurrence corr
   assert.deepEqual(result.activeOccurrenceEvidence.sharedCorrelation, { schemaVersion: "2", profile: "home",
     calendarId: "calendar-1234", taskId: "task-1234", syncTaskId: "task-1234" });
   assert.equal(JSON.stringify(result).includes("omit"), false);
+});
+
+test("sync-control readback returns only exclusion and active-repair flags", () => {
+  const result = summarizeSyncControlEvidence([
+    { label: "task", control: { excluded: true, activeRepair: "sensitive-operation", pendingRefresh: true,
+      private: "omit" } },
+    { label: "master", control: undefined },
+  ]);
+  assert.deepEqual(result, { task: { excluded: true, activeRepairPresent: true, pendingRefresh: true }, master: null });
+  assert.equal(JSON.stringify(result).includes("sensitive-operation"), false);
+  assert.equal(JSON.stringify(result).includes("private"), false);
 });
