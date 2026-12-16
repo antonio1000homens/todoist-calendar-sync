@@ -170,7 +170,7 @@ export function summarizeProviderCorrelation({
   };
 }
 
-export function summarizeAuditLogEvents(events, profile, taskId, masterEventId) {
+export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, profileOnly = false) {
   const allowed = new Set([
     "calendar_recurrence_legacy_occurrence_identity_unverified",
     "calendar_recurrence_reconciliation_unverified",
@@ -187,10 +187,12 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId) 
     let record;
     try { record = JSON.parse(event.message || ""); } catch { continue; }
     if (!allowed.has(record.event) || record.profile !== profile
-      || record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
+      || !profileOnly && record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
     selected.push({
       timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
       event: record.event,
+      taskId: typeof record.taskId === "string" ? record.taskId : null,
+      masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
       reason: typeof record.reason === "string" ? record.reason : null,
       checks: record.checks && typeof record.checks === "object" ? Object.fromEntries(
         Object.entries(record.checks).filter(([name, value]) => ["completed", "deleted", "recurring",

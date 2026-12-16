@@ -57,6 +57,11 @@ on:
         required: false
         default: false
         type: boolean
+      provider_readback_audit_only:
+        description: Read sanitized recurrence audit events for one profile and short time window only
+        required: false
+        default: false
+        type: boolean
       provider_readback_task_id:
         description: Exact task ID for provider_readback_only
         required: false
@@ -135,6 +140,7 @@ jobs:
         env:
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+          PROVIDER_READBACK_AUDIT_ONLY: ${{ inputs.provider_readback_audit_only }}
           PROVIDER_READBACK_AUDIT_START_TIME: ${{ inputs.provider_readback_audit_start_time }}
           PROVIDER_READBACK_AUDIT_END_TIME: ${{ inputs.provider_readback_audit_end_time }}
         shell: bash
@@ -142,6 +148,10 @@ jobs:
           set -euo pipefail
           if [[ ! "$PROVIDER_READBACK_TASK_ID" =~ ^[A-Za-z0-9_-]{4,120}$ || ! "$PROVIDER_READBACK_MASTER_EVENT_ID" =~ ^[A-Za-z0-9_-]{4,120}$ ]]; then
             echo 'Provider readback requires exact task and master event IDs.' >&2
+            exit 1
+          fi
+          if [[ "$PROVIDER_READBACK_AUDIT_ONLY" == 'true' && ( -z "$PROVIDER_READBACK_AUDIT_START_TIME" || -z "$PROVIDER_READBACK_AUDIT_END_TIME" ) ]]; then
+            echo 'Audit-only readback requires an exact start and end time.' >&2
             exit 1
           fi
           if [[ -n "$PROVIDER_READBACK_AUDIT_START_TIME" && ! "$PROVIDER_READBACK_AUDIT_START_TIME" =~ ^[0-9]{13}$ ]]; then
@@ -165,6 +175,10 @@ jobs:
             fi
             if [[ -n "$PROVIDER_READBACK_AUDIT_END_TIME" ]] && (( PROVIDER_READBACK_AUDIT_END_TIME < PROVIDER_READBACK_AUDIT_START_TIME || PROVIDER_READBACK_AUDIT_END_TIME > now_ms )); then
               echo 'Audit window end must be after its start and no later than now.' >&2
+              exit 1
+            fi
+            if [[ "$PROVIDER_READBACK_AUDIT_ONLY" == 'true' ]] && (( PROVIDER_READBACK_AUDIT_END_TIME - PROVIDER_READBACK_AUDIT_START_TIME > 15 * 60 * 1000 )); then
+              echo 'Audit-only readback window cannot exceed 15 minutes.' >&2
               exit 1
             fi
           fi
@@ -244,6 +258,7 @@ jobs:
           PROVIDER_READBACK_PROFILE: ${{ inputs.provider_readback_profile || 'antonio' }}
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+          PROVIDER_READBACK_AUDIT_ONLY: ${{ inputs.provider_readback_audit_only }}
           PROVIDER_READBACK_AUDIT_START_TIME: ${{ inputs.provider_readback_audit_start_time }}
           PROVIDER_READBACK_AUDIT_END_TIME: ${{ inputs.provider_readback_audit_end_time }}
         run: node scripts/production-provider-correlation-readback.mjs

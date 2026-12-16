@@ -10,6 +10,7 @@ const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
 const masterEventId = process.env.PROVIDER_READBACK_MASTER_EVENT_ID || "";
 const resultFile = process.env.PROVIDER_READBACK_RESULT_FILE || "provider-correlation-readback.json";
+const auditOnly = process.env.PROVIDER_READBACK_AUDIT_ONLY === "true";
 
 async function readSplitRepairDiagnostics() {
   const logGroupName = process.env.WORKER_LOG_GROUP || process.env.RECONCILER_LOG_GROUP;
@@ -34,7 +35,7 @@ async function readSplitRepairDiagnostics() {
   }
 }
 
-async function readAuditDiagnostics() {
+async function readAuditDiagnostics(profileOnly = false) {
   const logGroupName = process.env.WORKER_LOG_GROUP || process.env.RECONCILER_LOG_GROUP;
   if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   try {
@@ -51,14 +52,15 @@ async function readAuditDiagnostics() {
     for (let page = 0; page < 10; page += 1) {
       const result = await client.send(new FilterLogEventsCommand({
         logGroupName, startTime, ...(endTime === undefined ? {} : { endTime }),
-        filterPattern: `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
+        filterPattern: profileOnly ? `{ $.profile = "${profile}" }`
+          : `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
         limit: 10000, nextToken,
       }));
       events.push(...(result.events || []));
       if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
       nextToken = result.nextToken;
     }
-    return { status: "readback_completed", events: summarizeAuditLogEvents(events, profile, taskId, masterEventId),
+    return { status: "readback_completed", events: summarizeAuditLogEvents(events, profile, taskId, masterEventId, profileOnly),
       truncated: Boolean(nextToken) };
   } catch {
     return { status: "read_unavailable", events: [] };
@@ -90,7 +92,9 @@ function safeError(error) {
 }
 
 async function readback() {
-  if (!Object.hasOwn(profiles, profile) || !/^[A-Za-z0-9_-]{4,120}$/.test(taskId)
+  if (!Object.hasOwn(profiles, profile)) return { status: "invalid_readback_scope" };
+  if (auditOnly) return { status: "audit_readback_completed", auditDiagnostics: await readAuditDiagnostics(true) };
+  if (!/^[A-Za-z0-9_-]{4,120}$/.test(taskId)
     || !/^[A-Za-z0-9_-]{4,120}$/.test(masterEventId)) {
     return { status: "invalid_readback_scope" };
   }
@@ -132,4 +136,4 @@ async function readback() {
 const result = await readback();
 await writeFile(resultFile, `${JSON.stringify(result, null, 2)}\n`);
 console.log(JSON.stringify(result));
-if (result.status !== "readback_completed") process.exitCode = 1;
+if (!new Set(["readback_completed", "audit_readback_completed"]).has(result.status)) process.exitCode = 1;
