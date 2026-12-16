@@ -2619,7 +2619,8 @@ export class Synchronizer {
     };
     const diagnosticReason = (outcome: "unsupported" | "stale" | "unverified", reason: string): string => {
       if (reason === "unclassified") return "unclassified";
-      if (outcome === "unsupported") return reason === "finite_boundary_not_mirrored" ? "finite_boundary" : "unsupported_rule";
+      if (outcome === "unsupported") return reason === "finite_boundary_not_mirrored" ? "finite_boundary"
+        : reason === "legacy_one_off_rule_unsupported" ? "legacy_one_off_rule" : "unsupported_rule";
       if (outcome === "stale") {
         if (["master_missing", "master_not_live", "mapped_task_missing", "mapped_task_deleted",
           "mapped_task_completed", "todoist_due_preserved"].includes(reason)) return reason;
@@ -2750,7 +2751,22 @@ export class Synchronizer {
         // (including explicit exceptions) is supported. This preserves the
         // task ID while refusing title/date-based recovery.
         const occurrenceShared = occurrence.extendedProperties?.shared || {};
+        const legacyConversionGuardFailures = [
+          ...(!task.due?.is_recurring && !startsMatch(occurrence, task) ? ["legacy_task_due_mismatch"] : []),
+          ...(!task.due?.is_recurring && normalizedText(occurrence.summary) !== normalizedText(task.content)
+            ? ["legacy_task_content_mismatch"] : []),
+          ...(!task.due?.is_recurring
+            && normalizedDescription(occurrence.description) !== normalizedDescription(task.description)
+            ? ["legacy_task_description_mismatch"] : []),
+          ...(!task.due?.is_recurring && [occurrenceShared.taskId, occurrenceShared.syncTaskId]
+            .some(id => id && id !== task.id) ? ["legacy_occurrence_correlation_conflict"] : []),
+          ...(!task.due?.is_recurring && providerMappings.some(entry => entry.payload.taskId !== task.id
+            && (entry.payload.masterEventId === master.id
+              || entry.payload.seriesId === (master.iCalUID || master.id)))
+            ? ["legacy_series_mapping_conflict"] : []),
+        ];
         const convertibleLegacyMismatch = mismatchCategories.length > 0
+          && legacyConversionGuardFailures.length === 0
           && mismatchCategories.every(category => ["task_due_not_recurring", "master_owner_missing", "recurrence_mismatch"].includes(category))
           && !task.is_deleted && !task.is_completed && !task.completed_at
           && task.project_id === projectId && !task.due?.is_recurring
@@ -2774,6 +2790,15 @@ export class Synchronizer {
             && (entry.payload.masterEventId === master.id
               || entry.payload.seriesId === (master.iCalUID || master.id))));
         if (convertibleLegacyMismatch) {
+          const recurrenceCandidate = finiteWeeklyCalendarRuleCandidate(master)
+            || nativeCalendarRecurrenceCandidate(master);
+          if (!recurrenceCandidate) {
+            await this.state.audit(profile, "calendar_recurrence_legacy_one_off_rule_unsupported", {
+              taskId: task.id, masterEventId: master.id, reason: "rule_outside_supported_native_subset",
+            });
+            recordOutcome("unsupported", "legacy_one_off_rule_unsupported");
+            continue;
+          }
           const occurrenceStart = occurrence.start?.dateTime || occurrence.start?.date;
           const timeZone = await this.verifiedCalendarRecurrenceTimeZone(profile, calendar, todoist, master, {
             seriesId: master.iCalUID || master.id, masterEventId: master.id,
@@ -2785,13 +2810,18 @@ export class Synchronizer {
           const recurrence = timeZone && exactOccurrences.length === 1
             ? await verifiedCalendarOwnedRecurrence(master, instances, timeZone,
               calendar.listExplicitSeriesExceptions?.bind(calendar)) : undefined;
+          if (!occurrenceStart) legacyConversionGuardFailures.push("legacy_occurrence_start_missing");
+          else if (exactOccurrences.length !== 1) legacyConversionGuardFailures.push("legacy_occurrence_inventory_unverified");
+          if (!timeZone) legacyConversionGuardFailures.push("legacy_timezone_unverified");
+          else if (exactOccurrences.length === 1 && !recurrence)
+            legacyConversionGuardFailures.push("legacy_recurrence_inventory_unverified");
           if (recurrence && occurrence.etag) {
             const [freshTask, freshMaster, freshOccurrence, freshComment] = await Promise.all([
               todoist.getTask(task.id), calendar.getEvent(master.id), calendar.getEvent(occurrence.id),
               todoist.getComment(entries[0].comment.id),
             ]);
             const freshParsed = parseMappingComment(freshComment);
-            if (freshTask.updated_at === task.updated_at && !freshTask.due?.is_recurring
+            const freshEvidenceUnchanged = Boolean(freshTask.updated_at === task.updated_at && !freshTask.due?.is_recurring
               && sameCalendarDeltaTaskEvidence(task, freshTask)
               && freshMaster.etag === master.etag && freshMaster.status === "confirmed"
               && freshOccurrence.etag === occurrence.etag && freshOccurrence.status === "confirmed"
@@ -2808,10 +2838,14 @@ export class Synchronizer {
               && freshComment.id === legacy.projectCommentId && freshComment.project_id === projectId
               && freshParsed.payload.taskId === task.id && freshParsed.payload.eventId === occurrence.id
               && freshParsed.payload.mappingRevision === legacy.mappingRevision
-              && freshParsed.payload.updatedAt === legacy.updatedAt
-              && !await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id })
-              && !await this.state.syncBlocked(profile, { taskId: task.id, eventId: occurrence.id })
-              && await this.state.mutationAllowed(profile)) {
+              && freshParsed.payload.updatedAt === legacy.updatedAt);
+            const blocked = await this.state.syncBlocked(profile, { taskId: task.id, eventId: master.id })
+              || await this.state.syncBlocked(profile, { taskId: task.id, eventId: occurrence.id });
+            const mutationAllowed = await this.state.mutationAllowed(profile);
+            if (!freshEvidenceUnchanged) legacyConversionGuardFailures.push("legacy_live_evidence_changed");
+            if (blocked) legacyConversionGuardFailures.push("legacy_sync_blocked");
+            if (!mutationAllowed) legacyConversionGuardFailures.push("legacy_mutations_unavailable");
+            if (freshEvidenceUnchanged && !blocked && mutationAllowed) {
               const stableSeriesId = master.iCalUID || master.id;
               const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
                 activeEffectiveStart: _activeEffectiveStart, ...stableLegacy } = legacy;
@@ -2846,9 +2880,10 @@ export class Synchronizer {
               continue;
             }
           }
+          if (recurrence && !occurrence.etag) legacyConversionGuardFailures.push("legacy_occurrence_etag_missing");
         }
         await markLegacyOccurrenceUnverified(taskId, legacy.eventId,
-          "provider_identity_or_recurrence_mismatch", mismatchCategories);
+          "provider_identity_or_recurrence_mismatch", [...mismatchCategories, ...legacyConversionGuardFailures]);
         continue;
       }
       const due = taskDateTime(task) || task.due?.date;

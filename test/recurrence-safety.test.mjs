@@ -1450,6 +1450,67 @@ test("legacy one-off conversion fails closed when the linked occurrence has conf
     serializeMappingComment(legacy, projectId, undefined, legacy.mappingRevision));
 });
 
+test("legacy one-off guard reports an exact due mismatch without changing either provider", async () => {
+  const taskId = "legacy-one-off-due-mismatch-task";
+  const occurrenceId = `${MASTER}_20990105`;
+  const task = { id: taskId, content: "Daily reminder", description: "Same notes",
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2099-01-06" } };
+  const master = { id: MASTER, iCalUID: SERIES, etag: "legacy-daily-master-v1", status: "confirmed",
+    summary: task.content, description: task.description, start: { date: "2099-01-01" },
+    end: { date: "2099-01-02" }, recurrence: ["RRULE:FREQ=DAILY"] };
+  const active = { ...instance(occurrenceId, "2099-01-05", "2099-01-06"), etag: "legacy-daily-occurrence-v1",
+    summary: task.content, description: task.description };
+  const state = new FakeState();
+  const clients = fakeClients(state, [active], new Map([[taskId, structuredClone(task)]]), undefined, [master]);
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const legacy = { profile: PROFILE, projectId, calendarId: profiles[PROFILE].calendarId,
+    taskId, eventId: occurrenceId, projectCommentId: "legacy-one-off-due-mismatch-comment",
+    mappingRevision: 3, updatedAt: "2098-12-31T12:00:00.000Z" };
+  const originalComment = serializeMappingComment(legacy, projectId, undefined, legacy.mappingRevision);
+  clients.projectComments.push({ id: legacy.projectCommentId, project_id: projectId, content: originalComment });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  const result = await sync.reconcile(PROFILE);
+
+  assert.equal(result.unverified, 1);
+  assert.equal(result.diagnostics.unverified_legacy_task_due_mismatch, 1);
+  assert.equal(clients.tasks.get(taskId).due.is_recurring, undefined);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.calendarCorrelationWrites.length, 0);
+  assert.equal(clients.projectComments[0].content, originalComment);
+});
+
+test("an exact legacy one-off link to an unsupported Calendar rule is non-blocking and unchanged", async () => {
+  const taskId = "legacy-one-off-unsupported-task";
+  const occurrenceId = `${MASTER}_20990105`;
+  const task = { id: taskId, content: "Hourly reminder", description: "Same notes",
+    project_id: profiles[PROFILE].todoistProjectId, due: { date: "2099-01-05" } };
+  const master = { id: MASTER, iCalUID: SERIES, etag: "legacy-hourly-master-v1", status: "confirmed",
+    summary: task.content, description: task.description, start: { date: "2099-01-01" },
+    end: { date: "2099-01-02" }, recurrence: ["RRULE:FREQ=HOURLY"] };
+  const active = { ...instance(occurrenceId, "2099-01-05", "2099-01-06"), etag: "legacy-hourly-occurrence-v1",
+    summary: task.content, description: task.description };
+  const state = new FakeState();
+  const clients = fakeClients(state, [active], new Map([[taskId, structuredClone(task)]]), undefined, [master]);
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const legacy = { profile: PROFILE, projectId, calendarId: profiles[PROFILE].calendarId,
+    taskId, eventId: occurrenceId, projectCommentId: "legacy-one-off-unsupported-comment",
+    mappingRevision: 3, updatedAt: "2098-12-31T12:00:00.000Z" };
+  const originalComment = serializeMappingComment(legacy, projectId, undefined, legacy.mappingRevision);
+  clients.projectComments.push({ id: legacy.projectCommentId, project_id: projectId, content: originalComment });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  const result = await sync.reconcile(PROFILE);
+
+  assert.equal(result.unsupported, 1, JSON.stringify({ result, audits: state.audits }));
+  assert.equal(result.unverified, 0);
+  assert.equal(result.diagnostics.unsupported_legacy_one_off_rule, 1);
+  assert.equal(clients.tasks.get(taskId).due.is_recurring, undefined);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.calendarCorrelationWrites.length, 0);
+  assert.equal(clients.projectComments[0].content, originalComment);
+});
+
 test("an unverified legacy occurrence link remains an unverified recurrence outcome", async () => {
   const taskId = "annual-unverified-occurrence-task";
   const occurrenceId = `${MASTER}_20270902`;
