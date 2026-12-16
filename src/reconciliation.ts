@@ -3301,6 +3301,20 @@ export class SnapshotReconciler {
       counts.recurrence_blocked += recurrence.blocked;
       counts.recurrence_stale += recurrence.stale;
       counts.recurrence_unverified += recurrence.unverified;
+      const diagnosticCounts = counts as Record<string, number>;
+      const allowedRecurrenceDiagnostics = new Set([
+        "unsupported_finite_boundary", "unsupported_unsupported_rule",
+        "stale_master_missing", "stale_master_not_live", "stale_correlation_stale",
+        "stale_unclassified", "unverified_unclassified", "unsupported_unclassified",
+        "unverified_legacy_occurrence_identity", "unverified_provider_object_missing",
+        "unverified_baseline_missing_or_ambiguous", "unverified_recurrence_mismatch",
+        "unverified_recurrence_object_not_live", "unverified_correlation_mismatch", "unverified_other",
+      ]);
+      for (const [reason, count] of Object.entries(recurrence.diagnostics || {})) {
+        // The recurrence synchronizer emits only bounded, identity-free reason labels.
+        if (allowedRecurrenceDiagnostics.has(reason) && Number.isFinite(count))
+          diagnosticCounts[`recurrence_diagnostic_${reason}`] = count;
+      }
     }
     let processedCandidates = 0;
     // An incomplete candidate which lost both its mapping and task cannot

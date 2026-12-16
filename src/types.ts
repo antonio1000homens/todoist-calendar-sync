@@ -105,6 +105,8 @@ export interface RecurrenceReconciliationSummary {
   blocked: number;
   stale: number;
   unverified: number;
+  /** Bounded reason counters for acceptance diagnostics; never contains entity identities. */
+  diagnostics?: Record<string, number>;
 }
 
 export interface Delivery {
