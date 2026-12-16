@@ -23,6 +23,7 @@ const legacyCutoverAuditSource = await readText("../scripts/legacy-erasure-cutov
 const deployScript = await readText("../deploy.sh");
 const productionWorkflow = await readText("../.github/workflows/deploy.yml");
 const productionE2e = await readText("../scripts/production-e2e.mjs");
+const productionReconciliation = await readText("../scripts/production-reconciliation-acceptance.mjs");
 
 test("live Calendar acceptance falls back from missed push delivery to the deployed reconciliation worker", () => {
   assert.match(productionE2e, /Math\.min\(timeoutMs, 60_000\)/);
@@ -274,6 +275,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "live acceptance must allow the delayed Google Calendar notification window and its bounded retry margin");
   assert.match(e2eWorkflow, /reconciliation_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
     "production reconciliation convergence must be dispatchable without the disposable provider journey");
+  assert.match(e2eWorkflow, /reconciliation_scope:[\s\S]*?default: all[\s\S]*?options:[\s\S]*?- all[\s\S]*?- home[\s\S]*?RECONCILIATION_PROFILES: \$\{\{ inputs\.reconciliation_scope \|\| 'all' \}\}/,
+    "the default acceptance remains all-profile while Home can be checked independently");
+  assert.match(productionReconciliation, /scope === "home" \? \["home"\] : \["antonio", "home", "work"\]/,
+    "Home-only acceptance must not enqueue Antonio or Work reconciliations");
   assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.reconciliation_only != true \}\}/,
     "reconciliation-only acceptance must not create disposable provider fixtures");
   assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| inputs\.correlation_recovery_only != true\) \}\}/,
