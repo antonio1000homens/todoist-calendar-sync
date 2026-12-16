@@ -40,18 +40,19 @@ on:
         default: false
         type: boolean
       reconciliation_only:
-        description: Run only the existing two-pass reconciliation acceptance for every profile
+        description: Run only the existing two-pass reconciliation acceptance for the selected profiles
         required: false
         default: false
         type: boolean
       reconciliation_scope:
-        description: Limit reconciliation-only acceptance to Home, or run the full all-profile sequence
+        description: Select profiles for reconciliation-only acceptance
         required: false
         default: all
         type: choice
         options:
           - all
           - home
+          - work
       provider_readback_only:
         description: Read exact Todoist and Calendar correlation records without modifying providers
         required: false

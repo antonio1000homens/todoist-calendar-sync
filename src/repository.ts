@@ -3326,12 +3326,15 @@ export class StateRepository {
       {ConditionCheck:{TableName:table,Key:key(`CALENDAR_WRITE#${mapping.taskId}`),
         ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":Date.now()}}},
       {ConditionCheck:{TableName:table,Key:key(`ERASURE#${mapping.profile}`,"FENCE"),ConditionExpression:"attribute_not_exists(pk)"}},
-      ...[`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,`SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`]
+      ...[...new Set([`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,
+        `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`,
+        `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.masterEventId}`])]
         .map(pk=>({ConditionCheck:{TableName:table,Key:key(pk),
           ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
           ExpressionAttributeValues:{":no":false}}})),
       ...allProfiles.filter(p=>p!==mapping.profile).flatMap(p=>[
-        key(`TASK#${p}#${mapping.taskId}`,"MAP"),key(`EVENT#${p}#${mapping.eventId}`,"MAP")])
+        key(`TASK#${p}#${mapping.taskId}`,"MAP"),key(`EVENT#${p}#${mapping.eventId}`,"MAP"),
+        key(`RECURRENCE#${p}#${mapping.seriesId}`)])
         .map(Key=>({ConditionCheck:{TableName:table,Key,ConditionExpression:"attribute_not_exists(pk)"}})),
       {Delete:{TableName:table,Key:key(`MAPPING_RETIREMENT#${mapping.taskId}`),
         ConditionExpression:"#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
