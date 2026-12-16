@@ -1703,7 +1703,7 @@ export class Synchronizer {
       // The task due may be the effective date of a moved Calendar exception,
       // while recurrence identity remains its historical originalStartTime.
       // Compare the rule at that exact live occurrence before declaring drift.
-      const due = taskDateTime(task) || task.due.date;
+      const due = taskDateTime(task) || task.due?.date;
       if (due) {
         let zone = master.start?.timeZone || task.due.timezone;
         let instances: CalendarEvent[];
@@ -2621,7 +2621,8 @@ export class Synchronizer {
       if (reason === "unclassified") return "unclassified";
       if (outcome === "unsupported") return reason === "finite_boundary_not_mirrored" ? "finite_boundary" : "unsupported_rule";
       if (outcome === "stale") return reason === "master_missing" ? "master_missing" : reason === "master_not_live" ? "master_not_live" : "correlation_stale";
-      if (reason.startsWith("legacy_occurrence_")) return "legacy_occurrence_identity";
+      if (reason.startsWith("legacy_")) return reason === "legacy_occurrence_identity"
+        ? "legacy_occurrence_identity" : reason.slice("legacy_".length);
       if (reason === "provider_object_missing") return "provider_object_missing";
       if (reason === "provider_recurrence_baseline_missing_or_ambiguous") return "baseline_missing_or_ambiguous";
       if (reason === "recurrence_rule_mismatch") return "recurrence_mismatch";
@@ -2661,10 +2662,13 @@ export class Synchronizer {
     // then promote the existing comment under revision/ETag guards. Keep the
     // active occurrence transient; the durable comment stores only the series.
     const promotedLegacyTaskIds = new Set<string>();
-    const markLegacyOccurrenceUnverified = async (taskId: string, eventId: string, reason: string) => {
+    const markLegacyOccurrenceUnverified = async (taskId: string, eventId: string, reason: string,
+      mismatchCategories: string[] = []) => {
       await this.state.audit(profile, "calendar_recurrence_legacy_occurrence_identity_unverified", {
-        taskId, eventId, reason,
+        taskId, eventId, reason, ...(mismatchCategories.length ? { mismatchCategories } : {}),
       });
+      if (mismatchCategories.length)
+        recordDiagnostic("unverified", mismatchCategories.map(category => `legacy_${category}`));
       recordOutcome("unverified", `legacy_occurrence_${reason}`);
     };
     const mappingsByTask = new Map<string, typeof providerMappings>();
@@ -2707,22 +2711,34 @@ export class Synchronizer {
       }
       const shared = master.extendedProperties?.shared || {};
       const linkedIds = [shared.taskId, shared.syncTaskId].filter((id): id is string => Boolean(id));
-      if (task.id !== taskId || task.project_id !== projectId || !task.due?.is_recurring
-        || task.is_deleted || task.is_completed || task.completed_at
-        || occurrence.id !== legacy.eventId || occurrence.status !== "confirmed"
-        || occurrence.recurringEventId !== master.id || master.id !== masterId
-        || master.status !== "confirmed" || !master.etag || !master.recurrence?.length || master.recurringEventId
-        || !linkedIds.length || linkedIds.some(id => id !== task.id)
-        || shared.syncProfile && shared.syncProfile !== profile
-        || shared.syncCalendarId && shared.syncCalendarId !== profiles[profile].calendarId
-        || shared.syncMasterEventId && shared.syncMasterEventId !== master.id
-        || shared.syncSeriesId && shared.syncSeriesId !== task.id
-          && shared.syncSeriesId !== (master.iCalUID || master.id)
-        || !calendarRecurrenceMatchesTodoist(master, task)) {
-        await markLegacyOccurrenceUnverified(taskId, legacy.eventId, "provider_identity_or_recurrence_mismatch");
+      const mismatchCategories = [
+        ...(task.id !== taskId ? ["task_identity_mismatch"] : []),
+        ...(task.project_id !== projectId ? ["task_project_mismatch"] : []),
+        ...(!task.due?.is_recurring || task.is_deleted || task.is_completed || task.completed_at
+          ? ["task_not_live_recurring"] : []),
+        ...(occurrence.id !== legacy.eventId || occurrence.recurringEventId !== master.id
+          ? ["occurrence_identity_mismatch"] : []),
+        ...(occurrence.status !== "confirmed" ? ["occurrence_not_live"] : []),
+        ...(master.id !== masterId ? ["master_identity_mismatch"] : []),
+        ...(master.status !== "confirmed" || !master.etag || !master.recurrence?.length || master.recurringEventId
+          ? ["master_not_live_recurring"] : []),
+        ...(!linkedIds.length ? ["master_owner_missing"] : []),
+        ...(linkedIds.some(id => id !== task.id) ? ["master_owner_mismatch"] : []),
+        ...(shared.syncProfile && shared.syncProfile !== profile ? ["profile_correlation_mismatch"] : []),
+        ...(shared.syncCalendarId && shared.syncCalendarId !== profiles[profile].calendarId
+          ? ["calendar_correlation_mismatch"] : []),
+        ...(shared.syncMasterEventId && shared.syncMasterEventId !== master.id
+          ? ["master_correlation_mismatch"] : []),
+        ...(shared.syncSeriesId && shared.syncSeriesId !== task.id
+          && shared.syncSeriesId !== (master.iCalUID || master.id) ? ["series_correlation_mismatch"] : []),
+        ...(!calendarRecurrenceMatchesTodoist(master, task) ? ["recurrence_mismatch"] : []),
+      ];
+      if (mismatchCategories.length) {
+        await markLegacyOccurrenceUnverified(taskId, legacy.eventId,
+          "provider_identity_or_recurrence_mismatch", mismatchCategories);
         continue;
       }
-      const due = taskDateTime(task) || task.due.date;
+      const due = taskDateTime(task) || task.due?.date;
       if (!due || !startsMatch(occurrence, task)) {
         await markLegacyOccurrenceUnverified(taskId, legacy.eventId, "mapped_occurrence_does_not_match_current_due");
         continue;

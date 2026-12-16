@@ -1401,11 +1401,24 @@ test("an unverified legacy occurrence link remains an unverified recurrence outc
 
   assert.equal(result.total, 1);
   assert.equal(result.unverified, 1);
+  assert.equal(result.diagnostics.unverified_occurrence_mapped_occurrence_does_not_match_current_due, 1,
+    JSON.stringify({ diagnostics: result.diagnostics, audits: state.audits }));
   assert.equal(result.repaired, 0);
+  const mismatchAudit = state.audits.find(entry => entry.action === "calendar_recurrence_legacy_occurrence_identity_unverified");
+  assert.equal(mismatchAudit?.detail.reason, "mapped_occurrence_does_not_match_current_due");
   assert.equal(clients.projectComments[0].content, originalComment);
   assert.equal(clients.calendarCorrelationWrites.length, 0);
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(clients.calendarUpserts.length, 0);
+
+  clients.events.get(MASTER).extendedProperties.shared.syncProfile = "work";
+  const identityMismatch = await sync.reconcile(PROFILE);
+  assert.equal(identityMismatch.unverified, 1);
+  assert.equal(identityMismatch.diagnostics.unverified_profile_correlation_mismatch, 1);
+  const identityAudit = state.audits.filter(entry => entry.action === "calendar_recurrence_legacy_occurrence_identity_unverified").at(-1);
+  assert.ok(identityAudit?.detail.mismatchCategories?.includes("profile_correlation_mismatch"));
+  assert.ok(identityAudit.detail.mismatchCategories.every(category => /^[a-z_]+$/.test(category)),
+    "diagnostic categories contain no provider identities or task content");
 });
 
 test("unsupported legacy Calendar recurrence preserves its existing Todoist mirror", async () => {
