@@ -3,16 +3,18 @@ import test from "node:test";
 import { summarizeProviderCorrelation } from "../scripts/provider-correlation-readback-logic.mjs";
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
-  const task = { id: "task-1234", project_id: "project-1234",
-    due: { date: "2027-10-28", is_recurring: true } };
-  const master = { id: "master-1234", iCalUID: "series-1234", status: "confirmed", recurrence: ["RRULE:FREQ=YEARLY"],
+  const task = { id: "task-1234", project_id: "project-1234", content: "private task title",
+    due: { date: "2027-10-28", string: "every year", is_recurring: true } };
+  const master = { id: "master-1234", iCalUID: "series-1234", status: "confirmed", created: "2026-01-01T00:00:00Z",
+    creator: { email: "owner@example.test" }, summary: "private calendar title", description: "private notes",
+    recurrence: ["RRULE:FREQ=YEARLY"],
     extendedProperties: { shared: { syncSchemaVersion: "2", syncProfile: "antonio",
       syncCalendarId: "calendar-1234", taskId: task.id, syncTaskId: task.id,
       syncEventId: "master-1234", syncMasterEventId: "master-1234", syncSeriesId: task.id } } };
   const mapping = { profile: "antonio", projectId: "project-1234", calendarId: "calendar-1234", taskId: task.id,
     eventId: "master-1234_20271028", activeInstanceId: "master-1234_20271028",
     activeEffectiveStart: "2027-10-28", originalStart: "2027-10-28",
-    masterEventId: master.id, seriesId: task.id };
+    masterEventId: master.id, seriesId: task.id, mappingRevision: 7, updatedAt: "2026-01-02T00:00:00Z" };
   const occurrence = { id: mapping.activeInstanceId, status: "confirmed", recurringEventId: master.id,
     originalStartTime: { date: "2027-10-28" }, start: { date: "2027-10-28" } };
 
@@ -28,8 +30,15 @@ test("provider readback recognizes a legacy occurrence comment only when the mas
   assert.equal(result.activeOccurrenceBelongsToMaster, true);
   assert.equal(result.activeOccurrenceOriginalStartMatches, true);
   assert.equal(result.activeOccurrenceStartMatchesTodoistDue, true);
-  assert.equal(JSON.stringify(result).includes("task-1234"), false);
-  assert.equal(JSON.stringify(result).includes("master-1234"), false);
+  assert.deepEqual(result.sharedCorrelation, { schemaVersion: "2", profile: "antonio", calendarId: "calendar-1234",
+    taskId: "task-1234", syncTaskId: "task-1234", eventId: "master-1234", masterEventId: "master-1234", seriesId: "task-1234" });
+  assert.equal(result.projectMapping.mappingRevision, 7);
+  assert.equal(result.masterEvidence.creatorEmail, "owner@example.test");
+  assert.equal(result.masterEvidence.recurrence[0], "RRULE:FREQ=YEARLY");
+  assert.equal(result.taskEvidence.dueDate, "2027-10-28");
+  assert.equal(JSON.stringify(result).includes("private task title"), false);
+  assert.equal(JSON.stringify(result).includes("private calendar title"), false);
+  assert.equal(JSON.stringify(result).includes("private notes"), false);
 });
 
 test("provider readback rejects a contradictory master shared task identity", () => {
