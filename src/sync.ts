@@ -2789,7 +2789,8 @@ export class Synchronizer {
     // Resolve an exact Calendar split before the stale mapped predecessor is
     // verified. Reuse the same Calendar series handler as the scheduled
     // continuation path so its existing split guards remain authoritative.
-    if (typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
+    if (typeof calendar.listLinkedEventsByTodoistTaskId === "function"
+      || typeof calendar.listTaskLinkInventory === "function") {
       const checked = new Set(masterIds);
       for (const mapping of recurrenceMappings) {
         for (const linkedMasterId of [...new Set((await linkedCalendarEvents(mapping.taskId))
@@ -4364,7 +4365,8 @@ export class Synchronizer {
       || stale.taskId !== task.id || !stale.seriesId || !stale.projectCommentId
       || !Number.isSafeInteger(stale.mappingRevision) || !stale.mappingRevision
       || stale.todoistPhaseBVersion
-      || !calendar.listLinkedEventsByTodoistTaskId || !calendar.listExplicitSeriesExceptions
+      || (!calendar.listLinkedEventsByTodoistTaskId && !calendar.listTaskLinkInventory)
+      || !calendar.listExplicitSeriesExceptions
       || !calendar.listInstancesInWindow || !calendar.updateSharedEventPropertiesIfUnchanged
       || !todoist.updateComment || !todoist.updateTaskMetadata) return decline("unsupported_mapping_shape");
     const ids = [oldId, master.id, active.id];
@@ -4474,8 +4476,14 @@ export class Synchronizer {
       || !safeField("description", metadata?.description, normalizedDescription(old.description), normalizedDescription(liveTask.description), description))
       return decline("concurrent_metadata_edit");
 
+    const taskAliases = typeof calendar.listLinkedEventsByTodoistTaskId === "function"
+      ? calendar.listLinkedEventsByTodoistTaskId(task.id)
+      : calendar.listTaskLinkInventory!().then(events => events.filter(event => {
+        const shared = event.extendedProperties?.shared || {};
+        return shared.taskId === task.id || shared.syncTaskId === task.id;
+      }));
     const [aliases, oldFuture, exceptions, owner, claims] = await Promise.all([
-      calendar.listLinkedEventsByTodoistTaskId(task.id),
+      taskAliases,
       calendar.listInstancesInWindow(oldId, new Date(start).toISOString(), new Date(Math.max(effective, start) + 8 * day).toISOString()),
       calendar.listExplicitSeriesExceptions(oldId),
       this.providerMappingByTaskAnyProfile(task.id),

@@ -96,6 +96,7 @@ function fixture() {
   };
   f.mapped=mapped;
   f.sync=sync;
+  f.calendar=calendar;
   return f;
 }
 test("verified adjacent historical and successor series rebind the same task and preserve the Jan 5 due",async()=>{
@@ -143,6 +144,8 @@ test("scheduled reconciliation finds and guards a bounded continuation linked to
 });
 test("scheduled reconciliation repairs a split before verifying the stale predecessor mapping",async()=>{
   const f=fixture(), verified=[], repairs=[];
+  delete f.calendar.listLinkedEventsByTodoistTaskId;
+  f.calendar.listTaskLinkInventory=async()=>[...f.events.values()].map(event=>structuredClone(event));
   const repair=f.sync.repairStaleWeeklySplit.bind(f.sync);
   f.sync.repairStaleWeeklySplit=async(...args)=>{repairs.push(args[2]?.id);return repair(...args);};
   f.sync.verifyTodoistSeriesPair=async(_profile,id,masterId)=>{
