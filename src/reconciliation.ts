@@ -1345,10 +1345,26 @@ export class SnapshotReconciler {
           || shared.syncEventId && ![master.id, mapping.eventId].includes(shared.syncEventId)
           || shared.syncHistoryTaskId || shared.syncHistoryMasterId || shared.syncHistorySuccessorId
           || shared.syncHistoryOnly === "true") return undefined;
+        if (shared.syncSource && !["todoist", "calendar"].includes(shared.syncSource)
+          || shared.syncRecurrenceOwner && !["todoist", "calendar"].includes(shared.syncRecurrenceOwner)
+          || shared.syncSchemaVersion && !["1", "2"].includes(shared.syncSchemaVersion)
+          || shared.syncTodoistPhaseBVersion && shared.syncTodoistPhaseBVersion !== "1"
+          || shared.todoistPhaseBVersion && shared.todoistPhaseBVersion !== "1"
+          || shared.syncCalendarNative && !["1", "true"].includes(shared.syncCalendarNative)
+          || shared.syncActiveInstanceId && shared.syncActiveInstanceId !== mapping.eventId
+          || shared.syncOriginalStart && shared.syncOriginalStart !== originalStart
+          || shared.syncActiveEffectiveStart && project.entry.payload.activeEffectiveStart
+            && shared.syncActiveEffectiveStart !== project.entry.payload.activeEffectiveStart
+          || shared.syncProgressVersion && shared.syncProgressVersion !== "1"
+          || shared.syncCompletedThrough && !Number.isFinite(Date.parse(shared.syncCompletedThrough))) return undefined;
       }
       const uniqueLinked = new Map(linkedEvents.map(event => [event.id, event]));
       if (uniqueLinked.size !== linkedEvents.length || linkedEvents.some(event => event.id !== master.id
         && event.recurringEventId !== master.id)) return undefined;
+      const linkedIds = new Set(uniqueLinked.keys());
+      if (instances.some(event => event.id !== master.id
+        && [event.extendedProperties?.shared?.taskId, event.extendedProperties?.shared?.syncTaskId]
+          .includes(mapping.taskId) && !linkedIds.has(event.id))) return undefined;
       for (const event of linkedEvents) {
         const shared = event.extendedProperties?.shared || {};
         const owners = [shared.taskId, shared.syncTaskId].filter((id): id is string => Boolean(id));
