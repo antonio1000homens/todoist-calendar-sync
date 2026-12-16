@@ -12,7 +12,7 @@ const masterEventId = process.env.PROVIDER_READBACK_MASTER_EVENT_ID || "";
 const resultFile = process.env.PROVIDER_READBACK_RESULT_FILE || "provider-correlation-readback.json";
 
 async function readSplitRepairDiagnostics() {
-  const logGroupName = process.env.RECONCILER_LOG_GROUP;
+  const logGroupName = process.env.WORKER_LOG_GROUP || process.env.RECONCILER_LOG_GROUP;
   if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   try {
     const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
@@ -35,7 +35,7 @@ async function readSplitRepairDiagnostics() {
 }
 
 async function readAuditDiagnostics() {
-  const logGroupName = process.env.RECONCILER_LOG_GROUP;
+  const logGroupName = process.env.WORKER_LOG_GROUP || process.env.RECONCILER_LOG_GROUP;
   if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   try {
     const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
