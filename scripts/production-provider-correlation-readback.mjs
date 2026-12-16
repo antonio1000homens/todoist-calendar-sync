@@ -43,6 +43,9 @@ async function readAuditDiagnostics() {
     const requestedStart = Number(process.env.PROVIDER_READBACK_AUDIT_START_TIME);
     const startTime = Number.isSafeInteger(requestedStart) && requestedStart >= now - 7 * 24 * 60 * 60 * 1000
       && requestedStart <= now ? requestedStart : now - 24 * 60 * 60 * 1000;
+    const requestedEnd = Number(process.env.PROVIDER_READBACK_AUDIT_END_TIME);
+    const endTime = Number.isSafeInteger(requestedEnd) && requestedEnd >= startTime && requestedEnd <= now
+      ? requestedEnd : undefined;
     const auditEvents = [
       "calendar_recurrence_legacy_occurrence_identity_unverified",
       "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
@@ -56,6 +59,7 @@ async function readAuditDiagnostics() {
       for (let page = 0; page < 10; page += 1) {
         const result = await client.send(new FilterLogEventsCommand({
           logGroupName, startTime,
+          ...(endTime === undefined ? {} : { endTime }),
           filterPattern: `{ $.event = "${eventName}" && $.profile = "${profile}" && $.taskId = "${taskId}" }`,
           limit: 1000, nextToken,
         }));
