@@ -33,12 +33,27 @@ test("provider readback recognizes a legacy occurrence comment only when the mas
   assert.deepEqual(result.sharedCorrelation, { schemaVersion: "2", profile: "antonio", calendarId: "calendar-1234",
     taskId: "task-1234", syncTaskId: "task-1234", eventId: "master-1234", masterEventId: "master-1234", seriesId: "task-1234" });
   assert.equal(result.projectMapping.mappingRevision, 7);
+  assert.equal(result.projectMapping.hasTodoistPhaseBVersion, false);
+  assert.equal(result.projectMapping.hasSyncBaseline, false);
   assert.equal(result.masterEvidence.creatorEmail, "owner@example.test");
   assert.equal(result.masterEvidence.recurrence[0], "RRULE:FREQ=YEARLY");
   assert.equal(result.taskEvidence.dueDate, "2027-10-28");
   assert.equal(JSON.stringify(result).includes("private task title"), false);
   assert.equal(JSON.stringify(result).includes("private calendar title"), false);
   assert.equal(JSON.stringify(result).includes("private notes"), false);
+});
+
+test("provider readback exposes only the presence of legacy phase-B and baseline flags", () => {
+  const mapping = { profile: "home", projectId: "project-1234", calendarId: "calendar-1234", taskId: "task-1234",
+    eventId: "old-master", masterEventId: "old-master", seriesId: "old-series", todoistPhaseBVersion: "1",
+    syncBaseline: { private: "value" } };
+  const result = summarizeProviderCorrelation({ profile: "home", projectId: "project-1234", calendarId: "calendar-1234",
+    task: { id: "task-1234" }, master: { id: "new-master" }, mappings: [{ payload: mapping }] });
+
+  assert.equal(result.projectMapping.hasTodoistPhaseBVersion, true);
+  assert.equal(result.projectMapping.hasSyncBaseline, true);
+  assert.equal(JSON.stringify(result).includes("private"), false);
+  assert.equal(JSON.stringify(result).includes('"1"'), false);
 });
 
 test("provider readback rejects a contradictory master shared task identity", () => {
