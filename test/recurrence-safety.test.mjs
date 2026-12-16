@@ -2010,8 +2010,10 @@ test("deleting a Todoist-native Calendar master deletes its task and a stale com
   const active = todoistInstance(master.id, task.id, "instance-6", "2026-09-06");
   const link = todoistOwnedLink(master, active, task.id);
   const state = new FakeState(link);
+  const purges = [];
+  state.purgeDeletedPair = async input => { purges.push(input); return true; };
   const tasks = new Map([[task.id, task]]);
-  const cancelledMaster = { ...master, status: "cancelled", recurrence: undefined };
+  const cancelledMaster = { ...master, status: "cancelled" };
   const clients = fakeClients(state, [active], tasks, cancelledMaster);
   const sync = new Synchronizer(state, undefined, async () => clients);
 
@@ -2021,6 +2023,9 @@ test("deleting a Todoist-native Calendar master deletes its task and a stale com
   assert.equal(tasks.has(task.id), false);
   assert.equal(clients.projectComments.filter(comment => comment.is_deleted !== true
     && parseMappingComment(comment)?.payload.taskId === task.id).length, 0);
+  assert.equal(purges.length, 1);
+  assert.equal(purges[0].verifiedLegacyRecurrenceEventId, master.id,
+    "fresh direct cancellation proof admits only the exact event-keyed legacy recurrence row");
   assert.equal(state.tombstones.length, 0, "deleted relationships are not retained as replay tombstones");
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_master_deleted_counterpart"), true);
 
@@ -2037,6 +2042,66 @@ test("deleting a Todoist-native Calendar master deletes its task and a stale com
   assert.deepEqual(clients.calendarUpserts, []);
   assert.equal(tasks.has(task.id), false);
   assert.equal(state.audits.at(-1).action, "todoist_completion_local_only");
+});
+
+test("cancelled Todoist-native master with absent task retires only its exact legacy row across distinct deliveries", async () => {
+  const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
+  const master = { ...toCalendarEvent(task), id: "todoist-master", status: "confirmed" };
+  const active = todoistInstance(master.id, task.id, "instance-6", "2026-09-06");
+  const link = todoistOwnedLink(master, active, task.id);
+  const state = new FakeState(link);
+  let legacyRowPresent = true;
+  const cleanupInputs = [];
+  const cleanupOutcomes = [];
+  state.purgeDeletedPair = async input => {
+    cleanupInputs.push(input);
+    if (input.verifiedLegacyRecurrenceEventId !== master.id) return false;
+    cleanupOutcomes.push(legacyRowPresent ? "deleted" : "already_absent");
+    legacyRowPresent = false;
+    await state.deleteMapping(mappingFromLink(link));
+    await state.deleteRecurrenceLink(PROFILE, link.seriesId);
+    return true;
+  };
+  const cancelledMaster = { ...master, status: "cancelled" };
+  const clients = fakeClients(state, [active], new Map(), cancelledMaster);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  for (const id of ["calendar-delete-delivery-1", "calendar-delete-delivery-2", "calendar-delete-delivery-3"]) {
+    await sync.process({ id, kind: "calendar", profile: PROFILE, mode: "aws",
+      receivedAt: "2026-12-16T08:05:00Z", headers: {}, body: "" });
+  }
+
+  assert.equal(legacyRowPresent, false);
+  assert.equal(cleanupInputs.length, 3, "each distinct cancellation delivery remains safe to retry");
+  assert.deepEqual(cleanupInputs.map(input => input.verifiedLegacyRecurrenceEventId), [master.id, master.id, master.id]);
+  assert.deepEqual(cleanupOutcomes, ["deleted", "already_absent", "already_absent"]);
+  assert.deepEqual(clients.todoistDeletes, [], "the already-absent Todoist task is not recreated or deleted again");
+  assert.equal(clients.projectComments.filter(comment => comment.is_deleted !== true
+    && parseMappingComment(comment)?.payload.taskId === task.id).length, 0);
+  assert.equal(state.tombstones.length, 0);
+});
+
+test("stale cancelled Todoist-native master delta cannot delete the task or retire recurrence state", async () => {
+  const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
+  const master = { ...toCalendarEvent(task), id: "todoist-master", status: "confirmed" };
+  const active = todoistInstance(master.id, task.id, "instance-6", "2026-09-06");
+  const link = todoistOwnedLink(master, active, task.id);
+  const state = new FakeState(link);
+  let purges = 0;
+  state.purgeDeletedPair = async () => { purges++; return true; };
+  const tasks = new Map([[task.id, task]]);
+  const cancelledDelta = { ...master, status: "cancelled" };
+  const clients = fakeClients(state, [active], tasks, cancelledDelta);
+  clients.events.set(master.id, master);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.process({ id: "stale-calendar-master-delete", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-12-16T08:05:00Z", headers: {}, body: "" });
+
+  assert.equal(tasks.has(task.id), true);
+  assert.deepEqual(clients.todoistDeletes, []);
+  assert.equal(purges, 0);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_recurrence_master_delete_identity_conflict"), true);
 });
 
 test("Calendar series rule edit updates the Todoist-owned task without replacing either identity", async () => {
