@@ -71,6 +71,8 @@ export function summarizeProviderCorrelation({
       activeInstanceId: mapping.activeInstanceId || null,
       originalStart: mapping.originalStart || null,
       activeEffectiveStart: mapping.activeEffectiveStart || null,
+      hasTodoistPhaseBVersion: Boolean(mapping.todoistPhaseBVersion),
+      hasSyncBaseline: Boolean(mapping.syncBaseline),
       mappingRevision: Number.isFinite(mapping.mappingRevision) ? mapping.mappingRevision : null,
       updatedAt: mapping.updatedAt || null,
     } : null,
