@@ -3303,7 +3303,7 @@ export class SnapshotReconciler {
       counts.recurrence_unverified += recurrence.unverified;
       const diagnosticCounts = counts as Record<string, number>;
       const allowedRecurrenceDiagnostics = new Set([
-        "unsupported_finite_boundary", "unsupported_unsupported_rule",
+        "unsupported_finite_boundary", "unsupported_unsupported_rule", "unsupported_legacy_one_off_rule",
         "stale_master_missing", "stale_master_not_live", "stale_correlation_stale",
         "stale_unclassified", "unverified_unclassified", "unsupported_unclassified",
         "stale_mapped_task_missing", "stale_mapped_task_deleted", "stale_mapped_task_completed",
@@ -3317,6 +3317,13 @@ export class SnapshotReconciler {
         "unverified_master_not_live_recurring", "unverified_master_owner_missing", "unverified_master_owner_mismatch",
         "unverified_profile_correlation_mismatch", "unverified_calendar_correlation_mismatch",
         "unverified_master_correlation_mismatch", "unverified_series_correlation_mismatch",
+        "unverified_legacy_task_due_mismatch", "unverified_legacy_task_content_mismatch",
+        "unverified_legacy_task_description_mismatch", "unverified_legacy_occurrence_correlation_conflict",
+        "unverified_legacy_series_mapping_conflict", "unverified_legacy_recurrence_inventory_unverified",
+        "unverified_legacy_occurrence_start_missing", "unverified_legacy_occurrence_inventory_unverified",
+        "unverified_legacy_timezone_unverified", "unverified_legacy_live_evidence_changed",
+        "unverified_legacy_sync_blocked", "unverified_legacy_mutations_unavailable",
+        "unverified_legacy_occurrence_etag_missing",
       ]);
       for (const [reason, count] of Object.entries(recurrence.diagnostics || {})) {
         // The recurrence synchronizer emits only bounded, identity-free reason labels.
