@@ -31,6 +31,11 @@ on:
         required: false
         default: false
         type: boolean
+      reconciliation_only:
+        description: Run only the existing two-pass reconciliation acceptance for every profile
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
   id-token: write
@@ -150,7 +155,7 @@ jobs:
         run: node scripts/todoist-recurrence-adapter-probe.mjs
 
       - name: Run targeted correlation recovery diagnostic
-        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only == true }}
+        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only == true && inputs.reconciliation_only != true }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -158,7 +163,7 @@ jobs:
         run: node scripts/production-e2e.mjs --correlation-recovery-only
 
       - name: Run full provider journey
-        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true }}
+        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true && inputs.reconciliation_only != true }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -166,10 +171,29 @@ jobs:
         run: node scripts/production-e2e.mjs
 
       - name: Verify two consecutive clean reconciliations for every profile
-        if: ${{ inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true }}
+        if: ${{ inputs.adapter_probe_task_ids == '' && (inputs.reconciliation_only == true || inputs.correlation_recovery_only != true) }}
         env:
           RECONCILIATION_ACCEPTANCE_TIMEOUT_MS: '12600000'
         run: node scripts/production-reconciliation-acceptance.mjs
+
+      - name: Publish standalone reconciliation summary
+        if: ${{ always() && inputs.reconciliation_only == true && hashFiles('reconciliation-acceptance-result.json') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE' >> "$GITHUB_STEP_SUMMARY"
+          const fs = require('node:fs');
+          const result = JSON.parse(fs.readFileSync(process.env.RECONCILIATION_RESULT_FILE, 'utf8'));
+          console.log('## Two-pass reconciliation convergence');
+          console.log('');
+          console.log(`Status: **${result.status}**`);
+          console.log('');
+          console.log('| Profile | Pass 1 | Pass 2 |');
+          console.log('| --- | --- | --- |');
+          for (const [profile, passes] of Object.entries(result.profiles || {})) {
+            console.log(`| ${profile} | ${passes[0]?.status || 'pending'} (${passes[0]?.unresolved ?? 'unknown'} unresolved) | ${passes[1]?.status || 'pending'} (${passes[1]?.unresolved ?? 'unknown'} unresolved) |`);
+          }
+          NODE
 
       - name: Publish adapter probe summary
         if: ${{ always() && inputs.adapter_probe_task_ids != '' && hashFiles('todoist-adapter-probe-result.json') != '' }}
@@ -179,7 +203,7 @@ jobs:
           node -e 'const r=require("./todoist-adapter-probe-result.json"); console.log("## Todoist annual recurrence REST adapter probe\n\nStatus: **"+r.status+"**\n\n| Requested phrase | Response | Fresh readback |\n| --- | --- | --- |\n"+(r.attempts||[]).map(a=>"| `"+a.requestedDueString+"` | `"+JSON.stringify(a.writeResponse||a.writeError)+"` | `"+JSON.stringify(a.freshReadback||a.readbackError)+"` |").join("\n")+"\n\nAll cleanups verified: **"+Boolean(r.cleanupVerified)+"**\n")' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish E2E summary
-        if: ${{ always() && inputs.adapter_probe_task_ids == '' }}
+        if: ${{ always() && inputs.adapter_probe_task_ids == '' && inputs.reconciliation_only != true }}
         shell: bash
         run: |
           set -euo pipefail
