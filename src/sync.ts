@@ -5023,6 +5023,22 @@ export class Synchronizer {
         return "unsupported";
       }
     }
+    // A provider-confirmed split can leave a unique stale project comment.
+    // Route only this exact linked task through the existing uniqueness,
+    // history, current-due, ETag and revision proof before the generic cadence
+    // mismatch guard. Every unproven mismatch still reaches that guard below.
+    if (!existing && task?.due?.is_recurring && calendarRecurrence) {
+      const stale = await this.providerMappingByTask(delivery.profile, task.id, todoist);
+      if (stale?.masterEventId && stale.masterEventId !== master.id) {
+        if (await this.repairStaleWeeklySplit(delivery, stale, master, active, task,
+          calendarRecurrence, calendarTimeZone, calendar, todoist)) return "repaired";
+        await this.state.audit(delivery.profile, "calendar_snapshot_recurring_identity_conflict", {
+          seriesId, masterEventId: master.id, eventId: active.id, candidateTaskIds: [task.id],
+          reason: "durable_mapping_missing_or_changed",
+        });
+        return "blocked";
+      }
+    }
     // Native due advancement is an ordinary provider state change. Validate
     // the recurrence rule independently so the stable series pair remains valid.
     const mappedRecurringMatches = Boolean(calendarRecurrence && task
@@ -5049,21 +5065,6 @@ export class Synchronizer {
     if (await this.state.syncBlocked(delivery.profile, { eventId:master.id, taskId:task?.id }, !existing)) {
       await this.state.audit(delivery.profile, "calendar_event_sync_control_blocked", { eventId:master.id, taskId:task?.id });
       return this.recurrenceControlOutcome(delivery.profile, { taskId: task?.id, eventId: master.id });
-    }
-    // A provider-confirmed split can leave a unique stale project comment.
-    // Repair only after independent lineage, history and current-due proof;
-    // the ordinary conflict guard remains unchanged for every other mismatch.
-    if (!existing && task?.due?.is_recurring && calendarRecurrence) {
-      const stale = await this.providerMappingByTask(delivery.profile, task.id, todoist);
-      if (stale?.masterEventId && stale.masterEventId !== master.id) {
-        if (await this.repairStaleWeeklySplit(delivery, stale, master, active, task,
-          calendarRecurrence, calendarTimeZone, calendar, todoist)) return "repaired";
-        await this.state.audit(delivery.profile, "calendar_snapshot_recurring_identity_conflict", {
-          seriesId, masterEventId: master.id, eventId: active.id, candidateTaskIds: [task.id],
-          reason: "durable_mapping_missing_or_changed",
-        });
-        return "blocked";
-      }
     }
     if (discoveredTaskCandidate && task && calendarRecurrence) {
       const [liveTask, liveMaster, liveActive] = await Promise.all([
