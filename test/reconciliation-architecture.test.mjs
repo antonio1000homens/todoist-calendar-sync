@@ -272,4 +272,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
   assert.doesNotMatch(e2eWorkflow, /automatic-project-comment-migration/);
   assert.match(e2eWorkflow, /timeout_seconds:[\s\S]*?default: '600'[\s\S]*?options:[\s\S]*?- '600'[\s\S]*?- '900'/,
     "live acceptance must allow the delayed Google Calendar notification window and its bounded retry margin");
+  assert.match(e2eWorkflow, /reconciliation_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
+    "production reconciliation convergence must be dispatchable without the disposable provider journey");
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.reconciliation_only != true \}\}/,
+    "reconciliation-only acceptance must not create disposable provider fixtures");
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| inputs\.correlation_recovery_only != true\) \}\}/,
+    "the reconciliation-only path must run the existing all-profile two-pass acceptance");
 });
