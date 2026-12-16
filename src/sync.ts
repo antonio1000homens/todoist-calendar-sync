@@ -1636,7 +1636,8 @@ export class Synchronizer {
 
   private async verifyTodoistSeriesPair(
     profile: Profile, taskId: string, masterEventId: string, calendar: GoogleCalendar, todoist: Todoist,
-    previous: { taskUpdatedAt?: string; masterUpdated?: string; mapping?: Mapping } = {},
+    previous: { taskUpdatedAt?: string; masterUpdated?: string; mapping?: Mapping;
+      onDiagnostic?: (outcome: "unsupported" | "unverified", reasons: string[]) => void } = {},
   ): Promise<RecurrenceReconciliationOutcome> {
     let task: TodoistTask;
     let master: CalendarEvent;
@@ -1647,6 +1648,7 @@ export class Synchronizer {
         await this.state.audit(profile, "calendar_recurrence_reconciliation_unverified", {
           taskId, masterEventId, reasons: ["provider_object_missing"],
         });
+        previous.onDiagnostic?.("unverified", ["provider_object_missing"]);
         return "unverified";
       }
       throw error;
@@ -1740,6 +1742,7 @@ export class Synchronizer {
           taskId, masterEventId, existingMirrorPreserved: true,
           outcome: "unsupported", nonBlocking: true,
         });
+        previous.onDiagnostic?.("unsupported", ["finite_boundary_not_mirrored"]);
         return "unsupported";
       }
       if (task.due?.is_recurring && !expectedRule
@@ -1748,11 +1751,13 @@ export class Synchronizer {
           taskId, masterEventId, existingMirrorPreserved: true,
           outcome: "unsupported", nonBlocking: true,
         });
+        previous.onDiagnostic?.("unsupported", ["unsupported_rule"]);
         return "unsupported";
       }
       await this.state.audit(profile, "calendar_recurrence_reconciliation_unverified", {
         taskId, masterEventId, reasons, reason: reasons.join(","),
       });
+      previous.onDiagnostic?.("unverified", reasons);
       return "unverified";
     }
     const mappingState = (value: Mapping | undefined): string => value ? JSON.stringify({
@@ -2610,10 +2615,37 @@ export class Synchronizer {
   private async reconcileInScope(profile: Profile, calendarSnapshot?: CalendarEvent[]): Promise<RecurrenceReconciliationSummary> {
     const outcomes: RecurrenceReconciliationSummary = {
       total: 0, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 0,
+      diagnostics: {},
     };
-    const recordOutcome = (outcome: RecurrenceReconciliationOutcome): void => {
+    const diagnosticReason = (outcome: "unsupported" | "stale" | "unverified", reason: string): string => {
+      if (reason === "unclassified") return "unclassified";
+      if (outcome === "unsupported") return reason === "finite_boundary_not_mirrored" ? "finite_boundary" : "unsupported_rule";
+      if (outcome === "stale") return reason === "master_missing" ? "master_missing" : reason === "master_not_live" ? "master_not_live" : "correlation_stale";
+      if (reason.startsWith("legacy_occurrence_")) return "legacy_occurrence_identity";
+      if (reason === "provider_object_missing") return "provider_object_missing";
+      if (reason === "provider_recurrence_baseline_missing_or_ambiguous") return "baseline_missing_or_ambiguous";
+      if (reason === "recurrence_rule_mismatch") return "recurrence_mismatch";
+      if (reason === "recurrence_object_not_live") return "recurrence_object_not_live";
+      if (reason === "mapping_identity_mismatch" || reason === "provider_correlation_mismatch") return "correlation_mismatch";
+      return "other";
+    };
+    let pendingDiagnosticOutcome: "unsupported" | "stale" | "unverified" | undefined;
+    const recordDiagnostic = (outcome: "unsupported" | "stale" | "unverified", reasons: string[]): void => {
+      pendingDiagnosticOutcome = outcome;
+      for (const reason of new Set(reasons)) {
+        const key = `${outcome}_${diagnosticReason(outcome, reason)}`;
+        outcomes.diagnostics![key] = (outcomes.diagnostics![key] || 0) + 1;
+      }
+    };
+    const recordOutcome = (outcome: RecurrenceReconciliationOutcome, reason?: string): void => {
       outcomes.total += 1;
       outcomes[outcome] += 1;
+      if (reason && (outcome === "unsupported" || outcome === "stale" || outcome === "unverified"))
+        recordDiagnostic(outcome, [reason]);
+      else if ((outcome === "unsupported" || outcome === "stale" || outcome === "unverified")
+        && pendingDiagnosticOutcome !== outcome)
+        recordDiagnostic(outcome, ["unclassified"]);
+      pendingDiagnosticOutcome = undefined;
     };
     const { calendar, todoist } = await this.clients(profile);
     const projectId = profiles[profile].todoistProjectId;
@@ -2633,7 +2665,7 @@ export class Synchronizer {
       await this.state.audit(profile, "calendar_recurrence_legacy_occurrence_identity_unverified", {
         taskId, eventId, reason,
       });
-      recordOutcome("unverified");
+      recordOutcome("unverified", `legacy_occurrence_${reason}`);
     };
     const mappingsByTask = new Map<string, typeof providerMappings>();
     for (const entry of providerMappings) {
@@ -2835,12 +2867,12 @@ export class Synchronizer {
       catch (error) {
         if (!calendarEventGoneOnDirectRead(error)) throw error;
         await this.state.audit(profile, "calendar_recurrence_recovery_stale_master", { masterEventId });
-        recordOutcome("stale");
+        recordOutcome("stale", "master_missing");
         continue;
       }
       if (master.status === "cancelled" || !master.recurrence?.length) {
         await this.state.audit(profile, "calendar_recurrence_recovery_stale_master", { masterEventId });
-        recordOutcome("stale");
+        recordOutcome("stale", "master_not_live");
         continue;
       }
       const shared = master.extendedProperties?.shared || {};
@@ -2917,6 +2949,7 @@ export class Synchronizer {
           }, todoist);
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: bootstrapped,
+            onDiagnostic: recordDiagnostic,
           }));
           continue;
         }
@@ -3004,6 +3037,7 @@ export class Synchronizer {
         if (changes && !changes.todoistChanged && !changes.calendarChanged) {
           const verified = await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
+            onDiagnostic: recordDiagnostic,
           });
           recordOutcome(promotedLegacyTaskIds.has(exactTask.id) && verified === "converged" ? "repaired" : verified);
           continue;
@@ -3011,6 +3045,7 @@ export class Synchronizer {
         if (!changes && calendarRecurrenceMatchesTodoist(master, exactTask)) {
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
+            onDiagnostic: recordDiagnostic,
           }));
           continue;
         }
@@ -3038,6 +3073,7 @@ export class Synchronizer {
           if (exactTask.due?.is_recurring && !expectedRule) {
             recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
               taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
+              onDiagnostic: recordDiagnostic,
             }));
             continue;
           }
@@ -3046,7 +3082,7 @@ export class Synchronizer {
             reasons: ["provider_recurrence_baseline_missing_or_ambiguous"],
             reason: "provider_recurrence_baseline_missing_or_ambiguous",
           });
-          recordOutcome("unverified");
+          recordOutcome("unverified", "provider_recurrence_baseline_missing_or_ambiguous");
           continue;
         }
         if (routeToTodoist) {
@@ -3060,6 +3096,7 @@ export class Synchronizer {
           await this.processTodoist(delivery, { reconciliation: true });
           recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
+            onDiagnostic: recordDiagnostic,
           }));
           continue;
         }
@@ -3176,7 +3213,8 @@ export class Synchronizer {
           const repairedMapping = await this.providerMappingByTask(profile, task.id, todoist);
           if (repairedMapping?.masterEventId) {
             const verified = await this.verifyTodoistSeriesPair(profile, task.id, repairedMapping.masterEventId,
-              calendar, todoist, { taskUpdatedAt: task.updated_at, mapping: repairedMapping });
+              calendar, todoist, { taskUpdatedAt: task.updated_at, mapping: repairedMapping,
+                onDiagnostic: recordDiagnostic });
             // This branch began with neither a project mapping nor an exact
             // Calendar task-ID link. A now-verified pair is therefore a repair
             // even if the readback helper sees only post-write timestamps.
@@ -3204,7 +3242,7 @@ export class Synchronizer {
             await this.state.audit(profile, "calendar_recurrence_provider_correlation_stale", {
               taskId: task.id, masterEventId: masterIds[0], reason: "master_missing_on_direct_read",
             });
-            recordOutcome("stale"); continue;
+            recordOutcome("stale", "master_missing"); continue;
           }
           throw error;
         }
@@ -3216,7 +3254,7 @@ export class Synchronizer {
           await this.state.audit(profile, "calendar_recurrence_provider_correlation_stale", {
             taskId: task.id, masterEventId: master.id, reason: staleReason,
           });
-          recordOutcome("stale"); continue;
+          recordOutcome("stale", "master_not_live"); continue;
         }
         const proof = proven[0];
         if (!proof?.etag || master.id !== proof.id || master.etag !== proof.etag) {
@@ -3283,7 +3321,7 @@ export class Synchronizer {
           };
           await this.processTodoist(delivery, { reconciliation: true });
           recordOutcome(await this.verifyTodoistSeriesPair(profile, task.id, master.id, calendar, todoist, {
-            taskUpdatedAt: task.updated_at, masterUpdated: master.updated,
+            taskUpdatedAt: task.updated_at, masterUpdated: master.updated, onDiagnostic: recordDiagnostic,
           }));
         } else {
           const delivery: Delivery = {

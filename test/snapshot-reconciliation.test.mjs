@@ -732,7 +732,7 @@ test("completed recurring mappings without terminal-series proof are preserved",
 });
 
 async function runFiniteSeriesRetirementCase({ futureOccurrence = false, incompleteInventory = false,
-  ambiguousOwner = false, concurrentChange = false } = {}) {
+  ambiguousOwner = false, concurrentChange = false, recurrenceDiagnostics } = {}) {
   const completedAt = new Date(Date.now() - 10 * 24 * 60 * 60_000).toISOString();
   const originalStart = new Date(Date.now() - 20 * 24 * 60 * 60_000).toISOString();
   const occurrenceId = `master-1_${originalStart.replace(/[-:]/g, "").replace(".000", "")}`;
@@ -801,7 +801,7 @@ async function runFiniteSeriesRetirementCase({ futureOccurrence = false, incompl
 
   const result = await makeReconciler({ state, store, clients,
     reconcileRecurrence: async () => ({ total: 1, converged: 0, repaired: 0, unsupported: 0,
-      excluded: 1, blocked: 0, stale: 0, unverified: 0 }) }).reconcile("home");
+      excluded: 1, blocked: 0, stale: 0, unverified: 0, diagnostics: recurrenceDiagnostics }) }).reconcile("home");
   return { result, state, comment, clients, master, occurrence, calendarEvents };
 }
 
@@ -819,6 +819,20 @@ test("retires an expired completed task's finite Calendar correlation without de
   assert.equal(calendarEvents.get(occurrence.id).status, "confirmed");
   assert.equal(calendarEvents.get(master.id).extendedProperties.shared.taskId, undefined);
   assert.equal(calendarEvents.get(occurrence.id).extendedProperties.shared.taskId, undefined);
+});
+
+test("keeps sanitized recurrence reason counters in acceptance reconciliation results", async () => {
+  const { result } = await runFiniteSeriesRetirementCase({ recurrenceDiagnostics: {
+    unverified_provider_object_missing: 1,
+    stale_correlation_stale: 2,
+    unsupported_unsupported_rule: 1,
+    unverified_private_task_id: 99,
+  } });
+
+  assert.equal(result.counts.recurrence_diagnostic_unverified_provider_object_missing, 1);
+  assert.equal(result.counts.recurrence_diagnostic_stale_correlation_stale, 2);
+  assert.equal(result.counts.recurrence_diagnostic_unsupported_unsupported_rule, 1);
+  assert.equal(result.counts.recurrence_diagnostic_unverified_private_task_id, undefined);
 });
 
 test("finite-series retirement keeps correlations when the instance inventory is incomplete", async () => {
