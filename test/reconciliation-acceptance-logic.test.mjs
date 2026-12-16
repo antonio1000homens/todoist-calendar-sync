@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isCleanReconciliationPass } from '../scripts/reconciliation-acceptance-logic.mjs';
 import { runReconciliationAcceptance } from '../scripts/reconciliation-acceptance-runner.mjs';
+import { sanitizedAcceptanceFailure } from '../scripts/reconciliation-acceptance-failure.mjs';
 
 test('production acceptance enqueues and verifies two fresh full reconciliations for each profile', async () => {
   const current = new Map();
@@ -89,4 +90,22 @@ test('production acceptance requires a clean result and a mutation-free second p
   assert.equal(isCleanReconciliationPass({ ...clean, counts: { recurrence_excluded: 1, recurrence_reported: 1, recurrence_total: 1 } }, 1), true);
   for (const key of ['recurrence_blocked', 'recurrence_stale', 'recurrence_unverified'])
     assert.equal(isCleanReconciliationPass({ ...clean, counts: { [key]: 1, recurrence_total: 1 } }, 1), false, key);
+});
+
+test('production acceptance failure context preserves AWS error codes without messages or secrets', () => {
+  const error = Object.assign(new Error('secret token value must not be logged'), {
+    name: 'ExpiredTokenException',
+    code: 'ExpiredToken',
+    $metadata: { httpStatusCode: 400, requestId: 'sensitive-request-id' },
+  });
+  const failure = sanitizedAcceptanceFailure(error, { stage: 'state_read', profile: 'home' });
+
+  assert.deepEqual(failure, {
+    failure: 'reconciliation_state_read_failed',
+    context: {
+      stage: 'state_read', profile: 'home', errorName: 'ExpiredTokenException',
+      errorCode: 'ExpiredToken', httpStatus: 400,
+    },
+  });
+  assert.doesNotMatch(JSON.stringify(failure), /secret token|sensitive-request-id/);
 });
