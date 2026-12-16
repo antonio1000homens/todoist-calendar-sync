@@ -1,13 +1,37 @@
 import { writeFile } from "node:fs/promises";
+import { CloudWatchLogsClient, FilterLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
-import { summarizeProviderCorrelation } from "./provider-correlation-readback-logic.mjs";
+import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents } from "./provider-correlation-readback-logic.mjs";
 
 const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
 const masterEventId = process.env.PROVIDER_READBACK_MASTER_EVENT_ID || "";
 const resultFile = process.env.PROVIDER_READBACK_RESULT_FILE || "provider-correlation-readback.json";
+
+async function readSplitRepairDiagnostics() {
+  const logGroupName = process.env.RECONCILER_LOG_GROUP;
+  if (!logGroupName || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
+  try {
+    const client = new CloudWatchLogsClient({ region: process.env.AWS_REGION });
+    const startTime = Date.now() - 24 * 60 * 60 * 1000;
+    const events = [];
+    let nextToken;
+    for (let page = 0; page < 10; page += 1) {
+      const result = await client.send(new FilterLogEventsCommand({
+        logGroupName, startTime, filterPattern: '"calendar_split_mapping_repair_blocked"',
+        limit: 1000, nextToken,
+      }));
+      events.push(...(result.events || []));
+      if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
+      nextToken = result.nextToken;
+    }
+    return { status: "readback_completed", events: summarizeSplitRepairLogEvents(events, profile, taskId), truncated: Boolean(nextToken) };
+  } catch {
+    return { status: "read_unavailable", events: [] };
+  }
+}
 
 function safeError(error) {
   const raw = error?.status ?? error?.$metadata?.httpStatusCode;
@@ -38,10 +62,11 @@ async function readback() {
     if (mapping?.activeInstanceId && mapping.activeInstanceId !== masterEventId) {
       try { activeOccurrence = await calendar.getEvent(mapping.activeInstanceId); } catch {}
     }
-    return summarizeProviderCorrelation({
+    const summary = summarizeProviderCorrelation({
       profile, projectId: config.todoistProjectId, calendarId: config.calendarId,
       task, master, mappings, activeOccurrence,
     });
+    return { ...summary, splitRepairDiagnostics: await readSplitRepairDiagnostics() };
   } catch (error) {
     return { status: "read_failed", failure: safeError(error) };
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeProviderCorrelation } from "../scripts/provider-correlation-readback-logic.mjs";
+import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents } from "../scripts/provider-correlation-readback-logic.mjs";
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
   const task = { id: "task-1234", project_id: "project-1234", content: "private task title",
@@ -71,4 +71,19 @@ test("provider readback rejects a contradictory master shared task identity", ()
 
   assert.equal(result.mappingIdentityMatches, true);
   assert.equal(result.sharedIdentityMatches, false);
+});
+
+test("split-repair log readback returns only the exact task's sanitized decline fields", () => {
+  const events = [
+    { timestamp: 1000, message: JSON.stringify({ event: "calendar_split_mapping_repair_blocked", profile: "home",
+      taskId: "task-1234", oldMasterEventId: "old-master", masterEventId: "new-master", eventId: "new-instance",
+      reason: "split_lineage_unverified", summary: "private title" }) },
+    { timestamp: 2000, message: JSON.stringify({ event: "calendar_split_mapping_repair_blocked", profile: "home",
+      taskId: "another-task", reason: "wrong_task" }) },
+    { timestamp: 3000, message: JSON.stringify({ event: "other_action", profile: "home", taskId: "task-1234" }) },
+  ];
+  const result = summarizeSplitRepairLogEvents(events, "home", "task-1234");
+  assert.deepEqual(result, [{ timestamp: "1970-01-01T00:00:01.000Z", reason: "split_lineage_unverified",
+    oldMasterEventId: "old-master", masterEventId: "new-master", eventId: "new-instance" }]);
+  assert.equal(JSON.stringify(result).includes("private title"), false);
 });

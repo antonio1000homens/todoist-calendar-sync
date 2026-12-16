@@ -270,6 +270,7 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
   await assert.rejects(readText("../.github/workflows/project-comment-migration.yml"));
   await assert.rejects(readText("../src/project-comment-migration.ts"));
   const e2eWorkflow = await readText("../.github/workflows/production-e2e.yml");
+  const providerReadback = await readText("../scripts/production-provider-correlation-readback.mjs");
   assert.doesNotMatch(e2eWorkflow, /automatic-project-comment-migration/);
   assert.match(e2eWorkflow, /timeout_seconds:[\s\S]*?default: '600'[\s\S]*?options:[\s\S]*?- '600'[\s\S]*?- '900'/,
     "live acceptance must allow the delayed Google Calendar notification window and its bounded retry margin");
@@ -287,6 +288,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "exact provider correlation readback must be independently dispatchable");
   assert.match(e2eWorkflow, /provider_readback_profile:[\s\S]*?default: antonio[\s\S]*?options:[\s\S]*?- antonio[\s\S]*?- home[\s\S]*?PROVIDER_READBACK_PROFILE: \$\{\{ inputs\.provider_readback_profile \|\| 'antonio' \}\}/,
     "read-only Home diagnostics must not broaden the full acceptance profile choice");
+  assert.match(providerReadback, /FilterLogEventsCommand[\s\S]*?calendar_split_mapping_repair_blocked[\s\S]*?summarizeSplitRepairLogEvents/,
+    "read-only provider diagnostics must retrieve only sanitized split-repair audit fields");
+  assert.match(e2eWorkflow, /RECONCILER_LOG_GROUP: \/aws\/lambda\/\$\{\{ vars\.RESOURCE_NAME_PREFIX \}\}-reconciler-production/,
+    "provider readback uses the configured production reconciler log group");
   assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
     "readback-only dispatch must not create provider fixtures");
   assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
