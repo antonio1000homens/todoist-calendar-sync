@@ -87,3 +87,24 @@ test("split-repair log readback returns only the exact task's sanitized decline 
     oldMasterEventId: "old-master", masterEventId: "new-master", eventId: "new-instance" }]);
   assert.equal(JSON.stringify(result).includes("private title"), false);
 });
+
+test("provider readback exposes only the exact split lineage and occurrence correlation fields", () => {
+  const task = { id: "task-1234", project_id: "project-1234", due: { date: "2027-01-05", is_recurring: true } };
+  const master = { id: "master-1234", status: "confirmed", recurrence: ["RRULE:FREQ=WEEKLY;UNTIL=20270131;BYDAY=TU"],
+    extendedProperties: { shared: { syncSchemaVersion: "2", syncProfile: "home", syncCalendarId: "calendar-1234",
+      taskId: task.id, syncTaskId: task.id, syncEventId: "old-master", syncMasterEventId: "old-master",
+      syncSeriesId: "old-series", syncHistoryMasterId: "old-master", syncHistoryCutoff: "2026-12-29", syncSplitVersion: "1" } } };
+  const mapping = { profile: "home", projectId: "project-1234", calendarId: "calendar-1234", taskId: task.id,
+    eventId: "old-master", masterEventId: "old-master", seriesId: "old-series", mappingRevision: 7 };
+  const occurrence = { id: "master-instance", status: "confirmed", recurringEventId: master.id,
+    originalStartTime: { date: "2027-01-05" }, start: { date: "2027-01-05" },
+    extendedProperties: { shared: { syncSchemaVersion: "2", syncProfile: "home", syncCalendarId: "calendar-1234",
+      taskId: task.id, syncTaskId: task.id, private: "omit" } } };
+  const result = summarizeProviderCorrelation({ profile: "home", projectId: "project-1234", calendarId: "calendar-1234",
+    task, master, mappings: [{ payload: mapping }], activeOccurrence: occurrence });
+  assert.deepEqual(result.splitLineageEvidence, { historyOnly: null, historyTaskId: null, historySuccessorId: null,
+    historyCutoff: "2026-12-29", historyMasterId: "old-master", splitVersion: "1" });
+  assert.deepEqual(result.activeOccurrenceEvidence.sharedCorrelation, { schemaVersion: "2", profile: "home",
+    calendarId: "calendar-1234", taskId: "task-1234", syncTaskId: "task-1234" });
+  assert.equal(JSON.stringify(result).includes("omit"), false);
+});
