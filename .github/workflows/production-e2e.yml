@@ -67,6 +67,11 @@ on:
         required: false
         default: ''
         type: string
+      provider_readback_audit_start_time:
+        description: Optional CloudWatch audit start in epoch milliseconds (within 7 days)
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
   id-token: write
@@ -124,12 +129,25 @@ jobs:
         env:
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+          PROVIDER_READBACK_AUDIT_START_TIME: ${{ inputs.provider_readback_audit_start_time }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ ! "$PROVIDER_READBACK_TASK_ID" =~ ^[A-Za-z0-9_-]{4,120}$ || ! "$PROVIDER_READBACK_MASTER_EVENT_ID" =~ ^[A-Za-z0-9_-]{4,120}$ ]]; then
             echo 'Provider readback requires exact task and master event IDs.' >&2
             exit 1
+          fi
+          if [[ -n "$PROVIDER_READBACK_AUDIT_START_TIME" && ! "$PROVIDER_READBACK_AUDIT_START_TIME" =~ ^[0-9]{13}$ ]]; then
+            echo 'Audit window start must be epoch milliseconds.' >&2
+            exit 1
+          fi
+          if [[ -n "$PROVIDER_READBACK_AUDIT_START_TIME" ]]; then
+            now_ms=$(date +%s%3N)
+            oldest_ms=$((now_ms - 7 * 24 * 60 * 60 * 1000))
+            if (( PROVIDER_READBACK_AUDIT_START_TIME < oldest_ms || PROVIDER_READBACK_AUDIT_START_TIME > now_ms )); then
+              echo 'Audit window start must be within the past seven days.' >&2
+              exit 1
+            fi
           fi
 
       - name: Configure AWS credentials through GitHub OIDC
@@ -207,6 +225,7 @@ jobs:
           PROVIDER_READBACK_PROFILE: ${{ inputs.provider_readback_profile || 'antonio' }}
           PROVIDER_READBACK_TASK_ID: ${{ inputs.provider_readback_task_id }}
           PROVIDER_READBACK_MASTER_EVENT_ID: ${{ inputs.provider_readback_master_event_id }}
+          PROVIDER_READBACK_AUDIT_START_TIME: ${{ inputs.provider_readback_audit_start_time }}
         run: node scripts/production-provider-correlation-readback.mjs
 
       - name: Run targeted correlation recovery diagnostic
