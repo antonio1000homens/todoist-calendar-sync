@@ -50,7 +50,9 @@ async function readAuditDiagnostics() {
     let nextToken;
     for (let page = 0; page < 10; page += 1) {
       const result = await client.send(new FilterLogEventsCommand({
-        logGroupName, startTime, ...(endTime === undefined ? {} : { endTime }), limit: 1000, nextToken,
+        logGroupName, startTime, ...(endTime === undefined ? {} : { endTime }),
+        filterPattern: `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
+        limit: 10000, nextToken,
       }));
       events.push(...(result.events || []));
       if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
