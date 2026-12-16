@@ -3640,10 +3640,17 @@ export class Synchronizer {
         if (!modeAllowsMutations(delivery, await this.state.mutationAllowed(delivery.profile))) {
           return this.state.audit(delivery.profile, "calendar_recurrence_master_delete_suppressed", { eventId: event.id, taskId: mapping.taskId, mode: delivery.mode });
         }
-        const sharedTaskId = event.extendedProperties?.shared?.taskId;
-        if (sharedTaskId && sharedTaskId !== mapping.taskId) {
+        const liveMaster = await calendar.getEvent(event.id);
+        const shared = liveMaster.extendedProperties?.shared || {};
+        if (liveMaster.id !== event.id || liveMaster.status !== "cancelled" || liveMaster.recurringEventId
+          || !liveMaster.recurrence?.some(rule => rule.startsWith("RRULE:"))
+          || (shared.taskId && shared.taskId !== mapping.taskId)
+          || (shared.syncTaskId && shared.syncTaskId !== mapping.taskId)
+          || (shared.syncProfile && shared.syncProfile !== delivery.profile)
+          || (shared.syncCalendarId && shared.syncCalendarId !== profiles[delivery.profile].calendarId)) {
           return this.state.audit(delivery.profile, "calendar_recurrence_master_delete_identity_conflict", {
-            eventId: event.id, taskId: mapping.taskId, correlatedTaskId: sharedTaskId,
+            eventId: event.id, taskId: mapping.taskId, correlatedTaskId: shared.taskId || shared.syncTaskId,
+            liveStatus: liveMaster.status, reason: "cancelled_master_readback_mismatch",
           });
         }
         let task: TodoistTask | undefined;
@@ -3652,6 +3659,14 @@ export class Synchronizer {
         if (task) {
           await todoist.deleteTask(task.id);
           await this.state.recordMutation(delivery.profile);
+        }
+        try {
+          const remaining = await todoist.getTask(mapping.taskId);
+          if (remaining.id === mapping.taskId && !remaining.is_deleted) {
+            throw new SafeCalendarDeletionReplayError("Todoist task still exists after Calendar series deletion");
+          }
+        } catch (error) {
+          if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
         }
         const projectId = profiles[delivery.profile].todoistProjectId;
         // The invocation-scoped inventory was already used to resolve this
@@ -3664,7 +3679,8 @@ export class Synchronizer {
         await this.purgeDeletedPair({profile:delivery.profile,taskId:mapping.taskId,
           eventIds:[mapping.eventId,mapping.masterEventId,mapping.activeInstanceId,event.id].filter((id):id is string=>Boolean(id)),
           seriesIds:[mapping.seriesId,mapping.masterEventId,event.iCalUID,event.recurringEventId]
-            .filter((id):id is string=>Boolean(id))});
+            .filter((id):id is string=>Boolean(id)),
+          verifiedLegacyRecurrenceEventId: liveMaster.id});
         await deleteExactTaskProjectMappingComments(todoist, projectComments, {
           profile: delivery.profile, projectId, taskId: mapping.taskId, eventIds: [event.id, mapping.eventId],
         });
