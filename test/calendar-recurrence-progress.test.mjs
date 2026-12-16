@@ -853,6 +853,28 @@ test("native advancement with a missing baseline remains local and does not rewr
   assert.equal(f.clients.calendarUpserts.length, 0);
 });
 
+test("an exactly linked completed Todoist task is excluded from Calendar recurrence recovery", async () => {
+  const f = nativeOutstandingFixture();
+  const task = f.clients.tasks.get("task-current");
+  task.is_completed = true;
+  task.completed_at = "2026-01-02T10:00:00Z";
+  const beforeTask = structuredClone(task);
+  const beforeMaster = structuredClone(f.master);
+  const beforeMapping = structuredClone(f.readMapping());
+
+  const result = await f.sync.reconcile(PROFILE);
+
+  assert.equal(result.total, 1);
+  assert.equal(result.excluded, 1);
+  assert.equal(result.stale, 0);
+  assert.deepEqual(f.clients.tasks.get(task.id), beforeTask);
+  assert.deepEqual(f.master, beforeMaster);
+  assert.deepEqual(f.readMapping(), beforeMapping);
+  assert.equal(f.clients.todoistUpserts.length, 0);
+  assert.equal(f.clients.calendarUpserts.length, 0);
+  assert.equal(f.clients.recurringUpdates.length, 0);
+});
+
 test("two native Todoist completions keep the task and provider correlation stable across ordinary reconciliation", async () => {
   const following = { ...instance("following", "2026-01-03", "2026-01-04"), etag: "following-1" };
   const f = nativeOutstandingFixture({ todoistOrigin: true, scenario: {

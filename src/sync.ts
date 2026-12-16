@@ -2862,6 +2862,23 @@ export class Synchronizer {
       if (taskId) {
         try { exactTask = await todoist.getTask(taskId); }
         catch (error) { if (![404, 410].includes(Number((error as { status?: number }).status))) throw error; }
+        const exactTaskIsCompleted = Boolean(exactTask && (exactTask.is_completed || exactTask.completed_at));
+        const exactCompletedCorrelation = Boolean(exactTaskIsCompleted && exactTask
+          && exactTask.id === taskId && exactTask.project_id === projectId
+          && shared.taskId === taskId
+          && (!shared.syncTaskId || shared.syncTaskId === taskId)
+          && (!shared.syncProfile || shared.syncProfile === profile)
+          && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+          && (!exactMapping || exactMapping.profile === profile && exactMapping.projectId === projectId
+            && exactMapping.calendarId === profiles[profile].calendarId
+            && exactMapping.taskId === taskId && exactMapping.masterEventId === master.id));
+        if (exactCompletedCorrelation) {
+          // Completion is Todoist-local. An exact linked completed task is
+          // terminal evidence for this recurrence pass, not a missing task
+          // that Calendar recovery should recreate.
+          recordOutcome("excluded");
+          continue;
+        }
         if (exactTask && (exactTask.is_deleted || exactTask.is_completed || exactTask.completed_at
           || profileForTodoistProject(exactTask.project_id) !== profile)) exactTask = undefined;
       }
