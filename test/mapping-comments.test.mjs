@@ -53,10 +53,12 @@ test("v1 project mapping comment round-trips recurrence metadata", () => {
   assert.equal(Object.hasOwn(JSON.parse(content.split("\n")[1]), "recurrenceOwner"), false, "new project correlations do not persist a permanent recurrence owner");
   assert.equal(parsed.payload.projectId, "project-home");
   assert.equal(parsed.payload.taskId, "task-1");
-  assert.equal(parsed.payload.eventId, "event-1");
+  assert.equal(parsed.payload.eventId, "master-1");
   assert.equal(parsed.payload.seriesId, "series-1");
   assert.equal(parsed.payload.masterEventId, "master-1");
-  assert.equal(parsed.payload.activeInstanceId, "event-1");
+  assert.equal(parsed.payload.activeInstanceId, undefined);
+  assert.equal(parsed.payload.originalStart, undefined);
+  assert.equal(parsed.payload.activeEffectiveStart, undefined);
   assert.equal(parsed.payload.mappingRevision, 3);
 });
 
@@ -77,13 +79,16 @@ test("provider-native v2 mapping preserves calendar identity and the last-synced
   assert.equal(parsed.payload.calendarNativeRecurring,undefined,
     "legacy calendar-native flags are ignored; native shape is derived from provider IDs");
   assert.equal(parsed.payload.todoistPhaseBVersion,1);
-  assert.equal(parsed.payload.calendarProgressVersion,1);
+  assert.equal(parsed.payload.calendarProgressVersion,undefined);
   assert.equal(Object.hasOwn(JSON.parse(comment.content.split("\n")[1]), "recurrenceOwner"), false);
-  assert.equal(parsed.payload.completedThroughOriginalStart,"2026-11-25T09:00:00Z");
+  assert.equal(parsed.payload.completedThroughOriginalStart,undefined);
   const expectedMapping = mapping({calendarId:"calendar-home",
-    todoistPhaseBVersion:1,calendarProgressVersion:1,
-    completedThroughOriginalStart:"2026-11-25T09:00:00Z",
+    todoistPhaseBVersion:1,
     projectCommentId:"v2",metadataBaseline:mirroredMetadataBaseline({syncedTitle:"Title",syncedDescription:"Description"}),syncedDue:"2026-12-01T10:00:00Z"});
+  expectedMapping.eventId = "master-1";
+  delete expectedMapping.activeInstanceId;
+  delete expectedMapping.originalStart;
+  delete expectedMapping.activeEffectiveStart;
   delete expectedMapping.recurrenceOwner;
   assert.deepEqual(mappingFromProjectMappingComment(parsed),expectedMapping);
   const emptyBaseline=parseMappingComment({id:"empty-baseline",content:serializeMappingComment(mapping({
@@ -239,7 +244,7 @@ test("index ignores human comments, reports malformed mappings, and indexes task
   assert.equal(index.parsed.length, 1);
   assert.equal(index.malformed.length, 1);
   assert.equal(index.byTaskId.get("task-1")?.[0].comment.id, "valid");
-  assert.equal(index.byEventId.get("event-1")?.[0].comment.id, "valid");
+  assert.equal(index.byEventId.get("master-1")?.[0].comment.id, "valid");
   assert.equal(index.bySeriesId.get("series-1")?.[0].comment.id, "valid");
 });
 
@@ -387,7 +392,7 @@ test("Todoist provider uses canonical newest project mapping and skips task fall
   };
 
   const todoist = new Todoist(token);
-  assert.deepEqual(await todoist.findComment("task-1", "event-1"), { id: "newer" });
+  assert.deepEqual(await todoist.findComment("task-1", "master-1"), { id: "newer" });
   assert.equal(requests.length, 1, "project hit must avoid legacy task-comment lookup");
 });
 
@@ -426,7 +431,7 @@ test("Todoist mapping writes target the project and retain recurrence metadata",
   assert.ok(parsed && !("error" in parsed));
   assert.equal(parsed.payload.seriesId, "series-1");
   assert.equal(parsed.payload.masterEventId, "master-1");
-  assert.equal(parsed.payload.activeInstanceId, "event-1");
+  assert.equal(parsed.payload.activeInstanceId, undefined);
 });
 
 
@@ -640,6 +645,51 @@ test("migration rejects competing claims across all event identity fields and st
   await assert.rejects(migrateLegacyMetadataComment(stale.client,stale.observed),MetadataMigrationDeferred);
   await assert.rejects(upsertProjectMappingComment(stale.client,stale.observed,"project-home"),MetadataMigrationDeferred);
   assert.equal(stale.writes,0);
+});
+
+test("legacy occurrence mapping recovery observes its revision, migrates to the master, and retries idempotently", async () => {
+  const f = legacyMigrationFixture({ eventId: "annual-next-instance", masterEventId: undefined,
+    seriesId: undefined, activeInstanceId: undefined, activeEffectiveStart: undefined,
+    originalStart: "2026-12-31", mappingRevision: 15 });
+  const recovered = { ...f.raw, eventId: "annual-master", masterEventId: "annual-master",
+    seriesId: "annual-series", activeInstanceId: undefined, activeEffectiveStart: undefined,
+    projectCommentId: undefined, mappingRevision: undefined,
+    originalStart: "2026-12-31", updatedAt: "2026-12-15T18:39:00.000Z" };
+  f.onWrite(() => { throw new Error("connection dropped after provider write"); });
+  await assert.rejects(upsertProjectMappingComment(f.client, recovered, "project-home"), /connection dropped/);
+  const firstRead = parseMappingComment(f.records.get("legacy"));
+  assert.ok(firstRead && !("error" in firstRead));
+  assert.equal(firstRead.payload.eventId, "annual-master");
+  assert.equal(firstRead.payload.eventId === "annual-next-instance", false,
+    "the recovered mapping targets the master, never the occurrence");
+  assert.equal(firstRead.payload.seriesId, "annual-series");
+  assert.equal(firstRead.payload.masterEventId, "annual-master");
+  assert.equal(firstRead.payload.originalStart, "2026-12-31");
+  assert.equal(firstRead.payload.mappingRevision, 16);
+  assert.equal(f.records.size, 1, "recovery rewrites the existing comment without creating a duplicate");
+  f.onWrite(undefined);
+  const retried = await upsertProjectMappingComment(f.client, recovered, "project-home");
+  assert.equal(retried.eventId, "annual-master");
+  assert.equal(retried.seriesId, "annual-series");
+  assert.equal(retried.masterEventId, "annual-master");
+  assert.equal(retried.mappingRevision, 16);
+  assert.equal(f.writes, 1, "retry adopts the already written mapping without another comment write");
+});
+
+test("legacy recovery defers if its authoritative project-comment revision changes before rewrite", async () => {
+  const f = legacyMigrationFixture({ eventId: "annual-next-instance", masterEventId: undefined,
+    seriesId: undefined, activeInstanceId: undefined, activeEffectiveStart: undefined,
+    originalStart: "2026-12-31", mappingRevision: 15 });
+  const recovered = { ...f.raw, eventId: "annual-master", masterEventId: "annual-master",
+    seriesId: "annual-series", activeInstanceId: undefined, activeEffectiveStart: undefined,
+    projectCommentId: undefined, mappingRevision: undefined, originalStart: "2026-12-31" };
+  f.onInventory(n => {
+    if (n === 3) f.records.set("legacy", f.make("legacy", {
+      ...f.raw, eventId: "concurrent-event", mappingRevision: 16,
+    }));
+  });
+  await assert.rejects(upsertProjectMappingComment(f.client, recovered, "project-home"), MetadataMigrationDeferred);
+  assert.equal(f.writes, 0);
 });
 
 test("ordinary legacy update can retire an observed older duplicate but pure migration cannot",async()=>{

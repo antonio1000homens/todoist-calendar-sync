@@ -11,7 +11,7 @@ import { AmbiguousCalendarLinkError, GoogleCalendar, Todoist } from "./providers
 import { StateRepository } from "./repository.js";
 import { reviewCaseEvidenceIds } from "./deleted-review-identities.js";
 import { isMutationBudgetExhausted } from "./mutation-budget.js";
-import { CalendarDurationConflictError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
+import { CalendarDurationConflictError, ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
 import { normalizedText } from "./security.js";
 import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasCanonicalState, startsMatch, Synchronizer, toCalendarEvent, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
@@ -84,7 +84,7 @@ interface ReconciliationStore {
 type ClientPair = { calendar: GoogleCalendar; todoist: Todoist };
 type ClientFactory = (profile: Profile) => Promise<ClientPair>;
 type RepairCurrentState = (delivery: Delivery) => Promise<void>;
-type ReconcileRecurrence = (profile: Profile) => Promise<RecurrenceReconciliationSummary | void>;
+type ReconcileRecurrence = (profile: Profile, calendarInventory?: CalendarEvent[]) => Promise<RecurrenceReconciliationSummary | void>;
 
 type ReconcileOutcome =
   | "noop"
@@ -483,7 +483,15 @@ export class SnapshotReconciler {
   }
 
   private async providerCommentMappings(profile: Profile, todoist: Todoist): Promise<Mapping[]> {
-    return buildProjectMappingIndex(await todoist.listProjectComments(profiles[profile].todoistProjectId)).parsed
+    const projectId = profiles[profile].todoistProjectId;
+    let comments;
+    try { comments = await todoist.listProjectComments(projectId); }
+    catch (error) {
+      const status = Number((error as {status?:unknown})?.status);
+      throw new ProviderMappingInventoryError(profile, projectId, "list_project_comments",
+        Number.isInteger(status) && status >= 400 && status < 600 ? status : undefined, undefined, {cause:error});
+    }
+    return buildProjectMappingIndex(comments).parsed
       .filter(entry => entry.payload.profile === profile && entry.payload.projectId === profiles[profile].todoistProjectId)
       .map(mappingFromProjectMappingComment);
   }
@@ -538,29 +546,26 @@ export class SnapshotReconciler {
     if (process.env.NODE_ENV === "test") await this.store?.deleteBaseline(profile, taskId);
   }
 
-  private async purgeVerifiedDeletion(profile: Profile, mapping: Mapping, allowLegacyRecurrence = true): Promise<void> {
+  private async purgeVerifiedDeletion(profile: Profile, mapping: Mapping, allowLegacyRecurrence = true,
+    verifiedLegacyRecurrenceEventIds?: string[]): Promise<void> {
     const eventIds = [mapping.eventId, mapping.masterEventId, mapping.activeInstanceId].filter((id): id is string => Boolean(id));
     const result = await this.state.purgeDeletedPairWithOutcome?.({
       profile, taskId: mapping.taskId, eventIds,
       seriesIds: [mapping.seriesId, mapping.masterEventId].filter((id): id is string => Boolean(id)),
       verifiedLegacyRecurrenceEventId: allowLegacyRecurrence ? mapping.eventId : undefined,
+      ...(allowLegacyRecurrence && verifiedLegacyRecurrenceEventIds
+        ? { verifiedLegacyRecurrenceEventIds } : {}),
     });
     if (result?.ok === false) throw new VerifiedDeletionCleanupError(result.outcome);
   }
 
   private async providerMappingByTaskAnyProfile(taskId: string): Promise<Mapping | undefined> {
-    const client = (await this.clients("home")).todoist;
-    if (typeof client.listProjectComments !== "function") {
-      if (this.isLegacyTestAdapter(client)) for (const profile of Object.keys(profiles) as Profile[]) {
-        const mapping = await this.legacyMappingByTask(profile, taskId);
-        if (mapping) return mapping;
-      }
-      if (!(this.isLegacyTestAdapter(client))) throw new Error("Todoist project comment correlation API unavailable");
-      return undefined;
+    const values: Mapping[] = [];
+    for (const profile of Object.keys(profiles) as Profile[]) {
+      const value = await this.providerMappingByTask(profile, taskId);
+      if (value) values.push(value);
     }
-    const values = (await Promise.all((Object.keys(profiles) as Profile[]).map(async profile =>
-      this.providerMappingByTask(profile, taskId)))).filter((value): value is Mapping => Boolean(value));
-    if (values.length > 1) return undefined;
+    if (values.length > 1) throw new Error(`Todoist task ${taskId} has provider mappings in multiple profiles`);
     return values[0];
   }
 
@@ -712,9 +717,9 @@ export class SnapshotReconciler {
     throw failure;
   }
 
-  private async reconcileExistingRecurrence(profile: Profile): Promise<RecurrenceReconciliationSummary | void> {
-    if (this.reconcileRecurrence) return this.reconcileRecurrence(profile);
-    return new Synchronizer(this.state).reconcile(profile);
+  private async reconcileExistingRecurrence(profile: Profile, calendarInventory?: CalendarEvent[]): Promise<RecurrenceReconciliationSummary | void> {
+    if (this.reconcileRecurrence) return this.reconcileRecurrence(profile, calendarInventory);
+    return new Synchronizer(this.state).reconcile(profile, calendarInventory);
   }
 
   private reconcileDelivery(profile: Profile, task: TodoistTask, oldProjectId: string, suffix: string): Delivery {
@@ -970,8 +975,7 @@ export class SnapshotReconciler {
   private async retireDeletedTodoistRecurrence(
     profile: Profile, mapping: Mapping, clients: ClientPair,
   ): Promise<ReconcileOutcome | undefined> {
-    if (mapping.seriesId !== mapping.taskId || mapping.masterEventId !== mapping.eventId
-      || mapping.calendarProgressVersion === 1) return undefined;
+    if (mapping.seriesId !== mapping.taskId || mapping.masterEventId !== mapping.eventId) return undefined;
     const task = await this.currentTask(clients.todoist, mapping.taskId);
     if (task) return undefined;
     const eventIds = [...new Set([mapping.eventId, mapping.masterEventId, mapping.activeInstanceId]
@@ -989,7 +993,7 @@ export class SnapshotReconciler {
     // Keep only the short-lived concurrency barrier around destructive
     // retirement.
     if (await this.state.syncBlocked(profile, { taskId: mapping.taskId, eventId: mapping.masterEventId })) return undefined;
-    await this.purgeVerifiedDeletion(profile, mapping);
+    await this.purgeVerifiedDeletion(profile, mapping, true, eventIds);
     await deleteMappingComments(clients.todoist, mapping);
     await this.deleteReconciliationBaseline(profile, mapping.taskId);
     await this.state.audit(profile, "todoist_snapshot_reconcile_verified_deletion_retired", {
@@ -2352,8 +2356,7 @@ export class SnapshotReconciler {
       }
     }
     const todoistNativeSeries = mapping.seriesId === mapping.taskId
-      && mapping.masterEventId === mapping.eventId
-      && mapping.calendarProgressVersion !== 1;
+      && mapping.masterEventId === mapping.eventId;
     if (todoistNativeSeries) {
       const retired = await this.retireDeletedTodoistRecurrence(profile, mapping, clients);
       if (retired) return retired;
@@ -2971,10 +2974,6 @@ export class SnapshotReconciler {
     // reconciliation gets a fresh provider inventory.
     this.clientPairs.clear();
     const clients = await this.clients(profile);
-    const recurrence = continuation?.recurrence
-      ?? (await this.reconcileExistingRecurrence(profile))
-      ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
-
     const tasks = (await clients.todoist.listTasks()).slice();
     // A partially handled task can disappear from the inventory between chunks.
     // Re-read its exact ID before treating absence as terminal; never recreate
@@ -2986,10 +2985,30 @@ export class SnapshotReconciler {
     }
     tasks.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const taskById = new Map(tasks.map((task) => [task.id, task]));
-    const mappings = (await this.providerMappings(profile, clients.todoist)).slice().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+    let mappings = (await this.providerMappings(profile, clients.todoist)).slice()
+      .sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+    let mappedTaskIds = new Set(mappings.map((mapping) => mapping.taskId));
+    let unmappedTasks = tasks.filter((task) => !mappedTaskIds.has(task.id));
+    // One bounded Calendar snapshot serves recurrence alias recovery and the
+    // ordinary unmapped-candidate pass below. Do not fetch a second complete
+    // history inventory later in the same reconciliation.
+    const needsCalendarInventory = unmappedTasks.length > 0
+      || mappings.some(mapping => Boolean(mapping.seriesId && mapping.masterEventId));
+    let calendarInventory = needsCalendarInventory && typeof clients.calendar.listDelta === "function"
+      ? (await clients.calendar.listDelta()).items : undefined;
+    const recurrence = continuation?.recurrence
+      ?? (await this.reconcileExistingRecurrence(profile, calendarInventory))
+      ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
+    if (!continuation?.recurrence) {
+      // The recurrence pass may promote legacy occurrence-only comments or
+      // otherwise change a provider mapping. Never feed its earlier inventory
+      // snapshot into ordinary reconciliation in the same generation.
+      mappings = (await this.providerMappings(profile, clients.todoist)).slice()
+        .sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+      mappedTaskIds = new Set(mappings.map(mapping => mapping.taskId));
+      unmappedTasks = tasks.filter(task => !mappedTaskIds.has(task.id));
+    }
     await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
-    const mappedTaskIds = new Set(mappings.map((mapping) => mapping.taskId));
-    const unmappedTasks = tasks.filter((task) => !mappedTaskIds.has(task.id));
     const counts = emptyCounts();
     if (!continuation?.recurrence && recurrence) {
       counts.recurrence_reported = 1;
@@ -3074,8 +3093,12 @@ export class SnapshotReconciler {
       ...(retryTaskId && mappedTaskIds.has(retryTaskId) ? [retryTaskId] : []),
     ])].filter(id=>!afterUnmappedTaskId || id>afterUnmappedTaskId).sort();
     let lastCompletedUnmappedId = afterUnmappedTaskId;
-    const calendarInventory = unmappedCandidates.length && typeof clients.calendar.listDelta === "function"
-      ? (await clients.calendar.listDelta()).items : undefined;
+    if (!calendarInventory && unmappedCandidates.length && typeof clients.calendar.listDelta === "function") {
+      // A retry-only continuation may not have appeared in the active task
+      // snapshot used above. Fetch once only if that exact candidate now needs
+      // discovery, then reuse the result for every remaining candidate.
+      calendarInventory = (await clients.calendar.listDelta()).items;
+    }
     for (let index = 0; index < unmappedCandidates.length; index += 1) {
       const taskId = unmappedCandidates[index], task = taskById.get(taskId);
       let outcome: ReconcileOutcome;

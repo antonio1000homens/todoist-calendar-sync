@@ -199,7 +199,7 @@ async function processReconciliationInScope(
     budgetedClientFactory,
     undefined,
     (repairDelivery) => new ProjectAwareSynchronizer(state, undefined, budgetedClientFactory).process(repairDelivery),
-    (profile) => new Synchronizer(state, undefined, budgetedClientFactory).reconcile(profile),
+    (profile, calendarInventory) => new Synchronizer(state, undefined, budgetedClientFactory).reconcile(profile, calendarInventory),
   );
 
   const { generation, reason, continuation } = delivery.reconcile;
@@ -339,7 +339,10 @@ async function processReconciliationInScope(
     calendar_conflicts: calendarRecovery.conflicts,
     calendar_blocked: calendarRecovery.blocked,
     calendar_skipped: calendarRecovery.skipped,
-    provider_mutations: calendarRecovery.providerMutations,
+    // Report every provider write attempted in this reconciliation chunk,
+    // including recurrence mapping and shared-correlation repairs performed
+    // before the Calendar recovery phase.
+    provider_mutations: mutationBudget.used,
   }, {
     phase: "calendar", sequence: continuation?.sequence || 0, deliveryId: delivery.id,
     afterTaskId: continuation?.afterTaskId, afterEventId: continuation?.afterEventId,

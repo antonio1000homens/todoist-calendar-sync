@@ -790,6 +790,7 @@ for (const mappingShape of ['master', 'occurrence', 'concurrent-edit']) {
       mode: 'aws', receivedAt: '2026-11-27T10:01:00.000Z', headers: {}, body: '',
       manual: { decisionId: decision.decisionId, action: 'repair_from_calendar', slackUserId: 'U123' } }, state);
 
+
     const repaired = tasks.get(task.id);
     assert.equal(repairWrites, 1);
     if (mappingShape === 'concurrent-edit') {
@@ -800,7 +801,7 @@ for (const mappingShape of ['master', 'occurrence', 'concurrent-edit']) {
       return;
     }
     assert.equal(repaired.content, master.summary);
-    assert.deepEqual(repaired.due, { date: '2027-06-06', string: 'every 6 Jun starting 6 Jun 2027', lang: 'en', is_recurring: true });
+    assert.deepEqual(repaired.due, { date: '2027-06-06', string: 'every year starting 6 Jun 2027', lang: 'en', is_recurring: true });
     assert.equal(repaired.description, task.description);
     assert.deepEqual(repaired.labels, ['vehicle']);
     const committedMapping = JSON.parse(comment.content.split('\n').slice(1).join('\n'));

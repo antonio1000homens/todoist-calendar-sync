@@ -1,7 +1,8 @@
 import type { CalendarEvent, TodoistTask } from "./types.js";
 import {
   classifyCalendarRule, classifyTodoistRule, recurrenceCadenceMatchesAtDate,
-  recurrenceCivilAnchor, recurrenceIncludesDate, parseTodoistStartBoundary, type RecurrenceSemantics,
+  recurrenceCivilAnchor, recurrenceIncludesDate, parseTodoistStartBoundary, todoistRuleExpression,
+  type RecurrenceSemantics,
 } from "./recurrence-semantics.js";
 import {
   calendarPhaseCCandidate, calendarPhaseCInstancesConform,
@@ -498,7 +499,10 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
       || (fields.BYMONTH && fields.BYMONTH !== String(month))
       || (fields.BYMONTHDAY && fields.BYMONTHDAY !== String(day))) return undefined;
     return { ...base, frequency: "yearly", dayOfMonth: day, month,
-      dueString: `every ${interval > 1 ? `${interval} years` : `${day} ${monthNames[month - 1]}`}${timePhrase} starting ${startPhrase}` };
+      // The date in the starting clause anchors month/day. Todoist's REST
+      // update endpoint accepts this explicit cadence, while `every 15 Mar`
+      // can return HTTP 200 and silently remove a past-start task's due.
+      dueString: `every ${interval > 1 ? `${interval} years` : "year"}${timePhrase} starting ${startPhrase}` };
   }
   return undefined;
 }
@@ -879,6 +883,33 @@ export function matchesCalendarOwnedRecurringRule(
  * text still has to match the verified Calendar cadence before Calendar may
  * repair the active date.
  */
+/** Detect a native Todoist rule with the same finite weekly cadence but no
+ * explicit terminal boundary. Callers preserve the native task and report the
+ * boundary mismatch as non-blocking drift; they must not rewrite or flatten it.
+ */
+export function matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(
+  task: TodoistTask,
+  event: CalendarEvent,
+  recurrence: CalendarOwnedTodoistRecurrence,
+  verifiedTimeZone?: string,
+): boolean {
+  if (!task.due?.is_recurring || !recurrence.semantic
+    || recurrence.semantic.frequency !== "WEEKLY"
+    || !recurrence.semantic.count && !recurrence.semantic.until) return false;
+  const original = event.originalStartTime?.dateTime || event.originalStartTime?.date;
+  if (!original) return false;
+  const boundary = parseTodoistStartBoundary(task.due.string || "");
+  if (boundary.invalid) return false;
+  const parsed = classifyTodoistRule(todoistRuleExpression(task.due.string || "", boundary), {
+    start: original, timeZone: verifiedTimeZone,
+  }).semantic;
+  if (!parsed || parsed.count || parsed.until) return false;
+  const calendarOpen = { ...recurrence.semantic, count: undefined, until: undefined };
+  const taskOpen = { ...parsed, count: undefined, until: undefined };
+  const anchor = recurrenceCivilAnchor(original, verifiedTimeZone);
+  return Boolean(anchor && recurrenceCadenceMatchesAtDate(calendarOpen, taskOpen, anchor.date));
+}
+
 export function matchesCalendarOwnedRecurringRuleAtOccurrence(
   task: TodoistTask,
   event: CalendarEvent,

@@ -33,6 +33,8 @@ class State {
   async getMappingByTaskAnyProfile(){return this.mapping;}
   async getMappingByTask(){return this.mapping;}
   async getCalendarProjectionTombstone(){return undefined;}
+  async getSyncToken(){return "calendar-sync-token";}
+  async putSyncToken(){}
   async getCompletedCalendarProjectionByEvent(){return undefined;}
   async syncBlocked(){return false;}
   async isRetired(){return false;}
@@ -62,6 +64,7 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
     start:{date:family.due},end:{date:family.due},
   });
   const projectComments=[];
+  const metadataPatches=[],taskMetadataUpdates=[];
   let instanceReadCount=0,commentWriteCount=0;
   const instances=family.dates.map((value,index)=>{
     const allDay=/^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -73,7 +76,7 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
       originalStartTime:start,start,end:finish};
   });
   const calendar={
-    ...(incompleteInventory?{}:{async listDelta(){return {items:[...events.values()]};}}),
+    ...(incompleteInventory?{}:{async listDelta(){return {items:[...events.values()],nextSyncToken:"calendar-sync-next"};}}),
     async findByTodoistTaskId(id){return [...events.values()].find(e=>e.extendedProperties?.shared?.taskId===id);},
     async getTimeZone(){return "Europe/London";},
     async getEvent(id){const found=events.get(id);if(found)return structuredClone(found);const e=new Error("not found");e.status=404;throw e;},
@@ -91,6 +94,7 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
       writes.push(structuredClone(e));
       const created={...structuredClone(e),etag:"phase-b-etag",status:"confirmed"};
       events.set(e.id,created);
+      for(const value of instances)events.set(value.id,{...structuredClone(value),recurringEventId:e.id});
       return {event:structuredClone(created),created:true};
     },
     async listInstancesInWindow(id){
@@ -102,6 +106,17 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
       return instances.map(x=>({...structuredClone(x),recurringEventId:id}));
     },
     async listExplicitSeriesExceptions(){return [];},
+    async patchEventMetadataIfUnchanged(id,etag,patch){
+      const currentEvent=events.get(id);assert.equal(currentEvent?.etag,etag);
+      const updated={...currentEvent,...structuredClone(patch),etag:`metadata-${metadataPatches.length+1}`,
+        updated:"2026-11-10T14:00:00Z"};
+      events.set(id,updated);metadataPatches.push({id,patch:structuredClone(patch)});
+      for(const value of instances){
+        const active=events.get(value.id);
+        if(active?.recurringEventId===id)events.set(value.id,{...active,...structuredClone(patch)});
+      }
+      return structuredClone(updated);
+    },
     async upsertEvent(e,existingId){
       normal.push(structuredClone(e));
       const id=existingId||"ordinary-event";const stored={...structuredClone(e),id,status:"confirmed"};
@@ -132,6 +147,12 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
     },
     async findComment(){return undefined;},
     async upsertComment(){return {id:"project-comment"};},
+    async listTasks(){return [structuredClone(current)];},
+    async updateTaskMetadata(id,metadata){
+      assert.equal(id,task.id);taskMetadataUpdates.push(structuredClone(metadata));
+      Object.assign(current,structuredClone(metadata),{updated_at:"2026-11-10T14:01:00Z"});
+      return structuredClone(current);
+    },
   };
   const identities={async put(){},async get(){return undefined;}};
   // Calendar aliases are scoped by the actual requested calendar; sharing
@@ -140,13 +161,14 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
     ...calendar, async findByTodoistTaskId(){return undefined;},
     async listLinkedEventsByTodoistTaskId(){return profile === "work" ? structuredClone(foreignAliases) : [];},
   },todoist});
-  const sync=new OrphanRecoveringSynchronizer(state,undefined,clients,identities);
+  const sync=new OrphanRecoveringSynchronizer(state,undefined,clients,()=>{});
   const delivery={kind:"todoist",profile:"home",mode:"aws",id:"worker-item-added",
     receivedAt,headers:{},body:JSON.stringify({
     event_name:eventName,event_data:task,
       ...(oldProjectId?{event_data_extra:{old_item:{...task,project_id:oldProjectId}}}:{}),
     })};
-  return {sync,task,current,events,writes,normal,reads,state,delivery,projectComments};
+  return {sync,task,current,events,writes,normal,reads,state,delivery,projectComments,
+    metadataPatches,taskMetadataUpdates,get commentWriteCount(){return commentWriteCount;},calendar,todoist,instances};
 }
 async function withGate(_enabled,fn){
   const before=process.env.TODOIST_CALENDAR_SYNC_PHASE_B_NATIVE_ENABLED;
@@ -166,7 +188,8 @@ for(const family of fixtures){
     assert.equal(f.state.mapping.todoistPhaseBVersion,1);
     assert.equal(f.state.mapping.recurrenceOwner,undefined);
     assert.equal(f.state.mapping.todoistPhaseBVersion,1);
-    assert.equal(f.state.mapping.originalStart,family.due);
+    assert.equal(f.state.mapping.originalStart,undefined);
+    assert.equal(f.state.mapping.activeInstanceId,undefined);
     assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_native_calendar_created");
     assert.equal(f.state.versions.length,1,"the project layer must not consume the task version before native admission");
     assert.ok(f.reads.length>=2,"outer orphan preflight and final native writer must each GET Todoist");
@@ -223,7 +246,8 @@ test("reconciliation repairs a fixed annual task after unsupported creation synt
   assert.equal(f.writes.length,1);
   assert.equal(f.writes[0].recurrence[0],annual.rrule);
   assert.equal(f.state.mapping.taskId,f.task.id);
-  assert.equal(f.state.mapping.originalStart,annual.due);
+  assert.equal(f.state.mapping.originalStart,undefined);
+  assert.equal(f.state.mapping.activeInstanceId,undefined);
   await f.sync.process({...f.delivery,id:"annual-reconciliation-replay"});
   assert.equal(f.writes.length,1);
 }));
@@ -281,6 +305,96 @@ test("failed project comment persistence retries against the existing Calendar m
   assert.equal(f.state.mapping.eventId,master.id);
   assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_existing_series_preserved");
 }));
+
+async function createNativeSeriesFixture(){
+  const f=setup(fixtures[2],{eventName:"item:added"});
+  await f.sync.process(f.delivery);
+  return f;
+}
+function calendarReconcileDelivery(id){
+  return {kind:"calendar",profile:"home",mode:"aws",id,receivedAt:"2026-11-10T14:02:00Z",
+    headers:{},body:JSON.stringify({kind:"calendar"})};
+}
+async function processCalendarMaster(f,id){
+  f.calendar.listDelta=async()=>({items:[structuredClone(f.events.get(id))],nextSyncToken:"calendar-sync-next"});
+  return f.sync.process(calendarReconcileDelivery(`calendar-${id}`));
+}
+
+test("Calendar-only metadata edit on a Todoist-native series reaches Todoist",()=>withGate(true,async()=>{
+  const f=await createNativeSeriesFixture();
+  const master=f.events.get(f.writes[0].id);
+  f.events.set(master.id,{...master,summary:"Calendar title",description:"Calendar notes",
+    etag:"calendar-edit",updated:"2026-11-10T14:01:00Z"});
+  await processCalendarMaster(f,master.id);
+  assert.equal(f.current.content,"Calendar title");
+  assert.equal(f.current.description,"Calendar notes");
+  assert.deepEqual(f.events.get(master.id).recurrence,[fixtures[2].rrule]);
+  assert.equal(f.current.due.date,fixtures[2].due);
+  assert.equal(f.metadataPatches.length,0,"an already edited Calendar master needs no redundant PATCH");
+  assert.equal(f.taskMetadataUpdates.length,1);
+  assert.ok(f.state.audits.some(x=>x.action==="calendar_owned_metadata_propagated"));
+  assert.ok(f.state.audits.some(x=>x.action==="calendar_recurrence_todoist_rule_unsupported"));
+}));
+
+test("independent Calendar title and Todoist description edits merge field by field",()=>withGate(true,async()=>{
+  const f=await createNativeSeriesFixture();
+  const master=f.events.get(f.writes[0].id);
+  f.events.set(master.id,{...master,summary:"Calendar title",etag:"calendar-title-edit",
+    updated:"2026-11-10T14:01:00Z"});
+  Object.assign(f.current,{description:"Todoist notes",updated_at:"2026-11-10T14:01:30Z"});
+  await processCalendarMaster(f,master.id);
+  const resolved=f.events.get(master.id);
+  assert.equal(resolved.summary,"Calendar title");
+  assert.equal(resolved.description,"Todoist notes");
+  assert.equal(f.current.content,"Calendar title");
+  assert.equal(f.current.description,"Todoist notes");
+  assert.equal(f.metadataPatches.length,1);
+  assert.equal(f.taskMetadataUpdates.length,1);
+}));
+
+test("Todoist version change before a Calendar metadata patch suppresses the stale write",()=>withGate(true,async()=>{
+  const f=await createNativeSeriesFixture();
+  const master=f.events.get(f.writes[0].id);
+  const task={...f.current,content:"Todoist edit",updated_at:"2026-11-10T14:01:00Z"};
+  let reads=0;
+  f.todoist.getTask=async()=>{
+    reads++;
+    return reads===2?{...task,updated_at:"2026-11-10T14:01:01Z"}:structuredClone(task);
+  };
+  await processCalendarMaster(f,master.id);
+  assert.equal(f.metadataPatches.length,0);
+  assert.ok(f.state.audits.some(x=>x.action==="calendar_owned_metadata_source_changed_before_calendar_write"));
+}));
+
+test("a later Todoist edit before mapping adoption is not recorded as converged",()=>withGate(true,async()=>{
+  const f=await createNativeSeriesFixture();
+  const master=f.events.get(f.writes[0].id);
+  f.events.set(master.id,{...master,summary:"Calendar title",etag:"calendar-title-edit",
+    updated:"2026-11-10T14:01:00Z"});
+  Object.assign(f.current,{description:"Todoist notes",updated_at:"2026-11-10T14:01:30Z"});
+  const commentsBefore=f.commentWriteCount;
+  const updateTaskMetadata=f.todoist.updateTaskMetadata.bind(f.todoist);
+  f.todoist.updateTaskMetadata=async(...args)=>{
+    const result=await updateTaskMetadata(...args);
+    Object.assign(f.current,{description:"Later Todoist edit",updated_at:"2026-11-10T14:03:00Z"});
+    return result;
+  };
+  await processCalendarMaster(f,master.id);
+  assert.equal(f.current.description,"Later Todoist edit");
+  assert.equal(f.commentWriteCount,commentsBefore,"the guarded read must precede mapping baseline adoption");
+  assert.ok(f.state.audits.some(x=>x.action==="calendar_owned_metadata_source_changed_before_mapping_write"));
+}));
+
+test("an unchanged Todoist-native series replay performs no provider or comment writes",()=>withGate(true,async()=>{
+  const f=await createNativeSeriesFixture();
+  const commentsBefore=f.commentWriteCount;
+  await f.sync.process({...f.delivery,id:"unchanged-native-series-replay"});
+  assert.equal(f.writes.length,1);
+  assert.equal(f.metadataPatches.length,0);
+  assert.equal(f.taskMetadataUpdates.length,0);
+  assert.equal(f.commentWriteCount,commentsBefore);
+}));
+
 test("update repair does not create when complete Calendar inventory is unavailable",()=>withGate(true,async()=>{
   const f=setup(fixtures[2],{eventName:"item:updated",incompleteInventory:true});
   f.delivery.body=JSON.stringify({event_name:"item:updated",event_data:f.task,

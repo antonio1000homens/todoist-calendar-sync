@@ -11,6 +11,22 @@ export interface ReconciliationFailureContext {
   taskId?: string;
   eventId?: string;
   seriesId?: string;
+  inventory?: { profile: Profile; projectId: string; operation: "list_project_comments" };
+}
+
+/** A failed project inventory is unknown ownership, never proof of no mapping. */
+export class ProviderMappingInventoryError extends Error {
+  constructor(
+    readonly profile: Profile,
+    readonly projectId: string,
+    readonly operation: "list_project_comments",
+    readonly status?: number,
+    readonly providerReason?: string,
+    options?: ErrorOptions,
+  ) {
+    super(`Todoist ${operation} inventory is incomplete for profile ${profile}`, options);
+    this.name = "ProviderMappingInventoryError";
+  }
 }
 
 export function exactProviderIdentifier(value: unknown): string | undefined {
@@ -88,12 +104,14 @@ export class ReconciliationItemError extends Error {
   readonly body?: string;
   readonly correlationConflict?: CalendarCorrelationConflict;
   readonly cleanupConflict?: DeletionCleanupConflict;
+  readonly inventory?: { profile: Profile; projectId: string; operation: "list_project_comments" };
 
   constructor(error: unknown, context: ReconciliationFailureContext) {
     const original = error as { status?: unknown; body?: unknown } | null;
-    const status = Number(original?.status);
+    const inventoryError = error instanceof ProviderMappingInventoryError ? error : undefined;
+    const status = Number(inventoryError?.status ?? original?.status);
     const providerStatus = Number.isInteger(status) && status >= 400 && status < 600 ? status : undefined;
-    const reason = providerReason(original?.body);
+    const reason = inventoryError?.providerReason || providerReason(original?.body);
     const conflict = error instanceof CalendarCorrelationConflictError || error instanceof ReconciliationItemError
       ? error.correlationConflict : undefined;
     const taskId = conflict?.taskId || safeIdentifier(context.taskId);
@@ -116,6 +134,8 @@ export class ReconciliationItemError extends Error {
     this.providerReason = reason;
     this.correlationConflict = conflict;
     this.cleanupConflict = cleanupConflict;
+    this.inventory = inventoryError ? { profile: inventoryError.profile, projectId: inventoryError.projectId,
+      operation: inventoryError.operation } : context.inventory;
     // Preserve the original response for the existing CloudWatch-only worker
     // diagnostic. Never add it to the message or to retained audit details.
     this.body = typeof original?.body === "string" ? original.body : undefined;
@@ -133,6 +153,7 @@ export function reconciliationFailureDetails(error: unknown): Record<string, unk
     providerStatus: error.status,
     providerReason: error.providerReason,
     ...(error.cleanupConflict ? { cleanupConflict: error.cleanupConflict } : {}),
+    ...(error.inventory ? { provider: "todoist", ...error.inventory } : {}),
     ...(error.correlationConflict ? { correlationConflict: error.correlationConflict } : {}),
   };
 }

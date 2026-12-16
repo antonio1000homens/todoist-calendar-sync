@@ -154,8 +154,6 @@ export async function applyApprovedFutureSeriesSplit(
     ...(mapping.activeInstanceId?{activeInstanceId:mapping.activeInstanceId}:{}),
     ...(mapping.originalStart?{originalStart:mapping.originalStart}:{}),
     ...(mapping.activeEffectiveStart?{activeEffectiveStart:mapping.activeEffectiveStart}:{}),
-    ...(mapping.calendarProgressVersion?{calendarProgressVersion:mapping.calendarProgressVersion}:{}),
-    ...(mapping.completedThroughOriginalStart?{completedThroughOriginalStart:mapping.completedThroughOriginalStart}:{}),
     updatedAt:mapping.updatedAt,
   }):undefined;
   const taskLink = toLink(owner);
@@ -233,8 +231,7 @@ export async function applyApprovedFutureSeriesSplit(
       || ![old.id, plan.newMasterId].includes(payload.eventId)
       || Boolean(payload.seriesId && payload.seriesId !== payload.taskId)
       || (payload.masterEventId && ![old.id, plan.newMasterId].includes(payload.masterEventId))
-      || (payload.seriesId && payload.seriesId !== task.id)
-      || payload.completedThroughOriginalStart || payload.calendarProgressVersion);
+      || (payload.seriesId && payload.seriesId !== task.id));
   });
   if (related.length > (options.consolidation ? 2 : 1) || invalidRelated.length) {
     throw new Error("Existing project mapping comments conflict with future-series ownership");

@@ -145,7 +145,7 @@ test("indefinite weekly, monthly and annual Calendar patterns produce real Todoi
     { start: "2026-11-15T14:00:00Z", rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=15",
       text: "every 15th at 2:00pm starting 15 Nov 2026", frequency: "monthly" },
     { start: "2026-10-10T14:00:00Z", rule: "RRULE:FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=10",
-      text: "every 10 Oct at 3:00pm starting 10 Oct 2026", frequency: "yearly" },
+      text: "every year at 3:00pm starting 10 Oct 2026", frequency: "yearly" },
   ];
   for (const { start, rule, text, frequency } of examples) {
     const master = weeklyMaster(start, rule);

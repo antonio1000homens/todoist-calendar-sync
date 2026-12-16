@@ -81,11 +81,8 @@ export function mappingFromProjectMappingComment(parsed: ParsedMappingComment): 
     ...(payload.mappingRevision ? { mappingRevision: payload.mappingRevision } : {}),
     ...(payload.seriesId ? { seriesId: payload.seriesId } : {}),
     ...(payload.masterEventId ? { masterEventId: payload.masterEventId } : {}),
-    ...(payload.activeInstanceId ? { activeInstanceId: payload.activeInstanceId } : {}),
-    ...(payload.originalStart ? { originalStart: payload.originalStart } : {}),
-    ...(payload.activeEffectiveStart ? { activeEffectiveStart: payload.activeEffectiveStart } : {}),
-    ...(payload.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
-    ...(payload.completedThroughOriginalStart ? { completedThroughOriginalStart: payload.completedThroughOriginalStart } : {}),
+    ...(payload.originalStart && !payload.activeInstanceId && !payload.activeEffectiveStart
+      ? { originalStart: payload.originalStart } : {}),
     ...(payload.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(payload.syncedTitle !== undefined ? { syncedTitle: payload.syncedTitle } : {}),
     ...(payload.syncedDescription !== undefined ? { syncedDescription: payload.syncedDescription } : {}),
@@ -157,15 +154,6 @@ function validSyncBaseline(value: unknown): value is ProviderSyncBaseline {
     && typeof baseline.updatedAt === "string" && Number.isFinite(Date.parse(baseline.updatedAt));
 }
 
-function laterLogicalStart(left: string | undefined, right: string | undefined): string | undefined {
-  if (!left) return right;
-  if (!right) return left;
-  const leftTime = Date.parse(left);
-  const rightTime = Date.parse(right);
-  if (Number.isFinite(leftTime) && Number.isFinite(rightTime)) return rightTime > leftTime ? right : left;
-  return right.localeCompare(left) > 0 ? right : left;
-}
-
 export function mappingProjectId(mapping: Mapping, configuredProjectId: string): string {
   return mapping.projectId || configuredProjectId;
 }
@@ -183,15 +171,17 @@ export function serializeMappingComment(
     ...(mapping.calendarId ? { calendarId: mapping.calendarId } : {}),
     projectId,
     taskId: mapping.taskId,
-    eventId: mapping.eventId,
+    // Live recurring correlations point at the stable master. A terminal
+    // historical occurrence is a separate retained identity and keeps its
+    // event ID when no active occurrence fields are present.
+    eventId: mapping.masterEventId && !(mapping.originalStart
+      && !mapping.activeInstanceId && !mapping.activeEffectiveStart)
+      ? mapping.masterEventId : mapping.eventId,
     ...(calendarUrl ? { calendarUrl } : {}),
     ...(mapping.seriesId ? { seriesId: mapping.seriesId } : {}),
     ...(mapping.masterEventId ? { masterEventId: mapping.masterEventId } : {}),
-    ...(mapping.activeInstanceId ? { activeInstanceId: mapping.activeInstanceId } : {}),
-    ...(mapping.originalStart ? { originalStart: mapping.originalStart } : {}),
-    ...(mapping.activeEffectiveStart ? { activeEffectiveStart: mapping.activeEffectiveStart } : {}),
-    ...(mapping.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
-    ...(mapping.completedThroughOriginalStart ? { completedThroughOriginalStart: mapping.completedThroughOriginalStart } : {}),
+    ...(mapping.masterEventId && mapping.originalStart && !mapping.activeInstanceId
+      && !mapping.activeEffectiveStart ? { originalStart: mapping.originalStart } : {}),
     ...(mapping.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(metadataBaseline ? { metadataBaseline } : {}),
     ...(mapping.syncedDue !== undefined ? { syncedDue: mapping.syncedDue } : {}),
@@ -380,34 +370,36 @@ function newest(left: ParsedMappingComment, right: ParsedMappingComment): number
   return Date.parse(right.payload.updatedAt) - Date.parse(left.payload.updatedAt);
 }
 
-export function findProjectMappingComment(index: ProjectMappingIndex, mapping: Pick<Mapping, "taskId" | "eventId" | "projectCommentId">): ParsedMappingComment | undefined {
+export function findProjectMappingComment(index: ProjectMappingIndex, mapping: Pick<Mapping, "taskId" | "eventId" | "projectCommentId">
+  & Partial<Pick<Mapping, "masterEventId">>): ParsedMappingComment | undefined {
+  const eventId = mapping.masterEventId || mapping.eventId;
   if (mapping.projectCommentId) {
     const referenced = index.parsed.find((entry) => (
       entry.comment.id === mapping.projectCommentId
       && entry.payload.taskId === mapping.taskId
-      && entry.payload.eventId === mapping.eventId
+      && entry.payload.eventId === eventId
     ));
     if (referenced) return referenced;
   }
   const exact = (index.byTaskId.get(mapping.taskId) || [])
-    .filter((entry) => entry.payload.eventId === mapping.eventId)
+    .filter((entry) => entry.payload.eventId === eventId)
     .sort(newest);
   return exact[0];
 }
 
 /**
  * Recover recurrence metadata from an exact project-comment breadcrumb without
- * allowing an older comment to roll a live mapping backwards. Existing mapping
- * values win, except the completion watermark is merged monotonically.
+ * allowing an older comment to roll a live mapping backwards. Completion
+ * progress fields from legacy comments are intentionally ignored.
  */
 export function recoverMappingFromProjectComment(mapping: Mapping, parsed: ParsedMappingComment): Mapping {
   const payload = parsed.payload;
-  if (payload.profile !== mapping.profile || payload.taskId !== mapping.taskId || payload.eventId !== mapping.eventId) {
+  if (payload.profile !== mapping.profile || payload.taskId !== mapping.taskId
+    || payload.eventId !== (mapping.masterEventId || mapping.eventId)) {
     throw new Error("project mapping comment identity does not match mapping");
   }
   const seriesId = mapping.seriesId || payload.seriesId;
   const masterEventId = mapping.masterEventId || payload.masterEventId;
-  const calendarSeries = Boolean(seriesId && seriesId !== mapping.taskId);
   const currentMetadata = mirroredMetadataBaseline(mapping);
   const priorMetadata = mirroredMetadataBaseline(payload);
   const mergedMetadata = currentMetadata || priorMetadata ? { version: 1 as const,
@@ -416,20 +408,10 @@ export function recoverMappingFromProjectComment(mapping: Mapping, parsed: Parse
     ...(currentMetadata?.title !== undefined ? { title: currentMetadata.title } : {}),
     ...(currentMetadata?.description !== undefined ? { description: currentMetadata.description } : {}),
   } : undefined;
-  const completedThroughOriginalStart = calendarSeries
-    ? laterLogicalStart(mapping.completedThroughOriginalStart, payload.completedThroughOriginalStart)
-    : undefined;
   return {
     ...mapping,
     ...(seriesId ? { seriesId } : {}),
     ...(masterEventId ? { masterEventId } : {}),
-    ...(mapping.activeInstanceId || payload.activeInstanceId ? { activeInstanceId: mapping.activeInstanceId || payload.activeInstanceId } : {}),
-    ...(mapping.originalStart || payload.originalStart ? { originalStart: mapping.originalStart || payload.originalStart } : {}),
-    ...(mapping.activeEffectiveStart || payload.activeEffectiveStart ? { activeEffectiveStart: mapping.activeEffectiveStart || payload.activeEffectiveStart } : {}),
-    ...(calendarSeries && (mapping.calendarProgressVersion === 1 || payload.calendarProgressVersion === 1)
-      ? { calendarProgressVersion: 1 as const }
-      : {}),
-    ...(completedThroughOriginalStart ? { completedThroughOriginalStart } : {}),
     ...(mapping.calendarId || payload.calendarId ? { calendarId: mapping.calendarId || payload.calendarId } : {}),
     ...(mergedMetadata ? { metadataBaseline: mergedMetadata } : {}),
     ...(mapping.syncedDue !== undefined || payload.syncedDue !== undefined
@@ -501,10 +483,7 @@ function observedMappingMatches(observed: Mapping, existing: ParsedMappingCommen
     && observed.profile === current.profile && observed.projectId === current.projectId
     && observed.taskId === current.taskId
     && (!strictIdentity || (observed.eventId === current.eventId && observed.seriesId === current.seriesId
-      && observed.masterEventId === current.masterEventId && observed.activeInstanceId === current.activeInstanceId
-      && observed.originalStart === current.originalStart && observed.activeEffectiveStart === current.activeEffectiveStart
-      && observed.completedThroughOriginalStart === current.completedThroughOriginalStart
-      && observed.calendarProgressVersion === current.calendarProgressVersion
+      && observed.masterEventId === current.masterEventId
       && observed.todoistPhaseBVersion === current.todoistPhaseBVersion
       && observed.calendarId === current.calendarId
       && observed.syncedDue === current.syncedDue
@@ -611,7 +590,7 @@ export async function upsertProjectMappingComment(
   index?: ProjectMappingIndex,
   observed: Mapping = mapping,
 ): Promise<Mapping> {
-  const projectIndex = index || await loadProjectMappingIndex(client, projectId);
+  let projectIndex = index || await loadProjectMappingIndex(client, projectId);
   const stableSeries = mapping.seriesId || mapping.masterEventId;
   const sameTask = (entries: ParsedMappingComment[]) => entries.filter(entry =>
     entry.payload.profile === mapping.profile && entry.payload.projectId === projectId
@@ -625,11 +604,27 @@ export async function upsertProjectMappingComment(
   // Prefer the stable series comment, but reuse an exact same-task comment
   // when a recreated counterpart has a new Calendar ID. This replaces stale
   // machine metadata in place instead of leaving multiple apparent owners.
-  const existing = seriesEntries[0] || taskEntries[0] || findProjectMappingComment(projectIndex, mapping);
+  let existing = seriesEntries[0] || taskEntries[0] || findProjectMappingComment(projectIndex, mapping);
   if (observed.projectCommentId && observed.mappingRevision !== undefined
     && (observed.syncedTitle !== undefined || observed.syncedDescription !== undefined)
     && (!existing || existing.comment.id !== observed.projectCommentId || existing.payload.mappingRevision !== observed.mappingRevision))
     throw new MetadataMigrationDeferred("Observed project mapping revision or identity changed before metadata migration");
+  if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)
+    && (!observed.projectCommentId || observed.mappingRevision === undefined)) {
+    // Recovery may have resolved a new master from an old occurrence-linked
+    // mapping before it had the project-comment revision in memory. Read the
+    // authoritative comment now, then let the guarded writer recheck it again
+    // immediately before updateComment. Never infer the revision from state.
+    projectIndex = buildProjectMappingIndex(await client.listProjectComments(projectId, true));
+    const current = projectIndex.parsed.find(entry => entry.comment.id === existing!.comment.id);
+    if (!current || current.payload.profile !== mapping.profile || current.payload.projectId !== projectId
+      || current.payload.taskId !== mapping.taskId
+      || observed.projectCommentId && observed.projectCommentId !== current.comment.id) {
+      throw new MetadataMigrationDeferred("Legacy project mapping changed before its revision could be observed");
+    }
+    existing = current;
+    observed = mappingFromProjectMappingComment(current);
+  }
   if (existing?.payload.schemaVersion === 2) {
     const desired = parseMappingComment({
       id: existing.comment.id,
@@ -647,11 +642,9 @@ export async function upsertProjectMappingComment(
   const validated = parseMappingComment({ id: existing?.comment.id || "candidate", project_id: projectId, content });
   if (!validated || "error" in validated) throw new Error("Invalid project mapping payload before write");
   let comment: TodoistCommentRecord;
-  if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined) && observed.projectCommentId) {
+  if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)) {
     comment = await updateLegacyMetadataMappingComment(client, mapping, projectId, existing, content,
       { observed: { ...observed, projectId }, initialIndex: projectIndex });
-  } else if (existing && (existing.payload.syncedTitle !== undefined || existing.payload.syncedDescription !== undefined)) {
-    throw new MetadataMigrationDeferred("Legacy metadata rewrite lacks caller-observed revision");
   } else {
     comment = await client.upsertProjectComment(projectId, content, existing?.comment.id);
   }
@@ -727,6 +720,7 @@ function sameTaskMappingEntries(
 export async function deleteMappingComments(client: ProjectCommentClient, mapping: Mapping): Promise<number> {
   const projectId = mapping.projectId;
   if (!projectId) return 0;
+  const stableEventId = mapping.masterEventId || mapping.eventId;
   let deleted = 0;
   // In production discover IDs through a fresh project-only inventory. Do
   // not fetch historical commentId or taskCommentId values by ID.
@@ -739,7 +733,7 @@ export async function deleteMappingComments(client: ProjectCommentClient, mappin
     const parsed = parseMappingComment(candidate);
     if (!parsed || "error" in parsed || parsed.payload.profile !== mapping.profile
       || parsed.payload.projectId !== projectId || parsed.payload.taskId !== mapping.taskId
-      || parsed.payload.eventId !== mapping.eventId) continue;
+      || parsed.payload.eventId !== stableEventId) continue;
     let current: TodoistCommentRecord;
     try { current = await client.getComment(candidate.id); }
     catch (error) { if (Number((error as {status?:number}).status) === 404) continue; throw error; }
@@ -747,7 +741,7 @@ export async function deleteMappingComments(client: ProjectCommentClient, mappin
     if (!verified || "error" in verified || current.project_id !== projectId || current.task_id
       || current.id !== candidate.id || verified.payload.profile !== mapping.profile
       || verified.payload.projectId !== projectId || verified.payload.taskId !== mapping.taskId
-      || verified.payload.eventId !== mapping.eventId) continue;
+      || verified.payload.eventId !== stableEventId) continue;
     await client.deleteComment(current.id);
     deleted++;
   }

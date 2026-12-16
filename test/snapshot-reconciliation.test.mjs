@@ -3,6 +3,7 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
+import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { Todoist, GoogleCalendar } from "../dist/providers.js";
 
 const HOME = profiles.home.todoistProjectId;
@@ -348,6 +349,60 @@ test("establishes a baseline only when existing Todoist and Calendar state alrea
   assert.equal(clients.metrics.calendarUpdates.length, 0);
   assert.equal(clients.metrics.factoryCalls.filter((profile) => profile === "home").length, 1,
     "one fresh Todoist comment cache is shared across this reconciliation snapshot");
+});
+
+test("ordinary snapshot phase reloads a legacy occurrence mapping promoted earlier in the same generation", async () => {
+  const recurringTask = task({ due: { date: "2027-09-02", string: "every year", is_recurring: true } });
+  const master = event({ id: "annual-master", etag: "master-v1", iCalUID: "annual-series",
+    start: { date: "2020-09-02" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId: recurringTask.id, syncTaskId: recurringTask.id,
+      syncProfile: "home", syncCalendarId: profiles.home.calendarId, todoistPhaseBVersion: "1" } } });
+  const occurrence = event({ id: "annual-master_20270902", etag: "occurrence-v1", recurringEventId: master.id,
+    start: { date: "2027-09-02" }, originalStartTime: { date: "2027-09-02" },
+    extendedProperties: { shared: { taskId: recurringTask.id } } });
+  const legacy = { profile: "home", projectId: HOME, calendarId: profiles.home.calendarId,
+    taskId: recurringTask.id, eventId: occurrence.id, projectCommentId: "mapping-comment",
+    mappingRevision: 16, updatedAt: "2026-12-15T23:00:00Z" };
+  const projectComment = { id: legacy.projectCommentId, project_id: HOME,
+    content: serializeMappingComment(legacy, HOME) };
+  let commentWrites = 0;
+  const todoist = {
+    async listTasks() { return [recurringTask]; },
+    async getTask(id) { assert.equal(id, recurringTask.id); return structuredClone(recurringTask); },
+    async listProjectComments(projectId) { assert.equal(projectId, HOME); return [structuredClone(projectComment)]; },
+    async getComment(id) { assert.equal(id, projectComment.id); return structuredClone(projectComment); },
+    async updateComment(id, content) { assert.equal(id, projectComment.id); commentWrites++; projectComment.content = content; return structuredClone(projectComment); },
+    async upsertProjectComment(projectId, content, id) { assert.equal(projectId, HOME); assert.equal(id, projectComment.id); commentWrites++; projectComment.content = content; return structuredClone(projectComment); },
+    async upsertTask() { throw new Error("stale occurrence mapping must not mutate Todoist"); },
+  };
+  const calendar = {
+    async getEvent(id) {
+      if (id === master.id) return structuredClone(master);
+      if (id === occurrence.id) return structuredClone(occurrence);
+      throw Object.assign(new Error("not found"), { status: 404 });
+    },
+    async upsertEvent() { throw new Error("same-generation stale mapping must not update Calendar"); },
+  };
+  const state = new FakeState(legacy);
+  state.mutationAllowed = async () => true;
+  const clients = async () => ({ todoist, calendar });
+  const reconciler = new SnapshotReconciler(state, clients, new FakeStore(legacy), async () => {}, async () => {
+    const promoted = { ...legacy, eventId: master.id, masterEventId: master.id, seriesId: recurringTask.id,
+      mappingRevision: 17, updatedAt: "2026-12-16T08:00:00Z",
+      todoistPhaseBVersion: 1, syncBaseline: providerSyncBaseline(recurringTask, occurrence, master) };
+    projectComment.content = serializeMappingComment(promoted, HOME);
+    commentWrites++;
+    return { total: 1, converged: 0, repaired: 1, unsupported: 0, excluded: 0,
+      blocked: 0, stale: 0, unverified: 0 };
+  });
+  const result = await reconciler.reconcile("home");
+  const finalMapping = JSON.parse(projectComment.content.split("\n")[1]);
+  assert.equal(finalMapping.eventId, master.id);
+  assert.equal(finalMapping.masterEventId, master.id);
+  assert.equal(finalMapping.seriesId, recurringTask.id);
+  assert.equal(finalMapping.mappingRevision, 17, "the promoted revision remains authoritative after ordinary reconciliation");
+  assert.equal(commentWrites, 1, "only the promotion writes the provider comment");
+  assert.equal(result.counts.noop, 1, "the ordinary phase sees the canonical series mapping");
 });
 
 test("a missing baseline repairs an exact live pair using Calendar's documented tie-break", async () => {
@@ -1334,6 +1389,35 @@ test("snapshot reconciliation adopts an untagged recurring master through its cu
   assert.equal(repairs.length, 0);
 });
 
+test("snapshot reconciliation reuses one Calendar inventory for recurrence and unmapped recovery", async () => {
+  const mapped = task({ due: { date: "2099-06-10", string: "every day", is_recurring: true } });
+  const unmapped = task({ id: "unmapped-task", due: { date: "2099-06-11" } });
+  const master = { id: "mapped-master", status: "confirmed", summary: mapped.content,
+    description: mapped.description, start: { date: "2020-01-01" }, recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId: mapped.id } } };
+  const mappedLink = { ...mapping(), taskId: mapped.id, eventId: master.id, seriesId: mapped.id,
+    masterEventId: master.id, calendarId: profiles.home.calendarId };
+  const state = new FakeState(mappedLink);
+  const store = new FakeStore(mappedLink);
+  const clients = fakeClients({ listedTasks: [mapped, unmapped], taskById: new Map([[mapped.id, mapped], [unmapped.id, unmapped]]),
+    calendarEvents: new Map([[master.id, master]]) });
+  const pair = await clients.factory();
+  let inventoryReads = 0;
+  pair.calendar.listDelta = async () => { inventoryReads += 1; return { items: [master] }; };
+  clients.factory = async () => pair;
+  let recurrenceInventory;
+  const reconcileRecurrence = async (_profile, inventory) => {
+    recurrenceInventory = inventory;
+    return { total: 0, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 0 };
+  };
+
+  await makeReconciler({ state, store, clients, reconcileRecurrence }).reconcile("home");
+
+  assert.equal(inventoryReads, 1);
+  assert.equal(recurrenceInventory[0], master);
+  assert.equal(clients.metrics.calendarUpdates.length, 0);
+});
+
 test("snapshot recovery does not adopt an untagged event whose master alias has a comment-only owner", async () => {
   const t = task({ content: "Existing appointment", description: "", due: { date: "2099-01-11" } });
   const e = event({ id: "comment-owned-event", summary: t.content, description: "", start: { date: "2099-01-11" },
@@ -1619,6 +1703,44 @@ test("verified deletion cleanup reports stored identity and transaction conflict
       assert.equal(store.baselines.size, 0);
     }
   }
+});
+
+test("cancelled recurring master cleanup retries exactly and never resurrects its deleted relationship",async()=>{
+  const m={...mapping(),seriesId:"task-1",masterEventId:"event-1",
+    projectCommentId:"recurrence-comment",mappingRevision:4};
+  const projectComment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
+  const state=new FakeState(m);
+  const store=new FakeStore(m,baseline(task(),event()));
+  const calendarEvents=new Map([
+    ["event-1",event({status:"cancelled",etag:"master-v1"})],
+  ]);
+  const clients=fakeClients({listedTasks:[],taskById:new Map(),calendarEvents,projectComment});
+  const cleanups=[];
+  state.purgeDeletedPairWithOutcome=async input=>{
+    cleanups.push(input);
+    assert.deepEqual(input,{profile:"home",taskId:"task-1",eventIds:["event-1","event-1"],
+      seriesIds:["task-1","event-1"],verifiedLegacyRecurrenceEventId:"event-1",
+      verifiedLegacyRecurrenceEventIds:["event-1"]},JSON.stringify(input));
+    return cleanups.length===1
+      ? {ok:false,deletedCount:0,outcome:"transaction_conflict"}
+      : {ok:true,deletedCount:1,outcome:"deleted"};
+  };
+
+  const reconciler=makeReconciler({state,store,clients});
+  const first=await reconciler.reconcile("home");
+  assert.equal(first.counts.blocked,1);
+  assert.deepEqual(clients.metrics.commentDeletes,[]);
+  assert.equal(store.baselines.size,1);
+  assert.equal(state.mapping?.taskId,"task-1");
+  const retried=await reconciler.reconcile("home");
+  assert.equal(retried.counts.deleted_retired,1);
+  assert.equal(cleanups.length,2);
+  assert.deepEqual(clients.metrics.commentDeletes,[m.projectCommentId]);
+  assert.equal(store.baselines.size,0);
+  assert.deepEqual(clients.metrics.todoistUpdates,[]);
+  assert.deepEqual(clients.metrics.todoistDeletes,[]);
+  assert.deepEqual(clients.metrics.calendarUpdates,[]);
+  assert.deepEqual(clients.metrics.calendarDeletes,[]);
 });
 
 test("a completed task without an exact Calendar pair is deferred before deletion cleanup", async () => {
@@ -1941,7 +2063,6 @@ test("active future occurrence alias matching the canonical recurring mapping is
   assert.deepEqual(clients.metrics.calendarUpdates, []);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.commentDeletes, []);
-  assert.ok(state.audits.some(entry => entry.action === "todoist_snapshot_active_occurrence_alias_noop"));
 });
 
 for(const scenario of ["safe","reopened","recurring","young","foreign_claim","calendar_410","calendar_live","state_conflict","changed_comment"]){

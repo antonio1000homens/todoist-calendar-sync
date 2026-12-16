@@ -54,6 +54,23 @@ test("legacy mapping with no baseline uses Calendar and updates Todoist", () => 
   assert.equal(result.todoistChanged, true);
 });
 
+test("missing baseline follows the newer provider edit for the field", () => {
+  const result = calendarOwnedMetadataResolution({},
+    { ...master("Calendar title"), updated: "2026-11-26T10:02:00Z" },
+    { ...task("Todoist title"), updated_at: "2026-11-26T10:01:00Z" });
+  assert.equal(result.summary, "Calendar title");
+  assert.equal(result.todoistChanged, true);
+  assert.equal(result.calendarChanged, false);
+});
+
+test("missing Calendar timestamp does not make a known newer Todoist edit stale", () => {
+  const result = calendarOwnedMetadataResolution({}, master("Old Calendar title"),
+    { ...task("New Todoist title"), updated_at: "2026-11-26T10:01:00Z" });
+  assert.equal(result.summary, "New Todoist title");
+  assert.equal(result.calendarChanged, true);
+  assert.equal(result.todoistChanged, false);
+});
+
 test("later Todoist timestamp wins a same-field concurrent edit", () => {
   const result = calendarOwnedMetadataResolution(original,
     { ...master("Calendar title"), updated: "2026-11-26T10:00:00.000Z" },

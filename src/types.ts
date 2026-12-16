@@ -248,9 +248,9 @@ export interface Mapping {
   originalStart?: string;
   /** Actual scheduled start of the active occurrence after Calendar exceptions have been applied. */
   activeEffectiveStart?: string;
-  /** Marks Calendar-owned recurrence state whose completion progress is safe to use for backward re-anchoring. */
+  /** Legacy read compatibility only; new mappings do not persist completion progress. */
   calendarProgressVersion?: 1;
-  /** Monotonic immutable `originalStart` of the latest logically completed Calendar-owned occurrence. */
+  /** Legacy read compatibility only; new mappings do not persist a completion cursor. */
   completedThroughOriginalStart?: string;
   /** Legacy raw baseline, read for compatibility; never persisted in new project comments. */
   syncedTitle?: string;
@@ -311,9 +311,9 @@ export interface RecurrenceLink {
   activeInstanceId?: string;
   originalStart?: string;
   activeEffectiveStart?: string;
-  /** Marks Calendar-owned recurrence state whose completion progress is safe to use for backward re-anchoring. */
+  /** Legacy read compatibility only; new recurrence links omit completion progress. */
   calendarProgressVersion?: 1;
-  /** Monotonic immutable `originalStart` of the latest logically completed Calendar-owned occurrence. */
+  /** Legacy read compatibility only; new recurrence links omit a completion cursor. */
   completedThroughOriginalStart?: string;
   /** Legacy raw baseline, read for compatibility; never persisted in new project comments. */
   syncedTitle?: string;
