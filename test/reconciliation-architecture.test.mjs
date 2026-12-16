@@ -280,6 +280,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "the reconciliation-only path must run the existing all-profile two-pass acceptance");
   assert.match(e2eWorkflow, /provider_readback_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
     "exact provider correlation readback must be independently dispatchable");
+  assert.match(e2eWorkflow, /provider_readback_profile:[\s\S]*?default: antonio[\s\S]*?options:[\s\S]*?- antonio[\s\S]*?- home[\s\S]*?PROVIDER_READBACK_PROFILE: \$\{\{ inputs\.provider_readback_profile \|\| 'antonio' \}\}/,
+    "read-only Home diagnostics must not broaden the full acceptance profile choice");
   assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
     "readback-only dispatch must not create provider fixtures");
   assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
