@@ -2985,9 +2985,10 @@ export class SnapshotReconciler {
     }
     tasks.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const taskById = new Map(tasks.map((task) => [task.id, task]));
-    const mappings = (await this.providerMappings(profile, clients.todoist)).slice().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
-    const mappedTaskIds = new Set(mappings.map((mapping) => mapping.taskId));
-    const unmappedTasks = tasks.filter((task) => !mappedTaskIds.has(task.id));
+    let mappings = (await this.providerMappings(profile, clients.todoist)).slice()
+      .sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+    let mappedTaskIds = new Set(mappings.map((mapping) => mapping.taskId));
+    let unmappedTasks = tasks.filter((task) => !mappedTaskIds.has(task.id));
     // One bounded Calendar snapshot serves recurrence alias recovery and the
     // ordinary unmapped-candidate pass below. Do not fetch a second complete
     // history inventory later in the same reconciliation.
@@ -2998,6 +2999,15 @@ export class SnapshotReconciler {
     const recurrence = continuation?.recurrence
       ?? (await this.reconcileExistingRecurrence(profile, calendarInventory))
       ?? { total: 1, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 1 };
+    if (!continuation?.recurrence) {
+      // The recurrence pass may promote legacy occurrence-only comments or
+      // otherwise change a provider mapping. Never feed its earlier inventory
+      // snapshot into ordinary reconciliation in the same generation.
+      mappings = (await this.providerMappings(profile, clients.todoist)).slice()
+        .sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+      mappedTaskIds = new Set(mappings.map(mapping => mapping.taskId));
+      unmappedTasks = tasks.filter(task => !mappedTaskIds.has(task.id));
+    }
     await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
     const counts = emptyCounts();
     if (!continuation?.recurrence && recurrence) {

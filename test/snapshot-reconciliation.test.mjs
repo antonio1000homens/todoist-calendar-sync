@@ -3,6 +3,7 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { serializeMappingComment } from "../dist/mapping-comments.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
+import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { Todoist, GoogleCalendar } from "../dist/providers.js";
 
 const HOME = profiles.home.todoistProjectId;
@@ -348,6 +349,60 @@ test("establishes a baseline only when existing Todoist and Calendar state alrea
   assert.equal(clients.metrics.calendarUpdates.length, 0);
   assert.equal(clients.metrics.factoryCalls.filter((profile) => profile === "home").length, 1,
     "one fresh Todoist comment cache is shared across this reconciliation snapshot");
+});
+
+test("ordinary snapshot phase reloads a legacy occurrence mapping promoted earlier in the same generation", async () => {
+  const recurringTask = task({ due: { date: "2027-09-02", string: "every year", is_recurring: true } });
+  const master = event({ id: "annual-master", etag: "master-v1", iCalUID: "annual-series",
+    start: { date: "2020-09-02" }, recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId: recurringTask.id, syncTaskId: recurringTask.id,
+      syncProfile: "home", syncCalendarId: profiles.home.calendarId, todoistPhaseBVersion: "1" } } });
+  const occurrence = event({ id: "annual-master_20270902", etag: "occurrence-v1", recurringEventId: master.id,
+    start: { date: "2027-09-02" }, originalStartTime: { date: "2027-09-02" },
+    extendedProperties: { shared: { taskId: recurringTask.id } } });
+  const legacy = { profile: "home", projectId: HOME, calendarId: profiles.home.calendarId,
+    taskId: recurringTask.id, eventId: occurrence.id, projectCommentId: "mapping-comment",
+    mappingRevision: 16, updatedAt: "2026-12-15T23:00:00Z" };
+  const projectComment = { id: legacy.projectCommentId, project_id: HOME,
+    content: serializeMappingComment(legacy, HOME) };
+  let commentWrites = 0;
+  const todoist = {
+    async listTasks() { return [recurringTask]; },
+    async getTask(id) { assert.equal(id, recurringTask.id); return structuredClone(recurringTask); },
+    async listProjectComments(projectId) { assert.equal(projectId, HOME); return [structuredClone(projectComment)]; },
+    async getComment(id) { assert.equal(id, projectComment.id); return structuredClone(projectComment); },
+    async updateComment(id, content) { assert.equal(id, projectComment.id); commentWrites++; projectComment.content = content; return structuredClone(projectComment); },
+    async upsertProjectComment(projectId, content, id) { assert.equal(projectId, HOME); assert.equal(id, projectComment.id); commentWrites++; projectComment.content = content; return structuredClone(projectComment); },
+    async upsertTask() { throw new Error("stale occurrence mapping must not mutate Todoist"); },
+  };
+  const calendar = {
+    async getEvent(id) {
+      if (id === master.id) return structuredClone(master);
+      if (id === occurrence.id) return structuredClone(occurrence);
+      throw Object.assign(new Error("not found"), { status: 404 });
+    },
+    async upsertEvent() { throw new Error("same-generation stale mapping must not update Calendar"); },
+  };
+  const state = new FakeState(legacy);
+  state.mutationAllowed = async () => true;
+  const clients = async () => ({ todoist, calendar });
+  const reconciler = new SnapshotReconciler(state, clients, new FakeStore(legacy), async () => {}, async () => {
+    const promoted = { ...legacy, eventId: master.id, masterEventId: master.id, seriesId: recurringTask.id,
+      mappingRevision: 17, updatedAt: "2026-12-16T08:00:00Z",
+      todoistPhaseBVersion: 1, syncBaseline: providerSyncBaseline(recurringTask, occurrence, master) };
+    projectComment.content = serializeMappingComment(promoted, HOME);
+    commentWrites++;
+    return { total: 1, converged: 0, repaired: 1, unsupported: 0, excluded: 0,
+      blocked: 0, stale: 0, unverified: 0 };
+  });
+  const result = await reconciler.reconcile("home");
+  const finalMapping = JSON.parse(projectComment.content.split("\n")[1]);
+  assert.equal(finalMapping.eventId, master.id);
+  assert.equal(finalMapping.masterEventId, master.id);
+  assert.equal(finalMapping.seriesId, recurringTask.id);
+  assert.equal(finalMapping.mappingRevision, 17, "the promoted revision remains authoritative after ordinary reconciliation");
+  assert.equal(commentWrites, 1, "only the promotion writes the provider comment");
+  assert.equal(result.counts.noop, 1, "the ordinary phase sees the canonical series mapping");
 });
 
 test("a missing baseline repairs an exact live pair using Calendar's documented tie-break", async () => {
