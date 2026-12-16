@@ -2668,6 +2668,7 @@ export class Synchronizer {
     // then promote the existing comment under revision/ETag guards. Keep the
     // active occurrence transient; the durable comment stores only the series.
     const promotedLegacyTaskIds = new Set<string>();
+    const reconciledLegacyOneOffMasterIds = new Set<string>();
     const markLegacyOccurrenceUnverified = async (taskId: string, eventId: string, reason: string,
       mismatchCategories: string[] = []) => {
       await this.state.audit(profile, "calendar_recurrence_legacy_occurrence_identity_unverified", {
@@ -2841,6 +2842,7 @@ export class Synchronizer {
               } catch (error) {
                 throw new ReconciliationItemError(error, { stage: "recurrence", taskId: task.id, eventId: master.id });
               }
+              reconciledLegacyOneOffMasterIds.add(master.id);
               continue;
             }
           }
@@ -2989,6 +2991,7 @@ export class Synchronizer {
       }
     }
     for (const masterEventId of masterIds) {
+      if (reconciledLegacyOneOffMasterIds.has(masterEventId)) continue;
       let master: CalendarEvent;
       try { master = await calendar.getEvent(masterEventId); }
       catch (error) {
