@@ -9,7 +9,9 @@ import { parseMappingComment, mappingFromProjectMappingComment, serializeMapping
 const profile = "home";
 const { calendarId, todoistProjectId: projectId } = profiles[profile];
 const taskId = "school-swim-task", oldId = "old-weekly-master", masterId = oldId + "_R20261229";
-const activeId = masterId + "_20261229";
+// Production Home readback: the historical rule ends Mon 28 Dec, the
+// successor begins Tue 29 Dec, and the currently due occurrence is Tue 5 Jan.
+const activeId = masterId + "_20270105";
 function fixture() {
   const old = { id: oldId, status: "confirmed", etag: "old-1", summary: "School swimming", description: "",
     start: {date:"2026-12-01"}, end:{date:"2026-12-02"},
@@ -19,15 +21,19 @@ function fixture() {
     start:{date:"2026-12-29"},end:{date:"2026-12-30"},
     recurrence:["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"],description:"Weekly school swimming lesson" };
   const active = {id:activeId,etag:"active-1",status:"confirmed",recurringEventId:masterId,
-    summary:master.summary,description:master.description,originalStartTime:{date:"2026-12-29"},
-    start:{date:"2026-12-29"},end:{date:"2026-12-30"}};
+    summary:master.summary,description:master.description,originalStartTime:{date:"2027-01-05"},
+    start:{date:"2027-01-05"},end:{date:"2027-01-06"}};
+  const oldHistory = {id:oldId+"_20261222",etag:"old-history-1",status:"confirmed",recurringEventId:oldId,
+    summary:old.summary,description:old.description,originalStartTime:{date:"2026-12-22"},
+    start:{date:"2026-12-22"},end:{date:"2026-12-23"}};
   const stale = {profile,calendarId,projectId,taskId,eventId:oldId,masterEventId:oldId,seriesId:taskId,
     originalStart:"2026-12-08",activeEffectiveStart:"2026-12-08",syncedTitle:old.summary,syncedDue:"2026-12-08",
     mappingRevision:21,projectCommentId:"mapping-comment",updatedAt:"2026-11-26T09:09:07.553Z"};
   const f = {events:new Map([[oldId,old],[masterId,master],[activeId,active]]),
-    task:{id:taskId,project_id:projectId,content:old.summary,description:"",due:{date:"2026-12-29",is_recurring:true,string:"every Tue"}},
+    task:{id:taskId,project_id:projectId,content:old.summary,description:"",due:{date:"2027-01-05",is_recurring:true,string:"every Tue"}},
     comments:[{id:stale.projectCommentId,project_id:projectId,content:serializeMappingComment(stale,projectId)}],
-    writes:[],audits:[],exceptions:[],future:[],extraAliases:[],failAt:undefined,blocked:false,activeId};
+    writes:[],audits:[],exceptions:[],future:[oldHistory],extraAliases:[],failAt:undefined,blocked:false,activeId,
+    oldHistory};
   const state={async mutationAllowed(){return true},async syncBlocked(){return f.blocked},
     async getSyncToken(){return "previous-token"},async putSyncToken(){},
     async getCompletedCalendarProjectionByEvent(){return undefined},async recordMutation(){},
@@ -84,8 +90,9 @@ function fixture() {
   f.sync=sync;
   return f;
 }
-test("verified bounded Google continuation repairs the same mapping without changing Calendar bounds or Todoist due",async()=>{
+test("verified adjacent historical and successor series rebind the same task and preserve the Jan 5 due",async()=>{
   const f=fixture(),old=structuredClone(f.events.get(oldId)),due=structuredClone(f.task.due);
+  const oldHistory=structuredClone(f.oldHistory);
   assert.equal(await f.run(),true);
   assert.deepEqual(f.writes,[masterId,oldId,"task","comment"]);
   assert.equal(f.task.id,taskId);
@@ -97,6 +104,10 @@ test("verified bounded Google continuation repairs the same mapping without chan
   assert.deepEqual(f.events.get(oldId).recurrence,old.recurrence);
   assert.deepEqual(f.events.get(oldId).start,old.start);
   assert.deepEqual(f.events.get(oldId).end,old.end);
+  assert.deepEqual(f.future,[oldHistory],"the verified Dec 22 historical occurrence remains intact");
+  assert.equal(f.events.get(oldId).recurrence[0].match(/UNTIL=(\d{8})/)?.[1],"20261228");
+  assert.equal(f.events.get(masterId).start.date,"2026-12-29");
+  assert.equal(f.events.get(masterId).recurrence[0].match(/UNTIL=(\d{8})/)?.[1],"20270319");
   assert.equal(f.events.get(masterId).extendedProperties.shared.syncHistoryMasterId,oldId);
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.mapped().masterEventId,masterId,JSON.stringify(f.audits));
@@ -112,7 +123,7 @@ test("normal incremental Calendar processing uses the bounded continuation guard
     headers:{},body:"{}"});
   assert.equal(f.mapped().masterEventId,masterId,JSON.stringify(f.audits));
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
-  assert.equal(f.task.due.date,"2026-12-29");
+  assert.equal(f.task.due.date,"2027-01-05");
 });
 test("scheduled reconciliation finds and guards a bounded continuation linked to the mapped task",async()=>{
   const f=fixture();
@@ -120,7 +131,7 @@ test("scheduled reconciliation finds and guards a bounded continuation linked to
   assert.equal(summary.repaired,1);
   assert.equal(f.mapped().masterEventId,masterId);
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
-  assert.equal(f.task.due.date,"2026-12-29");
+  assert.equal(f.task.due.date,"2027-01-05");
 });
 test("bounded future successor does not rebind before Todoist naturally reaches its first occurrence",async()=>{
   const f=fixture();
