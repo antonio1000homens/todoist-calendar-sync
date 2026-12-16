@@ -25,16 +25,22 @@ function fixture() {
     recurrence:["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"],description:"Weekly school swimming lesson",
     extendedProperties:{shared:{taskId,syncTaskId:taskId,syncSchemaVersion:"2",syncProfile:profile,
       syncCalendarId:calendarId,syncEventId:oldId,syncMasterEventId:oldId,syncSeriesId:oldId+"@calendar.example.test",humanKey:"preserve"}} };
-  const active = {id:activeId,etag:"active-1",status:"confirmed",recurringEventId:masterId,
-    summary:master.summary,description:master.description,originalStartTime:{date:"2027-01-05"},
-    start:{date:"2027-01-05"},end:{date:"2027-01-06"}};
+  const successorOccurrences = Array.from({length:12},(_,index)=>{
+    const date=new Date(Date.UTC(2026,11,29+index*7)).toISOString().slice(0,10);
+    const id=masterId+"_"+date.replace(/-/g,"");
+    return {id,etag:id===activeId?"active-1":`successor-${index}`,status:"confirmed",recurringEventId:masterId,
+      summary:master.summary,description:master.description,originalStartTime:{date},start:{date},
+      end:{date:new Date(Date.parse(date+"T00:00:00Z")+86_400_000).toISOString().slice(0,10)}};
+  });
+  const active = successorOccurrences.find(event=>event.id===activeId);
+  assert.ok(active);
   const oldHistory = {id:oldId+"_20261222",etag:"old-history-1",status:"confirmed",recurringEventId:oldId,
     summary:old.summary,description:old.description,originalStartTime:{date:"2026-12-22"},
     start:{date:"2026-12-22"},end:{date:"2026-12-23"}};
   const stale = {profile,calendarId,projectId,taskId,eventId:oldId,masterEventId:oldId,seriesId:oldId+"@calendar.example.test",
     originalStart:"2026-12-08",activeEffectiveStart:"2026-12-08",syncedTitle:old.summary,syncedDue:"2026-12-08",
     mappingRevision:21,projectCommentId:"mapping-comment",updatedAt:"2026-11-26T09:09:07.553Z"};
-  const f = {events:new Map([[oldId,old],[masterId,master],[activeId,active]]),
+  const f = {events:new Map([[oldId,old],[masterId,master],...successorOccurrences.map(event=>[event.id,event])]),
     task:{id:taskId,project_id:projectId,content:old.summary,description:"",due:{date:"2027-01-05",is_recurring:true,string:"every Tue"}},
     comments:[{id:stale.projectCommentId,project_id:projectId,content:serializeMappingComment(stale,projectId)}],
     writes:[],audits:[],exceptions:[],future:[oldHistory],extraAliases:[],failAt:undefined,blocked:false,activeId,
@@ -47,8 +53,8 @@ function fixture() {
     async getEvent(id){return structuredClone(f.events.get(id))},
     async listDelta(){return {items:[structuredClone(f.events.get(masterId))],nextSyncToken:"next-token"}},
     async listLinkedEventsByTodoistTaskId(){return [...f.events.values()].filter(e=>e.extendedProperties?.shared?.taskId===taskId).concat(f.extraAliases).map(e=>structuredClone(e))},
-    async listInstancesInWindow(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
-    async listInstances(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
+    async listInstancesInWindow(id){return structuredClone(id===oldId?f.future:successorOccurrences.map(event=>f.events.get(event.id)))},
+    async listInstances(id){return structuredClone(id===oldId?f.future:successorOccurrences.map(event=>f.events.get(event.id)))},
     async listExplicitSeriesExceptions(id){return structuredClone(id===oldId?f.exceptions:[])},
     async getTimeZone(){return "Europe/London"},
     async updateSharedEventPropertiesIfUnchanged(id,etag,changes){
@@ -136,13 +142,13 @@ test("normal incremental Calendar processing uses the bounded continuation guard
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.task.due.date,"2027-01-05");
 });
-test("finite successor reaches guarded split repair before the generic cadence mismatch guard",async()=>{
+test("finite successor repairs the unique occurrence matching Todoist due before the cadence guard",async()=>{
   const f=fixture(),repairs=[];
   const repair=f.sync.repairStaleWeeklySplit.bind(f.sync);
-  f.sync.repairStaleWeeklySplit=async(...args)=>{repairs.push(args[2]?.id);return repair(...args);};
+  f.sync.repairStaleWeeklySplit=async(...args)=>{repairs.push(args[3]?.id);return repair(...args);};
   const outcome=await f.sync.applyCalendarSeries(f.delivery,structuredClone(f.events.get(masterId)),f.todoist);
   assert.equal(outcome,"repaired",JSON.stringify(f.audits));
-  assert.deepEqual(repairs,[masterId]);
+  assert.deepEqual(repairs,[activeId]);
   assert.equal(f.mapped().masterEventId,masterId);
   assert.deepEqual(f.task.due,{date:"2027-01-05",is_recurring:true,string:"every Tue"});
   assert.deepEqual(f.writes,[masterId,oldId,"task","comment"]);

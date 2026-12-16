@@ -4407,29 +4407,37 @@ export class Synchronizer {
     const successorUntil = successorRule?.until
       ? date(`${successorRule.until.slice(0, 4)}-${successorRule.until.slice(4, 6)}-${successorRule.until.slice(6, 8)}`)
       : undefined;
-    if (old.id !== oldId || current.id !== master.id || occurrence.id !== active.id
-      || ![task.id, old.iCalUID || old.id].includes(stale.seriesId || "")
-      || old.status !== "confirmed" || current.status !== "confirmed" || occurrence.status !== "confirmed"
-      || old.recurringEventId || current.recurringEventId || occurrence.recurringEventId !== current.id
-      || !old.etag || !current.etag || !occurrence.etag || current.etag !== master.etag
-      || !historicalRule || !successorRule || historicalRule.weekday !== successorRule.weekday
-      || start === undefined || oldStart === undefined || original === undefined || effective === undefined
-      || old.start?.dateTime || old.end?.dateTime || current.start?.dateTime || current.end?.dateTime
-      || occurrence.start?.dateTime || occurrence.end?.dateTime || occurrence.originalStartTime?.dateTime
-      || date(old.end?.date) !== oldStart + day || date(current.end?.date) !== start + day
-      || date(occurrence.end?.date) !== effective + day || original !== effective || original < start
-      || oldStart > start - 7 * day || (start - oldStart) % (7 * day) !== 0
-      || (original - start) % (7 * day) !== 0
-      || ["SU","MO","TU","WE","TH","FR","SA"][new Date(start).getUTCDay()] !== successorRule.weekday
-      || historicalRule.until !== new Date(start - day).toISOString().slice(0, 10).replace(/-/g, "")
-      || successorUntil === undefined || successorUntil < start || original > successorUntil
-      || liveTask.id !== task.id || liveTask.project_id !== projectId || liveTask.is_completed
-      || liveTask.is_deleted || liveTask.completed_at || !liveTask.due?.is_recurring
-      || !sameCalendarDeltaTaskEvidence(task, liveTask)
-      || !matchesCalendarOwnedRecurringTask(liveTask, occurrence, recurrence, timeZone)
-      || normalizedText(current.summary) !== normalizedText(occurrence.summary)
-      || normalizedDescription(current.description) !== normalizedDescription(occurrence.description))
-      return decline("split_schedule_or_provider_version_unverified");
+    if (start === undefined || oldStart === undefined || original === undefined || effective === undefined)
+      return decline("split_schedule_or_provider_version_unverified:date_missing");
+    const scheduleFailures = [
+      old.id !== oldId || current.id !== master.id || occurrence.id !== active.id ? "event_identity" : undefined,
+      ![task.id, old.iCalUID || old.id].includes(stale.seriesId || "") ? "series_identity" : undefined,
+      old.status !== "confirmed" || current.status !== "confirmed" || occurrence.status !== "confirmed"
+        || old.recurringEventId || current.recurringEventId || occurrence.recurringEventId !== current.id ? "event_status" : undefined,
+      !old.etag || !current.etag || !occurrence.etag || current.etag !== master.etag ? "event_version" : undefined,
+      !historicalRule || !successorRule || historicalRule.weekday !== successorRule.weekday ? "weekly_rule" : undefined,
+      old.start?.dateTime || old.end?.dateTime || current.start?.dateTime || current.end?.dateTime
+        || occurrence.start?.dateTime || occurrence.end?.dateTime || occurrence.originalStartTime?.dateTime
+        || date(old.end?.date) !== oldStart + day || date(current.end?.date) !== start + day
+        || date(occurrence.end?.date) !== effective + day ? "all_day_schedule" : undefined,
+      original !== effective || original < start || oldStart > start - 7 * day || (start - oldStart) % (7 * day) !== 0
+        || (original - start) % (7 * day) !== 0 ? "occurrence_alignment" : undefined,
+      start === undefined || ["SU","MO","TU","WE","TH","FR","SA"][new Date(start).getUTCDay()] !== successorRule?.weekday
+        ? "successor_weekday" : undefined,
+      start === undefined || oldStart === undefined || !historicalRule
+        || historicalRule.until !== new Date(start - day).toISOString().slice(0, 10).replace(/-/g, "")
+        ? "history_boundary" : undefined,
+      successorUntil === undefined || start === undefined || successorUntil < start || original === undefined || original > successorUntil
+        ? "successor_boundary" : undefined,
+      liveTask.id !== task.id || liveTask.project_id !== projectId || liveTask.is_completed || liveTask.is_deleted
+        || liveTask.completed_at || !liveTask.due?.is_recurring || !sameCalendarDeltaTaskEvidence(task, liveTask)
+        ? "todoist_state" : undefined,
+      !matchesCalendarOwnedRecurringTask(liveTask, occurrence, recurrence, timeZone) ? "todoist_recurrence" : undefined,
+      normalizedText(current.summary) !== normalizedText(occurrence.summary)
+        || normalizedDescription(current.description) !== normalizedDescription(occurrence.description)
+        ? "occurrence_metadata" : undefined,
+    ].filter((reason): reason is string => Boolean(reason));
+    if (scheduleFailures.length) return decline(`split_schedule_or_provider_version_unverified:${scheduleFailures.join(",")}`);
     const oldShared = old.extendedProperties?.shared || {};
     const shared = current.extendedProperties?.shared || {};
     const instanceShared = occurrence.extendedProperties?.shared || {};
@@ -4753,7 +4761,7 @@ export class Synchronizer {
     // cadence evidence. Keep the original bounded master for lineage, ETag,
     // history, and UNTIL checks; never pass this unbounded clone to projection
     // or recurrence-equivalence decisions elsewhere in reconciliation.
-    const splitCadenceMaster = !calendarRecurrence && calendarTimeZone
+    const splitCadenceMaster = calendarTimeZone
       ? boundedWeeklyCadenceMaster(master) : undefined;
     const splitCadenceRecurrence = splitCadenceMaster && calendarTimeZone
       ? await verifiedCalendarOwnedRecurrence(splitCadenceMaster, instances, calendarTimeZone,
@@ -5030,8 +5038,19 @@ export class Synchronizer {
     if (!existing && task?.due?.is_recurring && calendarRecurrence) {
       const stale = await this.providerMappingByTask(delivery.profile, task.id, todoist);
       if (stale?.masterEventId && stale.masterEventId !== master.id) {
-        if (await this.repairStaleWeeklySplit(delivery, stale, master, active, task,
-          calendarRecurrence, calendarTimeZone, calendar, todoist)) return "repaired";
+        // The generic selector starts at the successor's first Calendar
+        // occurrence. A stale predecessor mapping cannot identify the
+        // outstanding successor occurrence, so use only the unique confirmed
+        // occurrence matching Todoist's exact current due for repair proof.
+        const dueOccurrences = instances.filter(instance => instance.status === "confirmed"
+          && instance.recurringEventId === master.id && startsMatch(instance, task!));
+        const repairRecurrence = splitCadenceRecurrence || calendarRecurrence;
+        if (dueOccurrences.length === 1 && repairRecurrence) {
+          const dueOccurrence = await calendar.getEvent(dueOccurrences[0].id);
+          if (dueOccurrence.etag === dueOccurrences[0].etag
+            && await this.repairStaleWeeklySplit(delivery, stale, master, dueOccurrence, task,
+              repairRecurrence, calendarTimeZone, calendar, todoist)) return "repaired";
+        }
         await this.state.audit(delivery.profile, "calendar_snapshot_recurring_identity_conflict", {
           seriesId, masterEventId: master.id, eventId: active.id, candidateTaskIds: [task.id],
           reason: "durable_mapping_missing_or_changed",
