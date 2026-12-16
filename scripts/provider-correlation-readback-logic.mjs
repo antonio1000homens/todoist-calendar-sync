@@ -7,6 +7,7 @@ export function summarizeProviderCorrelation({
     && entry.payload.projectId === projectId && entry.payload.taskId === task?.id);
   const mapping = candidates.length === 1 ? candidates[0].payload : undefined;
   const shared = master?.extendedProperties?.shared || {};
+  const activeShared = activeOccurrence?.extendedProperties?.shared || {};
   const seriesMatches = Boolean(mapping && (mapping.seriesId === task?.id
     || mapping.seriesId === (master?.iCalUID || master?.id)));
   const mappingProfileMatches = mapping?.profile === profile;
@@ -71,6 +72,14 @@ export function summarizeProviderCorrelation({
       masterEventId: shared.syncMasterEventId || null,
       seriesId: shared.syncSeriesId || null,
     },
+    splitLineageEvidence: {
+      historyOnly: shared.syncHistoryOnly || null,
+      historyTaskId: shared.syncHistoryTaskId || null,
+      historySuccessorId: shared.syncHistorySuccessorId || null,
+      historyCutoff: shared.syncHistoryCutoff || null,
+      historyMasterId: shared.syncHistoryMasterId || null,
+      splitVersion: shared.syncSplitVersion || null,
+    },
     projectMapping: mapping ? {
       profile: mapping.profile || null,
       projectId: mapping.projectId || null,
@@ -93,6 +102,13 @@ export function summarizeProviderCorrelation({
       recurringEventId: activeOccurrence.recurringEventId || null,
       originalStart: originalStart || null,
       start: occurrenceStart || null,
+      sharedCorrelation: {
+        schemaVersion: activeShared.syncSchemaVersion || null,
+        profile: activeShared.syncProfile || null,
+        calendarId: activeShared.syncCalendarId || null,
+        taskId: activeShared.taskId || null,
+        syncTaskId: activeShared.syncTaskId || null,
+      },
     } : null,
     taskFound: Boolean(task),
     taskInConfiguredProject: task?.project_id === projectId,
