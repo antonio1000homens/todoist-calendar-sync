@@ -85,6 +85,8 @@ jobs:
       AWS_ROLE_TO_ASSUME: ${{ vars.AWS_ROLE_TO_ASSUME }}
       STACK_NAME: ${{ vars.STACK_NAME }}
       SSM_PREFIX: ${{ vars.SSM_PREFIX }}
+      RESOURCE_NAME_PREFIX: ${{ vars.RESOURCE_NAME_PREFIX }}
+      RECONCILER_LOG_GROUP: /aws/lambda/${{ vars.RESOURCE_NAME_PREFIX }}-reconciler-production
       SYNC_PROFILE_CONFIG_JSON: ${{ vars.SYNC_PROFILE_CONFIG_JSON }}
       E2E_RESULT_FILE: e2e-result.json
       RECONCILIATION_RESULT_FILE: reconciliation-acceptance-result.json
@@ -95,7 +97,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in AWS_REGION AWS_ROLE_TO_ASSUME STACK_NAME SSM_PREFIX SYNC_PROFILE_CONFIG_JSON; do
+          for name in AWS_REGION AWS_ROLE_TO_ASSUME STACK_NAME SSM_PREFIX RESOURCE_NAME_PREFIX SYNC_PROFILE_CONFIG_JSON; do
             if [ -z "${!name:-}" ]; then
               echo "Missing production environment variable: $name" >&2
               exit 1

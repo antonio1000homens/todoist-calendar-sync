@@ -133,3 +133,21 @@ export function summarizeProviderCorrelation({
     activeOccurrenceStartMatchesTodoistDue: Boolean(occurrenceStart && taskDue && occurrenceStart === taskDue),
   };
 }
+
+export function summarizeSplitRepairLogEvents(events, profile, taskId) {
+  const selected = [];
+  for (const event of events) {
+    let record;
+    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    if (record.event !== "calendar_split_mapping_repair_blocked" || record.profile !== profile
+      || record.taskId !== taskId) continue;
+    selected.push({
+      timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
+      reason: typeof record.reason === "string" ? record.reason : null,
+      oldMasterEventId: typeof record.oldMasterEventId === "string" ? record.oldMasterEventId : null,
+      masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
+      eventId: typeof record.eventId === "string" ? record.eventId : null,
+    });
+  }
+  return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-10);
+}
