@@ -666,6 +666,57 @@ test("Calendar-owned four-week rule accepts a moved historical occurrence and st
   assert.equal(clients.projectComments[0].content, commentBeforeReplay);
 });
 
+test("ordinary reconciliation normalizes a verified legacy occurrence-linked series mapping", async () => {
+  const taskId = "legacy-occurrence-linked-task";
+  const active = { id: "legacy-active-occurrence", status: "confirmed", recurringEventId: MASTER,
+    iCalUID: SERIES, etag: "legacy-occurrence-v1",
+    originalStartTime: { dateTime: "2026-12-31T10:00:00+00:00" },
+    start: { dateTime: "2027-01-08T10:00:00+00:00", timeZone: "Europe/London" },
+    end: { dateTime: "2027-01-08T11:00:00+00:00", timeZone: "Europe/London" },
+    summary: "Legacy recurring item", description: "" };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "legacy-master-v1",
+    updated: "2026-12-15T17:00:00Z", summary: active.summary, description: "",
+    start: { dateTime: "2026-12-03T10:00:00+00:00", timeZone: "Europe/London" },
+    end: { dateTime: "2026-12-03T11:00:00+00:00", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=4;BYDAY=TH"],
+    extendedProperties: { shared: { taskId, syncSeriesId: SERIES, syncMasterEventId: MASTER,
+      syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId, syncTaskId: taskId,
+      syncEventId: MASTER, syncSchemaVersion: "2" } } };
+  const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId,
+    content: active.summary, description: "", updated_at: "2026-12-15T17:01:00Z",
+    due: { datetime: "2027-01-08T10:00:00+00:00", timezone: "Europe/London",
+      string: "every 4 weeks at 10am", is_recurring: true } };
+  const link = { ...linkFor(active, taskId), eventId: MASTER, seriesId: SERIES,
+    syncedTitle: task.content, syncedDescription: "", syncedDue: task.due.datetime,
+    activeInstanceId: active.id, originalStart: active.originalStartTime.dateTime,
+    activeEffectiveStart: active.start.dateTime };
+  link.syncBaseline = providerSyncBaseline(task, active, master);
+  const state = new FakeState(link);
+  const tasks = new Map([[taskId, structuredClone(task)]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  const payload = JSON.parse(clients.projectComments[0].content.split("\n")[1]);
+  payload.eventId = active.id;
+  payload.activeInstanceId = active.id;
+  payload.originalStart = active.originalStartTime.dateTime;
+  payload.activeEffectiveStart = active.start.dateTime;
+  clients.projectComments[0].content = `${clients.projectComments[0].content.split("\n")[0]}\n${JSON.stringify(payload)}`;
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  assert.equal(await sync.verifyTodoistSeriesPair(PROFILE, taskId, MASTER, clients.calendar, clients.todoist), "repaired");
+  const stored = mappingFromProjectMappingComment(parseMappingComment(clients.projectComments[0]));
+  assert.equal(stored.eventId, MASTER);
+  assert.equal(stored.masterEventId, MASTER);
+  assert.equal(stored.seriesId, SERIES);
+  assert.equal(stored.activeInstanceId, undefined);
+  assert.equal(stored.originalStart, undefined);
+  assert.equal(stored.activeEffectiveStart, undefined);
+  assert.equal(clients.calendarCorrelationWrites.length, 0, "already-correct shared correlation is not rewritten");
+  const cleanMapping = await sync.providerMappingByTask(PROFILE, taskId, clients.todoist, false);
+  assert.equal(await sync.verifyTodoistSeriesPair(PROFILE, taskId, MASTER, clients.calendar, clients.todoist, {
+    taskUpdatedAt: task.updated_at, masterUpdated: master.updated, mapping: cleanMapping,
+  }), "converged");
+});
+
 test("ordinary reconciliation adds a verified finite weekly end boundary in place", async () => {
   const taskId = "finite-weekly-unbounded-native-task";
   const makeInstance = date => ({ id: `finite-weekly-${date}`, status: "confirmed", recurringEventId: MASTER,
