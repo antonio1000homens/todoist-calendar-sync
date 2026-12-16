@@ -153,9 +153,12 @@ export function summarizeProviderCorrelation({
   };
 }
 
-export function summarizeAuditLogEvents(events, profile, taskId) {
+export function summarizeAuditLogEvents(events, profile, taskId, masterEventId) {
   const allowed = new Set([
     "calendar_recurrence_legacy_occurrence_identity_unverified",
+    "calendar_recurrence_reconciliation_unverified",
+    "calendar_recurrence_recovery_stale_master",
+    "calendar_recurrence_provider_correlation_stale",
     "todoist_snapshot_reconcile_historical_occurrence_retirement_deferred",
     "todoist_snapshot_reconcile_completed_retirement_deferred",
     "todoist_snapshot_reconcile_completion_evidence_deferred",
@@ -165,7 +168,8 @@ export function summarizeAuditLogEvents(events, profile, taskId) {
   for (const event of events) {
     let record;
     try { record = JSON.parse(event.message || ""); } catch { continue; }
-    if (!allowed.has(record.event) || record.profile !== profile || record.taskId !== taskId) continue;
+    if (!allowed.has(record.event) || record.profile !== profile
+      || record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
     selected.push({
       timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
       event: record.event,

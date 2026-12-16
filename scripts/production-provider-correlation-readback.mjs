@@ -56,7 +56,7 @@ async function readAuditDiagnostics() {
       if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
       nextToken = result.nextToken;
     }
-    return { status: "readback_completed", events: summarizeAuditLogEvents(events, profile, taskId),
+    return { status: "readback_completed", events: summarizeAuditLogEvents(events, profile, taskId, masterEventId),
       truncated: Boolean(nextToken) };
   } catch {
     return { status: "read_unavailable", events: [] };
