@@ -50,6 +50,7 @@ function fixture() {
     async listInstancesInWindow(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
     async listInstances(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
     async listExplicitSeriesExceptions(id){return structuredClone(id===oldId?f.exceptions:[])},
+    async getTimeZone(){return "Europe/London"},
     async updateSharedEventPropertiesIfUnchanged(id,etag,changes){
       const e=f.events.get(id);assert.equal(e.etag,etag);
       if(f.failAt===id)throw new Error("simulated provider failure");
@@ -61,6 +62,7 @@ function fixture() {
   };
   const todoist={
     async getTask(){return structuredClone(f.task)},
+    async getTimeZone(){return "Europe/London"},
     async listTasks(){return [structuredClone(f.task)]},
     async listProjectComments(){return structuredClone(f.comments)},
     async updateTaskMetadata(id,metadata){assert.equal(id,taskId);f.task={...f.task,...metadata};f.writes.push("task");return structuredClone(f.task)},
@@ -139,7 +141,7 @@ test("scheduled reconciliation finds and guards a bounded continuation linked to
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.task.due.date,"2027-01-05");
 });
-test("snapshot reconciliation repairs a split before verifying the stale predecessor mapping",async()=>{
+test("scheduled reconciliation repairs a split before verifying the stale predecessor mapping",async()=>{
   const f=fixture(), verified=[], repairs=[];
   const repair=f.sync.repairStaleWeeklySplit.bind(f.sync);
   f.sync.repairStaleWeeklySplit=async(...args)=>{repairs.push(args[2]?.id);return repair(...args);};
@@ -147,7 +149,7 @@ test("snapshot reconciliation repairs a split before verifying the stale predece
     verified.push({id,masterId});
     return "unsupported";
   };
-  const summary=await f.sync.reconcile(profile,[structuredClone(f.events.get(oldId)),structuredClone(f.events.get(masterId))]);
+  const summary=await f.sync.reconcile(profile);
   assert.equal(summary.repaired,1,JSON.stringify(f.audits));
   assert.deepEqual(repairs,[masterId]);
   assert.equal(summary.unverified,0,JSON.stringify(f.audits));

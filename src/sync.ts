@@ -2789,7 +2789,7 @@ export class Synchronizer {
     // Resolve an exact Calendar split before the stale mapped predecessor is
     // verified. Reuse the same Calendar series handler as the scheduled
     // continuation path so its existing split guards remain authoritative.
-    if (calendarSnapshot && typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
+    if (typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
       const checked = new Set(masterIds);
       for (const mapping of recurrenceMappings) {
         for (const linkedMasterId of [...new Set((await linkedCalendarEvents(mapping.taskId))
