@@ -48,6 +48,7 @@ function fixture() {
     async listDelta(){return {items:[structuredClone(f.events.get(masterId))],nextSyncToken:"next-token"}},
     async listLinkedEventsByTodoistTaskId(){return [...f.events.values()].filter(e=>e.extendedProperties?.shared?.taskId===taskId).concat(f.extraAliases).map(e=>structuredClone(e))},
     async listInstancesInWindow(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
+    async listInstances(id){return structuredClone(id===oldId?f.future:[f.events.get(f.activeId)])},
     async listExplicitSeriesExceptions(id){return structuredClone(id===oldId?f.exceptions:[])},
     async updateSharedEventPropertiesIfUnchanged(id,etag,changes){
       const e=f.events.get(id);assert.equal(e.etag,etag);
@@ -137,6 +138,24 @@ test("scheduled reconciliation finds and guards a bounded continuation linked to
   assert.equal(f.mapped().masterEventId,masterId);
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.task.due.date,"2027-01-05");
+});
+test("snapshot reconciliation repairs a split before verifying the stale predecessor mapping",async()=>{
+  const f=fixture(), verified=[], repairs=[];
+  const repair=f.sync.repairStaleWeeklySplit.bind(f.sync);
+  f.sync.repairStaleWeeklySplit=async(...args)=>{repairs.push(args[2]?.id);return repair(...args);};
+  f.sync.verifyTodoistSeriesPair=async(_profile,id,masterId)=>{
+    verified.push({id,masterId});
+    return "unsupported";
+  };
+  const summary=await f.sync.reconcile(profile,[structuredClone(f.events.get(oldId)),structuredClone(f.events.get(masterId))]);
+  assert.equal(summary.repaired,1,JSON.stringify(f.audits));
+  assert.deepEqual(repairs,[masterId]);
+  assert.equal(summary.unverified,0,JSON.stringify(f.audits));
+  assert.deepEqual(verified,[{id:taskId,masterId}]);
+  assert.equal(f.mapped().masterEventId,masterId);
+  assert.equal(f.mapped().mappingRevision,22);
+  assert.deepEqual(f.task.due,{date:"2027-01-05",is_recurring:true,string:"every Tue"});
+  assert.deepEqual(f.writes,[masterId,oldId,"task","comment"]);
 });
 test("bounded future successor does not rebind before Todoist naturally reaches its first occurrence",async()=>{
   const f=fixture();

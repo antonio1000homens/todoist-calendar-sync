@@ -14,10 +14,9 @@ import { StateRepository } from "./repository.js";
 import {
   calendarOwnedRecurringTaskPayload,
   calendarOwnedRecurringTaskReadback,
-  matchesCalendarOwnedRecurringTask,
   matchesCalendarOwnedRecurringRule,
   matchesCalendarOwnedRecurringRuleAtOccurrence,
-  calendarOwnedTodoistRecurrence,
+  matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence,
   verifiedCalendarOwnedRecurrence,
   finiteWeeklyCalendarRuleCandidate,
   nativeCalendarRecurrenceCandidate,
@@ -610,6 +609,10 @@ export async function reconcileUnmappedCalendar(
 
   const createOrBindSeries = async (master: CalendarEvent): Promise<void> => {
     const seriesId = master.iCalUID || master.id;
+    if (master.extendedProperties?.shared?.syncHistoryOnly === "true") {
+      summary.skipped += 1;
+      return;
+    }
     if (await controlsBlockRecovery([master.id])) return;
     // Prefer the stable series correlation, then recover an exact standalone
     // mirror when its Calendar event was converted to a recurring master.
@@ -637,7 +640,7 @@ export async function reconcileUnmappedCalendar(
       return;
     }
     let outstandingTask: TodoistTask | undefined;
-    if (nativeRecurrence && existingLink) {
+    if ((nativeRecurrence || finiteWeekly) && existingLink) {
       try { outstandingTask = await pair.todoist.getTask(existingLink.taskId); }
       catch (error) {
         if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
@@ -686,7 +689,7 @@ export async function reconcileUnmappedCalendar(
     }
     let active = selectCalendarRecurrenceInstance(instances, undefined, now, seriesTimeZone);
     let preservedOverdue = false;
-    if (nativeRecurrence && existingLink && outstandingTask) {
+    if ((nativeRecurrence || finiteWeekly) && existingLink && outstandingTask) {
       const exact = selectMappedOutstandingOccurrence(instances, outstandingTask, existingLink, master, profile);
       if (exact) {
         active = exact;
@@ -760,6 +763,8 @@ export async function reconcileUnmappedCalendar(
     if (existingLink) {
       // Rebind only the exact standalone/master pair. The provider IDs prove
       // identity; an old ownership marker or recurrence row is unnecessary.
+      const existingTodoistNativeSeries = Boolean(existingMapping
+        && existingMapping.seriesId === existingMapping.taskId);
       const exactMappedPair = Boolean(recurrence && existingMapping
         && existingMapping.profile === profile
         && (!existingMapping.projectId || existingMapping.projectId === profiles[profile].todoistProjectId)
@@ -767,9 +772,10 @@ export async function reconcileUnmappedCalendar(
         && existingMapping.taskId === existingLink.taskId
         && [active.id, master.id].includes(existingMapping.eventId)
         && (!existingMapping.masterEventId || existingMapping.masterEventId === master.id)
-        && (!existingMapping.seriesId || existingMapping.seriesId === seriesId)
+        && (!existingMapping.seriesId || existingMapping.seriesId === seriesId || existingTodoistNativeSeries)
         && (!existingLink.masterEventId || existingLink.masterEventId === master.id)
-        && (!existingLink.seriesId || existingLink.seriesId === seriesId));
+        && (!existingLink.seriesId || existingLink.seriesId === seriesId
+          || existingLink.seriesId === existingLink.taskId));
       if (!exactMappedPair || !existingMapping) {
         summary.skipped += 1;
         return;
@@ -799,7 +805,10 @@ export async function reconcileUnmappedCalendar(
         // durable baseline, not just the recurrence rule.
         const matchesRuleAtActive = startsMatch(active, currentTask)
           && matchesCalendarOwnedRecurringRuleAtOccurrence(currentTask, active, recurrence, seriesTimeZone);
-        if (!matchesRuleAtActive && !matchesCalendarOwnedRecurringRule(currentTask, recurrence, seriesTimeZone)) {
+        const finiteBoundaryMismatch = finiteWeekly && startsMatch(active, currentTask)
+          && matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(currentTask, active, recurrence, seriesTimeZone);
+        if (!matchesRuleAtActive && !matchesCalendarOwnedRecurringRule(currentTask, recurrence, seriesTimeZone)
+          && !finiteBoundaryMismatch) {
           const baseline = existingMapping.syncBaseline;
           const observed = providerSyncBaseline(currentTask, active, master);
           const occurrenceIdentity = {
@@ -853,6 +862,11 @@ export async function reconcileUnmappedCalendar(
             return;
           }
           currentTask = repaired;
+        } else if (finiteBoundaryMismatch) {
+          await state.audit(profile, "todoist_recurrence_finite_boundary_not_mirrored", {
+            taskId: currentTask.id, masterEventId: master.id, existingMirrorPreserved: true,
+            outcome: "unsupported", nonBlocking: true,
+          });
         }
         const metadata = calendarOwnedMetadataResolution(existingMapping, master, currentTask);
         if (metadata.conflicts.length || metadata.calendarChanged && !master.etag) {
@@ -899,10 +913,13 @@ export async function reconcileUnmappedCalendar(
         const verifiedTask = await pair.todoist.getTask(currentTask.id);
         const verifiedMaster = await pair.calendar.getEvent(master.id);
         const verifiedActive = await pair.calendar.getEvent(active.id);
+        const verifiedFiniteBoundaryMismatch = finiteWeekly && startsMatch(verifiedActive, verifiedTask)
+          && matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(verifiedTask, verifiedActive, recurrence, seriesTimeZone);
         if (verifiedMaster.id !== master.id || verifiedMaster.status !== "confirmed"
           || JSON.stringify(verifiedMaster.recurrence) !== JSON.stringify(master.recurrence)
           || verifiedActive.recurringEventId !== verifiedMaster.id
           || !calendarOwnedRecurringTaskReadback(verifiedTask, verifiedActive, recurrence, seriesTimeZone).matches
+            && !verifiedFiniteBoundaryMismatch
           || normalizedText(verifiedTask.content) !== normalizedText(verifiedActive.summary)
           || normalizedDescription(verifiedTask.description) !== normalizedDescription(verifiedActive.description)) {
           summary.conflicts += 1;
@@ -915,11 +932,14 @@ export async function reconcileUnmappedCalendar(
         const baseline: Mapping = {
           ...existingMapping, syncedTitle: metadata.summary, syncedDescription: metadata.description,
           syncBaseline: providerSyncBaseline(verifiedTask, verifiedActive, verifiedMaster),
-          eventId: master.id, seriesId, masterEventId: master.id,
+          eventId: master.id,
+          seriesId: existingTodoistNativeSeries ? existingMapping.seriesId : seriesId,
+          masterEventId: master.id,
           updatedAt: new Date().toISOString(),
         };
         if (!mirroredMetadataMatches(existingMapping, metadata.summary, metadata.description)
-          || existingMapping.eventId !== master.id || existingMapping.seriesId !== seriesId
+          || existingMapping.eventId !== master.id
+          || existingMapping.seriesId !== baseline.seriesId
           || existingMapping.masterEventId !== master.id
           || requiresProviderWrite) {
           if (await controlsBlockRecovery([master.id, active.id], currentTask.id)) return;
