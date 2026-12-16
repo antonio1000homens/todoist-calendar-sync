@@ -3,7 +3,8 @@ import { CloudWatchLogsClient, FilterLogEventsCommand } from "@aws-sdk/client-cl
 import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
-import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents } from "./provider-correlation-readback-logic.mjs";
+import { SyncControls } from "../dist/review-store.js";
+import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
 
 const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
@@ -30,6 +31,24 @@ async function readSplitRepairDiagnostics() {
     return { status: "readback_completed", events: summarizeSplitRepairLogEvents(events, profile, taskId), truncated: Boolean(nextToken) };
   } catch {
     return { status: "read_unavailable", events: [] };
+  }
+}
+
+async function readSyncControlDiagnostics(mapping, activeOccurrence) {
+  try {
+    const refs = [
+      { label: "task", ref: { profile, side: "todoist", id: taskId } },
+      ...(mapping?.masterEventId ? [{ label: "mappedMaster", ref: { profile, side: "calendar", id: mapping.masterEventId } }] : []),
+      { label: "selectedMaster", ref: { profile, side: "calendar", id: masterEventId } },
+      ...(activeOccurrence?.id ? [{ label: "mappedOccurrence", ref: { profile, side: "calendar", id: activeOccurrence.id } }] : []),
+    ];
+    const syncControls = new SyncControls();
+    const results = await Promise.all(refs.map(async entry => ({
+      label: entry.label, control: await syncControls.control(entry.ref),
+    })));
+    return { status: "readback_completed", controls: summarizeSyncControlEvidence(results) };
+  } catch {
+    return { status: "read_unavailable" };
   }
 }
 
@@ -66,7 +85,10 @@ async function readback() {
       profile, projectId: config.todoistProjectId, calendarId: config.calendarId,
       task, master, mappings, activeOccurrence,
     });
-    return { ...summary, splitRepairDiagnostics: await readSplitRepairDiagnostics() };
+    const [splitRepairDiagnostics, syncControlDiagnostics] = await Promise.all([
+      readSplitRepairDiagnostics(), readSyncControlDiagnostics(mapping, activeOccurrence),
+    ]);
+    return { ...summary, splitRepairDiagnostics, syncControlDiagnostics };
   } catch (error) {
     return { status: "read_failed", failure: safeError(error) };
   }

@@ -167,3 +167,11 @@ export function summarizeSplitRepairLogEvents(events, profile, taskId) {
   }
   return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-10);
 }
+
+export function summarizeSyncControlEvidence(entries) {
+  return Object.fromEntries(entries.map(({ label, control }) => [label, control ? {
+    excluded: control.excluded === true,
+    activeRepairPresent: typeof control.activeRepair === "string" && control.activeRepair.length > 0,
+    pendingRefresh: control.pendingRefresh === true,
+  } : null]));
+}
