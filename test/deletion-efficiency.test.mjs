@@ -64,6 +64,40 @@ test("calendar exact-ID ownership guard preserves competing cross-profile claims
   assert.equal(calls.length,6);
 });
 
+test("cross-profile task lookup uses each profile inventory and fails closed on an inaccessible inventory",async()=>{
+  const inventories=[];
+  const sync=new Synchronizer({async audit(){}},undefined,async profile=>({calendar:{},todoist:{
+    async listProjectComments(projectId){
+      inventories.push({profile,projectId});
+      if(profile==="antonio") throw Object.assign(new Error("not found"),{status:404});
+      return [];
+    },
+  }}));
+  await assert.rejects(sync.providerMappingByTaskAnyProfile("candidate-task"),error=>
+    error.name==="ProviderMappingInventoryError"&&error.profile==="antonio"
+      &&error.projectId===profiles.antonio.todoistProjectId&&error.operation==="list_project_comments"&&error.status===404);
+  assert.deepEqual(inventories,["home","antonio"].map(profile=>({profile,projectId:profiles[profile].todoistProjectId})));
+});
+
+test("cross-profile task lookup reports a genuine provider failure without treating it as absence",async()=>{
+  const sync=new Synchronizer({async audit(){}},undefined,async profile=>({calendar:{},todoist:{
+    async listProjectComments(){if(profile==="work")throw Object.assign(new Error("unavailable"),{status:503});return[];},
+  }}));
+  await assert.rejects(sync.providerMappingByTaskAnyProfile("candidate-task"),error=>
+    error.name==="ProviderMappingInventoryError"&&error.profile==="work"&&error.status===503);
+});
+
+test("cross-profile task lookup rejects exact identity claims instead of hiding them as absence",async()=>{
+  const sync=new Synchronizer({async audit(){}},undefined,async profile=>({calendar:{},todoist:{
+    async listProjectComments(projectId){
+      return profile==="home"||profile==="work"?[{id:`${profile}-mapping`,project_id:projectId,content:serializeMappingComment({
+        profile,taskId:"candidate-task",eventId:`${profile}-event`,updatedAt:"2026-12-01T00:00:00.000Z",
+      },projectId)}]:[];
+    },
+  }}));
+  await assert.rejects(sync.providerMappingByTaskAnyProfile("candidate-task"),/multiple profiles/);
+});
+
 test("same-profile deletion owner fallback skips the task key already read locally",async()=>{
   const old=documentClient.send;const keys=[];
   documentClient.send=async command=>{
@@ -111,12 +145,12 @@ test("legacy recurrence link resolves master identity through the occurrence map
 
 
 test("provider precedence does not hide a competing legacy claim on the same master",async()=>{
-  const provider={profile:"home",eventId:"native-active",taskId:"same-task",masterEventId:"master",activeInstanceId:"native-active",updatedAt:"2026-11-01T00:00:00Z"};
+  const provider={profile:"home",eventId:"master",taskId:"same-task",masterEventId:"master",activeInstanceId:"native-active",updatedAt:"2026-11-01T00:00:00Z"};
   const legacy={...provider,eventId:"legacy-active",activeInstanceId:"legacy-active"};
   const state={async getMappingByEvent(){return undefined;},async listMappingsForOwnership(profile){return profile==="home"?[legacy]:[];}};
   const sync=new Synchronizer(state,undefined,async profile=>({calendar:{},todoist:{async listProjectComments(projectId){return profile==="home"?[{id:"native",project_id:projectId,content:serializeMappingComment(provider,profiles.home.todoistProjectId)}]:[];}}}));
   const mappings=await sync.providerMappingsForCalendarIdentity("home",["master"]);
-  assert.deepEqual(mappings.map(item=>item.eventId).sort(),["legacy-active","native-active"]);
+  assert.deepEqual(mappings.map(item=>item.eventId).sort(),["legacy-active","master"]);
 });
 
 

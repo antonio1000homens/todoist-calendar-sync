@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { operatorTests } from "./ci-test-suites.mjs";
+import { partitionTestFiles } from "./ci-test-suites.mjs";
 
 const suite = process.argv[2];
 const listOnly = process.argv.includes("--list");
@@ -12,14 +12,15 @@ if (!["core", "operator", "all", "related"].includes(suite)) {
   process.exit(2);
 }
 
-const allTests = readdirSync("test")
+const discoveredTests = readdirSync("test")
   .filter((file) => file.endsWith(".test.mjs"))
   .sort()
   .map((file) => resolve("test", file));
+const partitions = partitionTestFiles(discoveredTests);
 
 let tests;
 if (suite === "related") {
-  const core = allTests.filter((path) => !operatorTests.has(path.slice(path.lastIndexOf("/test/") + 1)));
+  const core = partitions.core;
   const changedTests = new Set(changedFiles.filter((path) => path.startsWith("test/") && path.endsWith(".test.mjs")));
   const changedScripts = changedFiles.filter((path) => path.startsWith("scripts/"));
   // Script dependencies can be indirect, dynamic, or flow through compiled
@@ -31,7 +32,7 @@ if (suite === "related") {
   // the entire core suite rather than silently skipping coverage.
   if (tests.length === 0) tests = core;
 } else {
-  tests = allTests.filter((path) => suite === "all" || operatorTests.has(path.slice(path.lastIndexOf("/test/") + 1)) === (suite === "operator"));
+  tests = partitions[suite];
 }
 
 if (listOnly) {

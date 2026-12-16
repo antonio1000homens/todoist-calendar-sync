@@ -64,6 +64,8 @@ interface DeletedPairCleanupInput {
   seriesIds?: string[];
   /** Exact Calendar event whose deletion or stale retained-series correlation the caller independently verified. */
   verifiedLegacyRecurrenceEventId?: string;
+  /** Exact Calendar identities independently rechecked as absent before legacy-row retirement. */
+  verifiedLegacyRecurrenceEventIds?: string[];
 }
 
 export type DeletionCleanupConflict = "identity_conflict" | "transaction_conflict";
@@ -93,6 +95,20 @@ function isLegacyEventRecurrence(row: Record<string, unknown>, profile: Profile,
     && typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt))
     && Array.isArray(row.recurrence) && row.recurrence.length > 0
     && row.recurrence.every(rule => typeof rule === "string" && rule.length > 0);
+}
+
+function isVerifiedEventKeyRecurrence(
+  row: Record<string, unknown>, profile: Profile, taskId: string, eventId: string,
+  eventIds: string[], seriesIds: string[],
+): boolean {
+  return row.pk === `RECURRENCE#${profile}#${eventId}` && row.sk === "STATE"
+    && row.profile === profile && row.taskId === taskId
+    && row.seriesId === taskId && seriesIds.includes(row.seriesId)
+    && row.masterEventId === eventId
+    && typeof row.eventId === "string" && eventIds.includes(row.eventId)
+    && [row.masterEventId, row.activeInstanceId].every(id => id === undefined
+      || typeof id === "string" && eventIds.includes(id))
+    && typeof row.updatedAt === "string" && Number.isFinite(Date.parse(row.updatedAt));
 }
 
 export interface ReconciliationState {
@@ -194,6 +210,24 @@ export function reconciliationSummary(run: ReconciliationState | undefined, acti
 
 function key(pk: string, sk = "STATE"): { pk: string; sk: string } {
   return { pk, sk };
+}
+
+function persistedMapping(mapping: Mapping): Mapping {
+  // Preserve occurrence identity on legacy and terminal single-event rows.
+  // Strip it only from the canonical recurring pair, where eventId is the
+  // stable master and occurrence progress has no durable meaning.
+  if (!mapping.masterEventId || !mapping.seriesId || mapping.eventId !== mapping.masterEventId) return mapping;
+  const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+    activeEffectiveStart: _activeEffectiveStart, calendarProgressVersion: _calendarProgressVersion,
+    completedThroughOriginalStart: _completedThroughOriginalStart, ...stable } = mapping;
+  return stable;
+}
+
+function persistedRecurrenceLink(link: RecurrenceLink): RecurrenceLink {
+  const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+    activeEffectiveStart: _activeEffectiveStart, calendarProgressVersion: _calendarProgressVersion,
+    completedThroughOriginalStart: _completedThroughOriginalStart, ...stable } = link;
+  return stable;
 }
 
 function now(): string {
@@ -341,16 +375,6 @@ function conditionalTransactionCancellation(error: unknown): boolean {
   return value.name === "TransactionCanceledException" && Array.isArray(value.CancellationReasons)
     && value.CancellationReasons.some(reason => reason.Code === "ConditionalCheckFailed")
     && value.CancellationReasons.every(reason => reason.Code === "None" || reason.Code === "ConditionalCheckFailed");
-}
-
-function latestOriginalStart(...values: Array<string | undefined>): string | undefined {
-  return values.filter((value): value is string => Boolean(value)).reduce<string | undefined>((latest, value) => {
-    if (!latest) return value;
-    const latestTime = Date.parse(latest);
-    const valueTime = Date.parse(value);
-    if (Number.isFinite(latestTime) && Number.isFinite(valueTime)) return valueTime > latestTime ? value : latest;
-    return value.localeCompare(latest) > 0 ? value : latest;
-  }, undefined);
 }
 
 /** Admission contention is retryable before any provider processing starts. */
@@ -1400,7 +1424,7 @@ export class StateRepository {
     for (const [k,attributes] of [[key(`EVENT#${mapping.profile}#${mapping.eventId}`,"MAP"),mappingEventLookupAttributes(mapping)],
       [key(`TASK#${mapping.profile}#${mapping.taskId}`,"MAP"),mappingLookupAttributes(mapping)],
       [key(`TASKOWNER#${mapping.taskId}`,"MAP"),mappingOwnerLookupAttributes(mapping)]] as const) {
-      rows.set(rowKey(k),{...rows.get(rowKey(k)),key:k,item:{...mapping,...k,...attributes}});
+      rows.set(rowKey(k),{...rows.get(rowKey(k)),key:k,item:{...persistedMapping(mapping),...k,...attributes}});
     }
     const tx: Array<Record<string,unknown>> = [{ConditionCheck:{TableName:table,
       Key:key(`MAPPING_RETIREMENT#${mapping.taskId}`),ConditionExpression:"attribute_not_exists(pk)"}}];
@@ -1428,7 +1452,8 @@ export class StateRepository {
 
   async putMapping(mapping: Mapping): Promise<void> {
     await assertReplayAdmissionIfEnabled(mappingReplayIdentity(mapping));
-    const item = { ...mapping, updatedAt: now() };
+    const stableMapping = persistedMapping(mapping);
+    const item = { ...stableMapping, updatedAt: now() };
     await client.send(new TransactWriteCommand({
       TransactItems: [
         { ConditionCheck: { TableName: this.ensureTable(), Key: key(`MAPPING_RETIREMENT#${mapping.taskId}`),
@@ -1658,11 +1683,12 @@ export class StateRepository {
         ConditionExpression: "attribute_not_exists(pk)",
       } });
     }
+    const stableMapping = persistedMapping(mapping), stableLink = persistedRecurrenceLink(link);
     const inserts = [
-      { ...mapping, ...key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"), ...mappingEventLookupAttributes(mapping) },
-      { ...mapping, ...key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), ...mappingLookupAttributes(mapping) },
-      { ...mapping, ...key(`TASKOWNER#${mapping.taskId}`, "MAP"), ...mappingOwnerLookupAttributes(mapping) },
-      { ...link, ...key(`RECURRENCE#${mapping.profile}#${link.seriesId}`, "STATE"), ...recurrenceLookupAttributes(link) },
+      { ...stableMapping, ...key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"), ...mappingEventLookupAttributes(mapping) },
+      { ...stableMapping, ...key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), ...mappingLookupAttributes(mapping) },
+      { ...stableMapping, ...key(`TASKOWNER#${mapping.taskId}`, "MAP"), ...mappingOwnerLookupAttributes(mapping) },
+      { ...stableLink, ...key(`RECURRENCE#${mapping.profile}#${link.seriesId}`, "STATE"), ...recurrenceLookupAttributes(link) },
     ];
     for (const item of inserts) tx.push({ Put: {
       TableName: table, Item: item, ConditionExpression: "attribute_not_exists(pk)",
@@ -1770,10 +1796,10 @@ export class StateRepository {
       { Delete: { TableName: table, Key: key(`TASK#${previousMapping.profile}#${discardedTaskId}`, "MAP"), ConditionExpression: samePrevious, ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: previousValues } },
       { Delete: { TableName: table, Key: key(`TASKOWNER#${discardedTaskId}`, "MAP"), ConditionExpression: samePrevious, ExpressionAttributeNames: { "#profile": "profile" }, ExpressionAttributeValues: previousValues } },
       { Delete: { TableName: table, Key: key(`RECURRENCE#${previousLink.profile}#${previousLink.seriesId}`), ConditionExpression: "profile = :profile AND taskId = :task AND eventId = :event AND #owner = :owner AND updatedAt = :updated", ExpressionAttributeNames: { "#owner": "owner" }, ExpressionAttributeValues: { ":profile": previousLink.profile, ":task": previousLink.taskId, ":event": previousLink.eventId, ":owner": "calendar", ":updated": previousLink.updatedAt } } },
-      { Put: { TableName: table, Item: { ...mapping, ...key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"), ...mappingEventLookupAttributes(mapping) }, ConditionExpression: "attribute_not_exists(pk)" } },
-      { Put: { TableName: table, Item: { ...mapping, ...key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), ...mappingLookupAttributes(mapping) }, ConditionExpression: "attribute_not_exists(pk)" } },
-      { Put: { TableName: table, Item: { ...mapping, ...key(`TASKOWNER#${mapping.taskId}`, "MAP"), ...mappingOwnerLookupAttributes(mapping) }, ConditionExpression: "attribute_not_exists(pk)" } },
-      { Put: { TableName: table, Item: { ...link, ...key(`RECURRENCE#${link.profile}#${link.seriesId}`), ...recurrenceLookupAttributes(link) }, ConditionExpression: "attribute_not_exists(pk)" } },
+      { Put: { TableName: table, Item: { ...persistedMapping(mapping), ...key(`EVENT#${mapping.profile}#${mapping.eventId}`, "MAP"), ...mappingEventLookupAttributes(mapping) }, ConditionExpression: "attribute_not_exists(pk)" } },
+      { Put: { TableName: table, Item: { ...persistedMapping(mapping), ...key(`TASK#${mapping.profile}#${mapping.taskId}`, "MAP"), ...mappingLookupAttributes(mapping) }, ConditionExpression: "attribute_not_exists(pk)" } },
+      { Put: { TableName: table, Item: { ...persistedMapping(mapping), ...key(`TASKOWNER#${mapping.taskId}`, "MAP"), ...mappingOwnerLookupAttributes(mapping) }, ConditionExpression: "attribute_not_exists(pk)" } },
+      { Put: { TableName: table, Item: { ...persistedRecurrenceLink(link), ...key(`RECURRENCE#${link.profile}#${link.seriesId}`), ...recurrenceLookupAttributes(link) }, ConditionExpression: "attribute_not_exists(pk)" } },
       { Put: { TableName: table, Item: {
         ...key(`CONSOLIDATED_TASK#${mapping.profile}#${discardedTaskId}`),
         profile: mapping.profile, discardedTaskId, retainedTaskId: mapping.taskId, decisionId,
@@ -1853,15 +1879,22 @@ export class StateRepository {
   }
 
   async purgeDeletedPairWithOutcome(input: DeletedPairCleanupInput): Promise<DeletedPairCleanupOutcome> {
+    return this.purgeDeletedPairWithOutcomeAttempt(input, 1);
+  }
+
+  private async purgeDeletedPairWithOutcomeAttempt(
+    input: DeletedPairCleanupInput, transactionConflictRetries: number,
+  ): Promise<DeletedPairCleanupOutcome> {
     const {profile,taskId}=input;
     const eventIds=[...new Set(input.eventIds.filter(Boolean))];
     const seriesIds=[...new Set((input.seriesIds||[]).filter(Boolean))];
     if(!taskId||!eventIds.length) throw new Error("Verified deletion cleanup requires exact task and event identities");
     await assertReplayAdmissionIfEnabled({profile,taskId,eventIds});
-    const verifiedEventId = input.verifiedLegacyRecurrenceEventId;
-    const legacyEventId = verifiedEventId && eventIds.includes(verifiedEventId) ? verifiedEventId : undefined;
-    const legacyKey = legacyEventId ? `RECURRENCE#${profile}#${legacyEventId}` : undefined;
-    const recurrenceIds = [...new Set(legacyEventId ? [...seriesIds, legacyEventId] : seriesIds)];
+    const legacyEventIds = new Set([
+      input.verifiedLegacyRecurrenceEventId,
+      ...(input.verifiedLegacyRecurrenceEventIds || []),
+    ].filter((id): id is string => Boolean(id && eventIds.includes(id))));
+    const recurrenceIds = [...new Set([...seriesIds, ...legacyEventIds])];
     const table=this.ensureTable();
     const keys=[
       key(`TASK#${profile}#${taskId}`,"MAP"), key(`TASKOWNER#${taskId}`,"MAP"),
@@ -1879,9 +1912,12 @@ export class StateRepository {
     }))));
     const readCapacityUnits=snapshots.reduce((sum,result)=>sum+Number(result.ConsumedCapacity?.CapacityUnits||0),0);
     const items: NonNullable<TransactWriteCommandInput["TransactItems"]> = [];
-    const legacyRowIndex = keys.findIndex(({ pk }, index) =>
-      pk === legacyKey && legacyEventId !== undefined && snapshots[index].Item
-        && isLegacyEventRecurrence(snapshots[index].Item, profile, legacyEventId));
+    const legacyRowIndices = new Set(keys.flatMap(({ pk }, index) => {
+      const eventId = [...legacyEventIds].find(id => pk === `RECURRENCE#${profile}#${id}`);
+      const row = snapshots[index].Item;
+      return eventId && row && (isLegacyEventRecurrence(row, profile, eventId)
+        || isVerifiedEventKeyRecurrence(row, profile, taskId, eventId, eventIds, seriesIds)) ? [index] : [];
+    }));
     let identityConflict=false;
     for(let i=0;i<keys.length;i++) {
       const row=snapshots[i].Item;
@@ -1895,11 +1931,18 @@ export class StateRepository {
       if(isEvent&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId||pk.slice(`EVENT#${profile}#`.length))))) {identityConflict=true;continue;}
       if(pk===`TASK#${profile}#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
       if(pk===`TASKOWNER#${taskId}`&&(row.profile!==profile||row.taskId!==taskId||!eventIds.includes(String(row.eventId)))) {identityConflict=true;continue;}
-      if (isRecurrence && i !== legacyRowIndex) {
+      if (isRecurrence && legacyRowIndices.has(i)
+        && !isLegacyEventRecurrence(row, profile, pk.slice(`RECURRENCE#${profile}#`.length))
+        && !isVerifiedEventKeyRecurrence(row, profile, taskId,
+          pk.slice(`RECURRENCE#${profile}#`.length), eventIds, seriesIds)) {
+        identityConflict = true;
+        continue;
+      }
+      if (isRecurrence && !legacyRowIndices.has(i)) {
         const matchesSeries = row.profile === profile && row.taskId === taskId
           && typeof row.seriesId === "string" && seriesIds.includes(row.seriesId)
           && pk === `RECURRENCE#${profile}#${row.seriesId}`;
-        const conflictsWithVerifiedPair = legacyKey && [row.eventId, row.masterEventId, row.activeInstanceId]
+        const conflictsWithVerifiedPair = legacyEventIds.size > 0 && [row.eventId, row.masterEventId, row.activeInstanceId]
           .some(id => id !== undefined && (typeof id !== "string" || !eventIds.includes(id)));
         if (!matchesSeries || conflictsWithVerifiedPair) { identityConflict = true; continue; }
       }
@@ -1916,12 +1959,12 @@ export class StateRepository {
       const values:Record<string,unknown>={":pk":pk};
       const predicates=["#pk = :pk"];
       let attrIndex=0;
-      const fields = i === legacyRowIndex
+      const fields = legacyRowIndices.has(i)
         ? [...deletionSnapshotFields, "recurrence", "lookupPk", "lookupSk"]
         : deletionSnapshotFields;
       for (const field of fields) {
         const present = Object.hasOwn(row, field);
-        if (!present && legacyRowIndex < 0) continue;
+        if (!present && legacyRowIndices.size === 0) continue;
         const index = attrIndex++;
         const name = `#a${index}`;
         names[name] = field;
@@ -1949,8 +1992,8 @@ export class StateRepository {
     // A legacy payload carries no task ID. An index created after the reads
     // could bind it to a different pair, so keep the observed absences atomic
     // with the recurrence and version deletes.
-    const absentChecks = legacyRowIndex < 0 ? [] : keys.flatMap((Key, index) =>
-      snapshots[index].Item ? [] : [{
+    const absentChecks = legacyRowIndices.size === 0 ? [] : keys.flatMap((Key, index) =>
+      legacyRowIndices.has(index) || snapshots[index].Item ? [] : [{
         ConditionCheck: { TableName: table, Key, ConditionExpression: "attribute_not_exists(pk)" },
       }]);
     try {
@@ -1963,6 +2006,17 @@ export class StateRepository {
     catch(error) {
       const canceled = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
       const conflictCodes = ["ConditionalCheckFailed", "TransactionConflict"];
+      const reasons = canceled.CancellationReasons || [];
+      if (canceled.name === "TransactionCanceledException"
+        && transactionConflictRetries > 0
+        && reasons.some(({ Code }) => Code === "TransactionConflict")
+        && reasons.every(({ Code }) => Code === "None" || Code === "TransactionConflict")) {
+        // DynamoDB reports a transaction conflict when another transaction
+        // briefly holds one of the exact rows. Re-read every key and rebuild
+        // the CAS transaction once; identity/conditional failures still fail
+        // closed, and a persistent conflict is returned to the caller.
+        return this.purgeDeletedPairWithOutcomeAttempt(input, transactionConflictRetries - 1);
+      }
       if (canceled.name === "TransactionCanceledException"
         && canceled.CancellationReasons?.some(({ Code }) => conflictCodes.includes(Code || ""))
         && canceled.CancellationReasons.every(({ Code }) => Code === "None" || conflictCodes.includes(Code || ""))) {
@@ -2345,61 +2399,12 @@ export class StateRepository {
   async putRecurrenceLink(link: RecurrenceLink): Promise<void> {
     await assertReplayAdmissionIfEnabled({profile:link.profile,taskId:link.taskId,
       eventIds:[...new Set([link.eventId,link.masterEventId].filter((id):id is string=>typeof id==="string"&&id.length>0))]});
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      let next = link;
-      let conditionExpression: string | undefined;
-      let expressionAttributeValues: Record<string, unknown> | undefined;
-
-      if (link.owner === "calendar") {
-        const existing = await this.getRecurrenceLink(link.profile, link.seriesId);
-        const mapped = await this.getMappingByTask(link.profile, link.taskId);
-        const mappedCalendar = mapped?.recurrenceOwner === "calendar" && mapped.seriesId === link.seriesId ? mapped : undefined;
-        const calendarProgressVersion = link.calendarProgressVersion
-          ?? mappedCalendar?.calendarProgressVersion
-          ?? existing?.calendarProgressVersion;
-        const completedThroughOriginalStart = latestOriginalStart(
-          existing?.completedThroughOriginalStart,
-          mappedCalendar?.completedThroughOriginalStart,
-          link.completedThroughOriginalStart,
-        );
-        next = {
-          ...link,
-          ...(calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
-          ...(completedThroughOriginalStart ? { completedThroughOriginalStart } : {}),
-        };
-
-        const conditions: string[] = [];
-        const values: Record<string, unknown> = {};
-        if (existing?.completedThroughOriginalStart) {
-          conditions.push("completedThroughOriginalStart = :expectedCompletedThroughOriginalStart");
-          values[":expectedCompletedThroughOriginalStart"] = existing.completedThroughOriginalStart;
-        } else {
-          conditions.push("attribute_not_exists(completedThroughOriginalStart)");
-        }
-        if (existing?.calendarProgressVersion === 1) {
-          conditions.push("calendarProgressVersion = :expectedCalendarProgressVersion");
-          values[":expectedCalendarProgressVersion"] = 1;
-        } else {
-          conditions.push("attribute_not_exists(calendarProgressVersion)");
-        }
-        conditionExpression = conditions.join(" AND ");
-        expressionAttributeValues = Object.keys(values).length ? values : undefined;
-      }
-
-      try {
-        await client.send(new PutCommand({
-          TableName: this.ensureTable(),
-          Item: { ...next, updatedAt: now(), ...key(`RECURRENCE#${next.profile}#${next.seriesId}`), ...recurrenceLookupAttributes(next) },
-          ...(conditionExpression ? { ConditionExpression: conditionExpression } : {}),
-          ...(expressionAttributeValues ? { ExpressionAttributeValues: expressionAttributeValues } : {}),
-        }));
-        return;
-      } catch (error) {
-        if (link.owner === "calendar" && conditionalFailure(error) && attempt < 4) continue;
-        throw error;
-      }
-    }
-    throw new Error(`Unable to persist recurrence progress for ${link.profile}/${link.seriesId} because state changed repeatedly`);
+    const stableLink = persistedRecurrenceLink(link);
+    const next = stableLink;
+    await client.send(new PutCommand({
+      TableName: this.ensureTable(),
+      Item: { ...next, updatedAt: now(), ...key(`RECURRENCE#${next.profile}#${next.seriesId}`), ...recurrenceLookupAttributes(next) },
+    }));
   }
 
   async getRecurrenceLink(profile: Profile, seriesId: string): Promise<RecurrenceLink | undefined> {

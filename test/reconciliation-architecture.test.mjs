@@ -23,6 +23,7 @@ const legacyCutoverAuditSource = await readText("../scripts/legacy-erasure-cutov
 const deployScript = await readText("../deploy.sh");
 const productionWorkflow = await readText("../.github/workflows/deploy.yml");
 const productionE2e = await readText("../scripts/production-e2e.mjs");
+const productionReconciliation = await readText("../scripts/production-reconciliation-acceptance.mjs");
 
 test("live Calendar acceptance falls back from missed push delivery to the deployed reconciliation worker", () => {
   assert.match(productionE2e, /Math\.min\(timeoutMs, 60_000\)/);
@@ -57,6 +58,13 @@ test("completed-history EventBridge rule is conditionally managed after SAM tran
 
 test("legacy cutover inventory includes consumed confirmation records", () => {
   assert.match(legacyCutoverAuditSource, /startsWith\("ERASURE_CONFIRMATION#"\)/);
+});
+
+test("production provider diagnostics can read only application Lambda log events", () => {
+  const logReadPolicy = deployPolicy.match(/- Sid: ManageApplicationLogGroups[\s\S]*?- Sid: InspectLogGroups/)?.[0] || "";
+  assert.match(logReadPolicy, /logs:FilterLogEvents/);
+  assert.match(logReadPolicy, /Resource:[\s\S]*?log-group:\/aws\/lambda\/\$\{ResourceNamePrefix\}-\*/);
+  assert.doesNotMatch(logReadPolicy, /Resource:\s*"\*"/);
 });
 
 test("FIFO ordering is isolated by profile", () => {
@@ -269,7 +277,34 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
   await assert.rejects(readText("../.github/workflows/project-comment-migration.yml"));
   await assert.rejects(readText("../src/project-comment-migration.ts"));
   const e2eWorkflow = await readText("../.github/workflows/production-e2e.yml");
+  const providerReadback = await readText("../scripts/production-provider-correlation-readback.mjs");
   assert.doesNotMatch(e2eWorkflow, /automatic-project-comment-migration/);
   assert.match(e2eWorkflow, /timeout_seconds:[\s\S]*?default: '600'[\s\S]*?options:[\s\S]*?- '600'[\s\S]*?- '900'/,
     "live acceptance must allow the delayed Google Calendar notification window and its bounded retry margin");
+  assert.match(e2eWorkflow, /reconciliation_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
+    "production reconciliation convergence must be dispatchable without the disposable provider journey");
+  assert.match(e2eWorkflow, /reconciliation_scope:[\s\S]*?default: all[\s\S]*?options:[\s\S]*?- all[\s\S]*?- home[\s\S]*?RECONCILIATION_PROFILES: \$\{\{ inputs\.reconciliation_scope \|\| 'all' \}\}/,
+    "the default acceptance remains all-profile while Home can be checked independently");
+  assert.match(productionReconciliation, /scope === "home" \? \["home"\] : \["antonio", "home", "work"\]/,
+    "Home-only acceptance must not enqueue Antonio or Work reconciliations");
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.reconciliation_only != true \}\}/,
+    "reconciliation-only acceptance must not create disposable provider fixtures");
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| inputs\.correlation_recovery_only != true\) \}\}/,
+    "the reconciliation-only path must run the existing all-profile two-pass acceptance");
+  assert.match(e2eWorkflow, /provider_readback_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
+    "exact provider correlation readback must be independently dispatchable");
+  assert.match(e2eWorkflow, /provider_readback_profile:[\s\S]*?default: antonio[\s\S]*?options:[\s\S]*?- antonio[\s\S]*?- home[\s\S]*?PROVIDER_READBACK_PROFILE: \$\{\{ inputs\.provider_readback_profile \|\| 'antonio' \}\}/,
+    "read-only Home diagnostics must not broaden the full acceptance profile choice");
+  assert.match(providerReadback, /FilterLogEventsCommand[\s\S]*?calendar_split_mapping_repair_blocked[\s\S]*?summarizeSplitRepairLogEvents/,
+    "read-only provider diagnostics must retrieve only sanitized split-repair audit fields");
+  assert.match(providerReadback, /new SyncControls\(\)[\s\S]*?syncControls\.control\(entry\.ref\)/,
+    "provider diagnostics must point-read the exact profile/task/master exclusion and repair controls");
+  assert.doesNotMatch(providerReadback.match(/async function readSyncControlDiagnostics[\s\S]*?\n\}/)?.[0] || "", /blockedForReconciliation|\.allow\(|\.reject\(/,
+    "sync-control diagnostics must remain read-only");
+  assert.match(e2eWorkflow, /RECONCILER_LOG_GROUP: \/aws\/lambda\/\$\{\{ vars\.RESOURCE_NAME_PREFIX \}\}-reconciler-production/,
+    "provider readback uses the configured production reconciler log group");
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
+    "readback-only dispatch must not create provider fixtures");
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true/,
+    "readback-only dispatch must not start reconciliation or provider writes");
 });

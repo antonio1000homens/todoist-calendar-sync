@@ -74,6 +74,52 @@ test("Calendar incremental reads include cancellations on every page and return 
   }
 });
 
+test("Calendar complete inventories deduplicate identical events and reject conflicting paged versions", async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const calls = [];
+  const shared = { id: "same-event", etag: "v1", status: "confirmed" };
+  globalThis.fetch = async url => {
+    const value = String(url);
+    if (value.includes("oauth2.googleapis.com/token")) return Response.json({ access_token: "test-token" });
+    calls.push(new URL(value));
+    return calls.length === 1
+      ? Response.json({ items: [shared], nextPageToken: "page-2" })
+      : Response.json({ items: [{ ...shared }], nextSyncToken: "snapshot-cursor" });
+  };
+  const calendar = new GoogleCalendar(credentials, "calendar-id");
+  const inventory = await calendar.listTaskLinkInventory();
+  assert.deepEqual(inventory, [shared]);
+  assert.equal(calls.length, 2, "the complete inventory uses one paginated snapshot");
+
+  calls.length = 0;
+  globalThis.fetch = async url => {
+    const value = String(url);
+    if (value.includes("oauth2.googleapis.com/token")) return Response.json({ access_token: "test-token" });
+    calls.push(new URL(value));
+    return calls.length === 1
+      ? Response.json({ items: [shared], nextPageToken: "page-2" })
+      : Response.json({ items: [{ ...shared, etag: "v2" }], nextSyncToken: "snapshot-cursor" });
+  };
+  await assert.rejects(() => calendar.listTaskLinkInventory(), /conflicting versions/);
+  assert.equal(calls.length, 2);
+});
+
+test("Calendar complete inventories fail closed on repeated page tokens", async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const calls = [];
+  globalThis.fetch = async url => {
+    const value = String(url);
+    if (value.includes("oauth2.googleapis.com/token")) return Response.json({ access_token: "test-token" });
+    calls.push(new URL(value));
+    return Response.json({ items: [], nextPageToken: "repeat" });
+  };
+  const calendar = new GoogleCalendar(credentials, "calendar-id");
+  await assert.rejects(() => calendar.listTaskLinkInventory(), /invalid or repeated page token/);
+  assert.equal(calls.length, 2, "pagination stops at the first repeated token");
+});
+
 test("Todoist project inventories coalesce across client instances for one sync operation", async t => {
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });

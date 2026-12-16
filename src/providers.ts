@@ -13,6 +13,8 @@ const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const MAX_ERASURE_AUDIT_PROJECTS=2048;
 const MAX_ERASURE_AUDIT_COMMENTS=100000;
 const MAX_TODOIST_INVENTORY_RESPONSE_BYTES=16*1024*1024;
+const MAX_CALENDAR_LIST_PAGES=40;
+const MAX_CALENDAR_LIST_EVENTS=100000;
 type TodoistInventoryScope = {
   comments: Map<string, Promise<TodoistCommentRecord[]>>;
   tasks: Map<string, Promise<TodoistTask[]>>;
@@ -403,6 +405,11 @@ export class GoogleCalendar {
       syncSource: _legacySource,
       syncRecurrenceOwner: _legacyOwner,
       syncCalendarNative: _legacyCalendarNative,
+      syncActiveInstanceId: _legacyActiveInstanceId,
+      syncOriginalStart: _legacyOriginalStart,
+      syncActiveEffectiveStart: _legacyActiveEffectiveStart,
+      syncProgressVersion: _legacyProgressVersion,
+      syncCompletedThrough: _legacyCompletedThrough,
       ...shared
     } = originalShared;
     if (!event.extendedProperties?.shared?.taskId && !originalShared.syncSource && !originalShared.syncRecurrenceOwner) return event;
@@ -417,11 +424,6 @@ export class GoogleCalendar {
       ...(event.id ? { syncEventId: event.id } : {}),
       ...(mapping?.seriesId ? { syncSeriesId: mapping.seriesId } : {}),
       ...(mapping?.masterEventId ? { syncMasterEventId: mapping.masterEventId } : {}),
-      ...(mapping?.activeInstanceId ? { syncActiveInstanceId: mapping.activeInstanceId } : {}),
-      ...(mapping?.originalStart ? { syncOriginalStart: mapping.originalStart } : {}),
-      ...(mapping?.activeEffectiveStart ? { syncActiveEffectiveStart: mapping.activeEffectiveStart } : {}),
-      ...(mapping?.calendarProgressVersion === 1 ? { syncProgressVersion: "1" } : {}),
-      ...(mapping?.completedThroughOriginalStart ? { syncCompletedThrough: mapping.completedThroughOriginalStart } : {}),
       ...(mapping?.todoistPhaseBVersion === 1 ? { syncTodoistPhaseBVersion: "1" } : {}),
       } : {}),
     } } };
@@ -434,13 +436,23 @@ export class GoogleCalendar {
       event.extendedProperties?.shared?.[key] === value)
       && event.extendedProperties?.shared?.syncSource === undefined
       && event.extendedProperties?.shared?.syncRecurrenceOwner === undefined
-      && event.extendedProperties?.shared?.syncCalendarNative === undefined)) return correlated;
+        && event.extendedProperties?.shared?.syncCalendarNative === undefined
+        && event.extendedProperties?.shared?.syncActiveInstanceId === undefined
+        && event.extendedProperties?.shared?.syncOriginalStart === undefined
+        && event.extendedProperties?.shared?.syncActiveEffectiveStart === undefined
+        && event.extendedProperties?.shared?.syncProgressVersion === undefined
+        && event.extendedProperties?.shared?.syncCompletedThrough === undefined)) return correlated;
     if (!event.id || !event.etag) throw new Error("Calendar write returned no exact event identity or ETag for correlation readback");
     return this.updateSharedEventPropertiesIfUnchanged(event.id, event.etag,
       { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => event.extendedProperties?.shared?.[key] !== value)),
         ...(event.extendedProperties?.shared?.syncSource !== undefined ? { syncSource: null } : {}),
         ...(event.extendedProperties?.shared?.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}),
-        ...(event.extendedProperties?.shared?.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}) });
+        ...(event.extendedProperties?.shared?.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}),
+        ...(event.extendedProperties?.shared?.syncActiveInstanceId !== undefined ? { syncActiveInstanceId: null } : {}),
+        ...(event.extendedProperties?.shared?.syncOriginalStart !== undefined ? { syncOriginalStart: null } : {}),
+        ...(event.extendedProperties?.shared?.syncActiveEffectiveStart !== undefined ? { syncActiveEffectiveStart: null } : {}),
+        ...(event.extendedProperties?.shared?.syncProgressVersion !== undefined ? { syncProgressVersion: null } : {}),
+        ...(event.extendedProperties?.shared?.syncCompletedThrough !== undefined ? { syncCompletedThrough: null } : {}) });
   }
 
   /** Ensure both provider directions can rediscover the exact task/master pair. */
@@ -481,12 +493,15 @@ export class GoogleCalendar {
     };
     const correlated = this.correlate(candidate, mapping);
     const desired = correlated.extendedProperties?.shared || {};
-    const changes = { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => shared[key] !== value)),
-      ...(mapping && mapping.completedThroughOriginalStart === undefined && shared.syncCompletedThrough !== undefined
-        ? { syncCompletedThrough: null } : {}),
+    const changes: Record<string, string | null> = { ...Object.fromEntries(Object.entries(desired).filter(([key, value]) => shared[key] !== value)),
+      ...(shared.syncProgressVersion !== undefined ? { syncProgressVersion: null } : {}),
+      ...(shared.syncCompletedThrough !== undefined ? { syncCompletedThrough: null } : {}),
       ...(shared.syncSource !== undefined ? { syncSource: null } : {}),
       ...(shared.syncRecurrenceOwner !== undefined ? { syncRecurrenceOwner: null } : {}),
       ...(shared.syncCalendarNative !== undefined ? { syncCalendarNative: null } : {}) };
+    if (shared.syncActiveInstanceId !== undefined) changes.syncActiveInstanceId = null;
+    if (shared.syncOriginalStart !== undefined) changes.syncOriginalStart = null;
+    if (shared.syncActiveEffectiveStart !== undefined) changes.syncActiveEffectiveStart = null;
     if (!Object.keys(changes).length) return current;
     if (current.status === "cancelled") throw new Error("Calendar correlation readback shows a cancelled event");
     if (!current.etag) throw new Error("Calendar correlation readback has no ETag");
@@ -560,15 +575,44 @@ export class GoogleCalendar {
   async listDelta(syncToken?: string): Promise<{ items: CalendarEvent[]; nextSyncToken?: string }> {
     const query = new URLSearchParams({ showDeleted: "true", singleEvents: "false", maxResults: "2500" });
     if (syncToken) query.set("syncToken", syncToken);
-    const items: CalendarEvent[] = [];
-    do {
+    const items = new Map<string, CalendarEvent>();
+    const seenPageTokens = new Set<string>();
+    for (let page = 0; page < MAX_CALENDAR_LIST_PAGES; page += 1) {
       const response = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events?${query}`,
       );
-      items.push(...(response.items || []));
-      if (response.nextPageToken) query.set("pageToken", response.nextPageToken);
-      else return { items, nextSyncToken: response.nextSyncToken };
-    } while (true);
+      if (response.items !== undefined && !Array.isArray(response.items))
+        throw new Error("Calendar inventory returned invalid items");
+      for (const event of response.items || []) {
+        if (!event || typeof event.id !== "string" || !event.id)
+          throw new Error("Calendar inventory returned an unidentified event");
+        const previous = items.get(event.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(event))
+          throw new Error("Calendar inventory returned conflicting versions of one event");
+        items.set(event.id, event);
+        if (items.size > MAX_CALENDAR_LIST_EVENTS)
+          throw new Error("Calendar inventory exceeded its event limit");
+      }
+      const next = response.nextPageToken;
+      if (next === undefined || next === null) {
+        if (response.nextSyncToken !== undefined
+          && (typeof response.nextSyncToken !== "string" || !response.nextSyncToken))
+          throw new Error("Calendar inventory returned an invalid sync token");
+        return { items: [...items.values()], nextSyncToken: response.nextSyncToken };
+      }
+      if (typeof next !== "string" || !next || seenPageTokens.has(next))
+        throw new Error("Calendar inventory returned an invalid or repeated page token");
+      if (page === MAX_CALENDAR_LIST_PAGES - 1)
+        throw new Error("Calendar inventory exceeded its page limit");
+      seenPageTokens.add(next);
+      query.set("pageToken", next);
+    }
+    throw new Error("Calendar inventory exceeded its page limit");
+  }
+
+  /** Complete, bounded one-snapshot event inventory for exact task-ID alias recovery. */
+  async listTaskLinkInventory(): Promise<CalendarEvent[]> {
+    return (await this.listDelta()).items;
   }
 
   /**
@@ -1637,6 +1681,13 @@ export class Todoist {
     return "completed";
   }
 
+  /** Reopen an exact completed task. Used by disposable acceptance fixtures to
+   * verify that Todoist uncompletion does not require Calendar progress writes. */
+  async reopenTask(taskId: string): Promise<void> {
+    if (typeof taskId !== "string" || !taskId) throw new Error("Todoist reopen requires an exact task ID");
+    await this.request<void>(`/tasks/${encodeURIComponent(taskId)}/reopen`, { method: "POST" });
+  }
+
   async deleteTask(taskId: string): Promise<void> {
     const projectId = todoistProjectForToken(this.token);
     if (projectId) {
@@ -1918,6 +1969,14 @@ export function todoistTaskPayload(task: Omit<TodoistTask, "id">): Record<string
   if (task.due?.is_recurring && task.due.string) {
     payload.due_string = task.due.string;
     if (task.due.lang) payload.due_lang = task.due.lang;
+    // Keep the exact active occurrence alongside the rule. Parsing the rule
+    // alone can advance a past-start recurrence to its next future date.
+    if (task.due.datetime) {
+      payload.due_datetime = task.due.datetime;
+      payload.due_timezone = task.due.timezone || "Europe/London";
+    } else if (task.due.date) {
+      payload.due_date = task.due.date;
+    }
     return payload;
   }
   if (task.due?.datetime) {

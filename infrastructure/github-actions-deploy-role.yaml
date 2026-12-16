@@ -234,6 +234,7 @@ Resources:
           - Sid: ManageApplicationLogGroups
             Effect: Allow
             Action:
+              - logs:FilterLogEvents
               - logs:CreateLogGroup
               - logs:DeleteLogGroup
               - logs:PutRetentionPolicy

@@ -44,16 +44,16 @@ test("shared repair authority permits unchanged Calendar rule only with durable 
   const legacyHash = value => sha256(JSON.stringify(value));
   const oldRule = task.due.string;
   const dueHash = providerSyncBaseline(task, master).todoist.due;
-  const mapping = { syncBaseline: { version: 1,
+  const mapping = { taskId: task.id, seriesId: master.id, syncBaseline: { version: 1,
     todoist: { due: dueHash, recurrence: legacyHash(oldRule) },
-    calendar: { recurrence: legacyHash(master.recurrence) } }, calendarProgressVersion: 1 };
+    calendar: { recurrence: legacyHash(master.recurrence) } } };
 
   assert.equal(calendarRecurrenceRepairAuthority(mapping, task, master), "repair");
   assert.equal(calendarRecurrenceRepairAuthority(mapping, { ...task,
     due: { ...task.due, date: "2027-11-26" } }, { ...master,
     recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=6"] }), "ambiguous",
   "a completion advance stays protected even when Calendar also changes");
-  assert.equal(calendarRecurrenceRepairAuthority({ ...mapping, calendarProgressVersion: undefined }, task, master), "ambiguous");
+  assert.equal(calendarRecurrenceRepairAuthority({ ...mapping, seriesId: task.id }, task, master), "ambiguous");
   assert.equal(calendarRecurrenceRepairAuthority(mapping, { ...task, due: { ...task.due, string: "every 2 years" } }, master), "ambiguous");
   assert.equal(calendarRecurrenceRepairAuthority(mapping, { ...task, due: { ...task.due, date: "2027-11-26" } }, master), "ambiguous");
   assert.equal(calendarRecurrenceRepairAuthority({ ...mapping, syncBaseline: undefined }, task, master), "ambiguous");

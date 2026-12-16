@@ -90,7 +90,9 @@ function matchingRecurringInstance(instances: CalendarEvent[], task: TodoistTask
   const desired = normalizedOccurrenceStart(originalStart || task.due?.datetime || task.due?.date);
   const active = instances.filter((instance) => instance.status !== "cancelled" && Boolean(eventStart(instance)));
   if (!desired) return active.sort((a, b) => (eventStart(a) || "").localeCompare(eventStart(b) || ""))[0];
-  return active.find((instance) => normalizedOccurrenceStart(eventStart(instance)) === desired);
+  const matches = active.filter((instance) => normalizedOccurrenceStart(eventStart(instance)) === desired
+    || normalizedOccurrenceStart(eventEffectiveStart(instance)) === desired);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function taskComment(event: CalendarEvent): string {
@@ -109,8 +111,6 @@ function recurrenceLink(mapping: Mapping, owner: RecurrenceLink["owner"] = "todo
     activeInstanceId: mapping.activeInstanceId,
     originalStart: mapping.originalStart,
     activeEffectiveStart: mapping.activeEffectiveStart,
-    ...(owner === "calendar" && mapping.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
-    ...(owner === "calendar" && mapping.completedThroughOriginalStart ? { completedThroughOriginalStart: mapping.completedThroughOriginalStart } : {}),
     updatedAt: mapping.updatedAt,
   };
 }
@@ -270,7 +270,6 @@ export class ProjectAwareSynchronizer {
     if (lifecycle.action !== "upsert"
       || !mapping?.seriesId || mapping.seriesId !== mapping.taskId
       || !mapping.masterEventId
-      || !mapping.activeInstanceId
       || !todoistRecurrenceToRrule(task)
       // Google->Todoist propagation may itself cause a Todoist item:updated
       // webhook. Only a real Todoist field change is allowed to write back to
@@ -290,9 +289,19 @@ export class ProjectAwareSynchronizer {
     // exception edit.
     if (!master.recurrence?.length || !calendarRecurrenceMatchesTodoist(master, task)) return false;
 
+    const due = task.due?.datetime || task.due?.date;
+    if (!due || typeof calendar.listInstancesInWindow !== "function") return false;
+    const dueTime = /^\d{4}-\d{2}-\d{2}$/.test(due) ? Date.parse(`${due}T12:00:00Z`) : Date.parse(due);
+    if (!Number.isFinite(dueTime)) return false;
+    const day = 86_400_000;
+    const observed = await calendar.listInstancesInWindow(master.id,
+      new Date(dueTime - day).toISOString(), new Date(dueTime + day).toISOString());
+    const selected = matchingRecurringInstance(observed.filter((event) => event.recurringEventId === master.id
+      && event.status === "confirmed"), task);
+    if (!selected) return false;
     let active: CalendarEvent;
     try {
-      active = await calendar.getEvent(mapping.activeInstanceId);
+      active = await calendar.getEvent(selected.id);
     } catch (error) {
       if ([404, 410].includes(Number((error as { status?: number }).status))) return false;
       throw error;
@@ -300,12 +309,11 @@ export class ProjectAwareSynchronizer {
     // This path only handles metadata on an already synchronized exception.
     // Due changes and partially applied timing writes go through the guarded
     // occurrence handler with the original webhook evidence.
-    if (active.id !== mapping.activeInstanceId || active.status !== "confirmed" || !active.etag
+    if (active.id !== selected.id || active.status !== "confirmed" || !active.etag
       || active.recurringEventId !== master.id
-      || !mapping.originalStart || normalizedOccurrenceStart(eventStart(active)) !== normalizedOccurrenceStart(mapping.originalStart)
-      || !mapping.activeEffectiveStart
-      || normalizedOccurrenceStart(eventEffectiveStart(active)) !== normalizedOccurrenceStart(mapping.activeEffectiveStart)
-      || !startsMatch(active, task) || !todoistOwnedOccurrenceIsException(master, active)
+      || !(normalizedOccurrenceStart(eventStart(active)) === normalizedOccurrenceStart(due)
+        || normalizedOccurrenceStart(eventEffectiveStart(active)) === normalizedOccurrenceStart(due))
+      || !todoistOwnedOccurrenceIsException(master, active)
       || ((active.summary || "") === (task.content || "") && (active.description || "") === (task.description || ""))) return false;
     const liveTask = await todoist.getTask(task.id);
     if (!sameCalendarDeltaTaskEvidence(task, liveTask)) return false;
@@ -332,12 +340,11 @@ export class ProjectAwareSynchronizer {
     const stored = await calendar.upsertEventIfUnchanged({
       ...active, summary: liveTask.content, description: liveTask.description || "",
     }, active.id, active.etag);
+    const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+      activeEffectiveStart: _activeEffectiveStart, ...stableMapping } = mapping;
     const nextMapping: Mapping = {
-      ...mapping,
+      ...stableMapping,
       eventId: master.id,
-      activeInstanceId: stored.id,
-      originalStart: recurrenceOriginalStart(stored) || mapping.originalStart,
-      activeEffectiveStart: eventEffectiveStart(stored) || mapping.activeEffectiveStart,
       updatedAt: new Date().toISOString(),
     };
     await this.delegate.persistProviderMapping(nextMapping, todoist);
@@ -503,6 +510,12 @@ export class ProjectAwareSynchronizer {
     const lifecycle = todoistCalendarLifecycle(payload);
     if (!lifecycle) return;
 
+    if (lifecycle.reason === "completed" || lifecycle.reason === "uncompleted") {
+      return this.state.audit(delivery.profile, "todoist_completion_local_only", {
+        taskId: task.id, event: payload.event_name, projectTransitionIgnored: true,
+      });
+    }
+
     // Retained completions can belong to a different profile than the live
     // projection. Give each owner its own guarded deletion decision.
     if (mapping && lifecycle.reason === "deleted") {
@@ -535,16 +548,6 @@ export class ProjectAwareSynchronizer {
           }
           return;
         }
-        if (lifecycle.action === "complete_projection") {
-          const releaseOwnerWriter = await acquireMoveWriterLeases([retained[0].profile], delivery.profile);
-          try {
-          return await this.delegate.process({
-            ...delivery,
-            profile: retained[0].profile,
-            body: JSON.stringify(payload),
-          });
-          } finally { await releaseOwnerWriter(); }
-        }
         return this.state.audit(retained[0].profile, "todoist_completed_projection_terminal_update_ignored", {
           taskId: task.id,
           event: payload.event_name,
@@ -560,20 +563,6 @@ export class ProjectAwareSynchronizer {
       const release = await acquireMoveWriterLeases([mapping.profile], delivery.profile);
       try { return await this.delegate.process({ ...delivery, profile: mapping.profile, body: JSON.stringify(payload) }); }
       finally { await release(); }
-    }
-
-    // Completion is terminal for synchronization. Preserve the projection in
-    // the profile that currently owns it rather than interpreting a concurrent
-    // project move as a reason to delete Calendar history.
-    if (lifecycle.action === "complete_projection" && mapping?.profile) {
-      const releaseOwnerWriter = await acquireMoveWriterLeases([mapping.profile], delivery.profile);
-      try {
-      return await this.delegate.process({
-        ...delivery,
-        profile: mapping.profile,
-        body: JSON.stringify(payload),
-      });
-      } finally { await releaseOwnerWriter(); }
     }
 
     const oldProjectId = rawPayload.event_data_extra?.old_item?.project_id;
@@ -1004,8 +993,6 @@ export class ProjectAwareSynchronizer {
       activeInstanceId: active.id,
       originalStart: recurrenceOriginalStart(active),
       activeEffectiveStart: eventEffectiveStart(active),
-      ...(sourceMapping.calendarProgressVersion === 1 ? { calendarProgressVersion: 1 as const } : {}),
-      ...(sourceMapping.completedThroughOriginalStart ? { completedThroughOriginalStart: sourceMapping.completedThroughOriginalStart } : {}),
       updatedAt: new Date().toISOString(),
     };
   }

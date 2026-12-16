@@ -70,11 +70,9 @@ export function reconciliationCanBeRecovered(state, now = Date.now()) {
   return Number.isFinite(stalledAtMs) && now - stalledAtMs >= 15 * 60_000;
 }
 
-/** Wait for the queued post-completion pass, re-admitting its durable
+/** Wait for an independently queued reconciliation, re-admitting its durable
  * generation only after it has failed or stopped making progress for the
- * worker lease. The acceptance job can outlive one worker invocation and its
- * SQS visibility delay, so the input's per-provider-hop timeout is too short
- * for this state-machine wait. */
+ * worker lease. */
 export async function waitForReconciliationCompletion({
   state, request, profile, initialRequest, timeoutMs,
   pollIntervalMs = 3000, maxRecoveries = 2,
@@ -82,7 +80,7 @@ export async function waitForReconciliationCompletion({
   onRecovery = () => {},
 }) {
   if (!initialRequest?.queued || !initialRequest.generation) {
-    throw new Error("Post-completion reconciliation was not queued");
+    throw new Error("Reconciliation was not queued");
   }
   const deadline = now() + timeoutMs;
   let expectedGeneration = initialRequest.generation;
@@ -90,17 +88,17 @@ export async function waitForReconciliationCompletion({
   while (now() < deadline) {
     const current = await state.getReconciliationState(profile);
     if (current?.generation !== expectedGeneration) {
-      throw new Error("Post-completion reconciliation generation changed");
+      throw new Error("Reconciliation generation changed");
     }
     if (current && !current.pending) return current;
     if (current?.pending && reconciliationCanBeRecovered(current, now())) {
       if (recoveries >= maxRecoveries) {
-        throw new Error("Post-completion reconciliation recovery limit was exhausted");
+        throw new Error("Reconciliation recovery limit was exhausted");
       }
       const next = await request();
-      if (next.enqueueError) throw new Error("Post-completion reconciliation queue admission failed");
+      if (next.enqueueError) throw new Error("Reconciliation queue admission failed");
       if (!next.queued && !next.coalesced) {
-        throw new Error("Post-completion reconciliation was not queued");
+        throw new Error("Reconciliation was not queued");
       }
       expectedGeneration = next.generation;
       recoveries += 1;
@@ -108,7 +106,7 @@ export async function waitForReconciliationCompletion({
     }
     await sleep(pollIntervalMs);
   }
-  throw new Error("Post-completion reconciliation timed out");
+  throw new Error("Reconciliation timed out");
 }
 
 /** Delete only the still-current mapped occurrence. A Calendar 412 is safe to
@@ -126,7 +124,7 @@ export async function deleteCurrentOccurrenceWithRetry({
     ]);
     if (calendarResourceAbsent(liveEvent)) return "already_absent";
     if (liveEvent.id !== event.id || liveEvent.recurringEventId !== event.recurringEventId
-      || identity(liveEvent) !== identity(event) || mapping?.activeInstanceId !== event.id
+      || identity(liveEvent) !== identity(event)
       || !sameProviderInstant(due(liveTask), expectedDue)
       || !sameProviderInstant(start(liveEvent), expectedDue)) {
       throw new Error("Calendar current occurrence changed before guarded acceptance deletion");
@@ -144,34 +142,15 @@ export async function deleteCurrentOccurrenceWithRetry({
   throw new Error("Calendar current occurrence deletion retry limit was exhausted");
 }
 
-/** Verify that ordinary reconciliation after local Todoist completion kept
- * one native task mapped to the same Calendar series and current occurrence. */
-export function nativeRecurringPairAfterReconciliation({
-  task, tasks, mapping, master, instances, taskId, title, masterEventId, priorMaster, priorInstances,
-}) {
-  const active = instances.find(event => event.id === mapping?.activeInstanceId);
-  const due = task?.due?.datetime || task?.due?.date;
-  const activeStart = active?.start?.dateTime || active?.start?.date;
-  return Boolean(task?.id === taskId && task.due?.is_recurring && due
-    && tasks.filter(candidate => candidate.content === title && !candidate.is_deleted
-      && !candidate.is_completed && !candidate.completed_at).length === 1
-    && mapping?.taskId === taskId && mapping.masterEventId === masterEventId
-    && master?.id === masterEventId && master.status === "confirmed" && master.recurrence?.length
-    && active?.status === "confirmed" && active.recurringEventId === masterEventId
-    && sameProviderInstant(activeStart, due)
-    && calendarSchedule(master, instances) === calendarSchedule(priorMaster, priorInstances));
-}
-
 export function calendarOwnedRecurrenceCorrelationMatches({ event, mapping, profile, calendarId, masterEventId }) {
   const shared = event?.extendedProperties?.shared;
   return Boolean(shared && mapping
     && shared.taskId === mapping.taskId && shared.syncTaskId === mapping.taskId
     && shared.syncProfile === profile && shared.syncCalendarId === calendarId
     && shared.syncEventId === masterEventId && shared.syncMasterEventId === masterEventId
-    && shared.syncActiveInstanceId === mapping.activeInstanceId && shared.syncProgressVersion === "1"
     && mapping.profile === profile && mapping.calendarId === calendarId
     && mapping.masterEventId === masterEventId && mapping.taskId
-    && mapping.eventId === mapping.activeInstanceId && mapping.calendarProgressVersion === 1);
+    && shared.syncSeriesId === mapping.seriesId);
 }
 
 export function unsupportedCalendarRecurrencePreserved({

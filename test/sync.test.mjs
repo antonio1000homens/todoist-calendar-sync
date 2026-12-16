@@ -509,7 +509,7 @@ test("classifies Todoist due removal separately from deletion and completion", (
     dueAdded: true,
   });
   assert.deepEqual(todoistCalendarLifecycle({ event_name: "item:completed", event_data: { id: "task-4", content: "Task", due } }), {
-    action: "complete_projection",
+    action: "skip",
     reason: "completed",
     dueAdded: false,
   });
@@ -523,6 +523,33 @@ test("classifies Todoist due removal separately from deletion and completion", (
     reason: "undated",
     dueAdded: false,
   });
+});
+
+test("suppresses a stale due-removal echo after a recurring task due date is restored", async () => {
+  const task = { id: "annual-recovery", content: "Annual review", project_id: profiles.home.todoistProjectId,
+    due: { date: "2027-03-15", string: "every year starting 15 Mar 2027", is_recurring: true },
+    updated_at: "2026-12-15T09:14:10Z" };
+  const audits = [];
+  let calendarDeletes = 0;
+  let providerReads = 0;
+  const state = {
+    async audit(profile, action, detail) { audits.push({ profile, action, detail }); },
+  };
+  const calendar = { async deleteEvent() { calendarDeletes += 1; } };
+  const todoist = {
+    async listProjectComments() { return []; },
+    async getTask(id) { providerReads += 1; assert.equal(id, task.id); return structuredClone(task); },
+  };
+  const sync = new Synchronizer(state, undefined, async () => ({ calendar, todoist }));
+  await sync.process({ id: "stale-due-removal", kind: "todoist", profile: "home", mode: "aws",
+    headers: {}, receivedAt: "2026-12-15T09:14:11Z",
+    body: JSON.stringify({ event_name: "item:updated",
+      event_data: { id: task.id, content: task.content, due: null },
+      event_data_extra: { old_item: { id: task.id, content: task.content, due: { date: "2027-03-15" } } } }) });
+  assert.equal(providerReads, 1);
+  assert.equal(calendarDeletes, 0);
+  assert.ok(audits.some(entry => entry.action === "todoist_stale_due_removal_suppressed"
+    && entry.detail.currentDue === "2027-03-15"));
 });
 
 test("rechecks completion immediately before Calendar-to-Todoist mutation", async () => {
@@ -691,6 +718,16 @@ test("clears stale timed Todoist fields when Calendar becomes all-day", () => {
     description: "",
     due_string: "every Wednesday at 2:00pm starting 4 Nov 2026 ending 25 Nov 2026",
     due_lang: "en",
+    due_datetime: "2026-11-04T14:00:00Z",
+    due_timezone: "Europe/London",
+  });
+  assert.deepEqual(todoistTaskPayload({ content: "Annual", due: {
+    date: "2027-03-15", string: "every year", is_recurring: true,
+  } }), {
+    content: "Annual",
+    description: "",
+    due_string: "every year",
+    due_date: "2027-03-15",
   });
 });
 

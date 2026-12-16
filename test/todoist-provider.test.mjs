@@ -80,6 +80,22 @@ test("Todoist completion does not advance an already completed task again",async
   }finally{globalThis.fetch=originalFetch;}
 });
 
+test("Todoist reopens the exact task through the native reopen endpoint", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, init });
+    return new Response(null, { status: 204 });
+  };
+  try {
+    const todoist = new Todoist("reopen-test-token");
+    await todoist.reopenTask("task/with-special-id");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://api.todoist.com/api/v1/tasks/task%2Fwith-special-id/reopen");
+    assert.equal(calls[0].init.method, "POST");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("Todoist project preflight requires the exact configured project identity",async()=>{
   const originalFetch=globalThis.fetch,calls=[];
   globalThis.fetch=async(url,init={})=>{

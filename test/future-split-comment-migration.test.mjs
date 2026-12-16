@@ -45,7 +45,7 @@ test("Calendar-owned project comment evidence cannot be migrated to Todoist recu
   const api = new Todoist(token);
   api.listProjectComments = async () => [{
     ...oldComment, content: serializeMappingComment({
-      ...oldMapping, recurrenceOwner: "calendar", todoistPhaseBVersion: undefined, calendarProgressVersion: 1,
+      ...oldMapping, recurrenceOwner: "calendar", seriesId: "calendar-series", todoistPhaseBVersion: undefined,
     }, profiles.antonio.todoistProjectId, undefined, 2),
   }];
   api.upsertProjectComment = async () => { throw new Error("must not mutate"); };
