@@ -2756,13 +2756,13 @@ export class Synchronizer {
           || b.payload.mappingRevision - a.payload.mappingRevision
           || Date.parse(b.payload.updatedAt) - Date.parse(a.payload.updatedAt));
     }
-    const mappedTaskIds = new Set(providerMappings.map(entry => entry.payload.taskId));
+    let mappedTaskIds = new Set(providerMappings.map(entry => entry.payload.taskId));
     // Reconcile each exact provider series through the same handler used by
     // webhooks. Choose the handler from current Calendar recurrence metadata;
     // mapping owner labels are not part of dispatch.
-    const recurrenceMappings = providerMappings.map(mappingFromProjectMappingComment)
+    let recurrenceMappings = providerMappings.map(mappingFromProjectMappingComment)
       .filter(mapping => mapping.seriesId && mapping.masterEventId);
-    const masterIds = [...new Set(recurrenceMappings.map(mapping => mapping.masterEventId!))].sort();
+    let masterIds = [...new Set(recurrenceMappings.map(mapping => mapping.masterEventId!))].sort();
     let linkedTaskInventory: Map<string, CalendarEvent[]> | undefined;
     const linkedCalendarEvents = async (taskId: string): Promise<CalendarEvent[]> => {
       if (typeof calendar.listTaskLinkInventory !== "function") {
@@ -2786,6 +2786,48 @@ export class Synchronizer {
       }
       return (linkedTaskInventory.get(taskId) || []).map(event => structuredClone(event));
     };
+    // Resolve an exact Calendar split before the stale mapped predecessor is
+    // verified. Reuse the same Calendar series handler as the scheduled
+    // continuation path so its existing split guards remain authoritative.
+    if (calendarSnapshot && typeof calendar.listLinkedEventsByTodoistTaskId === "function") {
+      const checked = new Set(masterIds);
+      for (const mapping of recurrenceMappings) {
+        for (const linkedMasterId of [...new Set((await linkedCalendarEvents(mapping.taskId))
+          .filter(event => event.status !== "cancelled"
+            && (event.extendedProperties?.shared?.taskId === mapping.taskId
+              || event.extendedProperties?.shared?.syncTaskId === mapping.taskId))
+          .map(event => event.recurringEventId || event.id))].sort()) {
+          if (checked.has(linkedMasterId) || linkedMasterId === mapping.masterEventId) continue;
+          checked.add(linkedMasterId);
+          let continuation: CalendarEvent;
+          try { continuation = await calendar.getEvent(linkedMasterId); }
+          catch (error) {
+            if (calendarEventGoneOnDirectRead(error)) continue;
+            throw error;
+          }
+          if (continuation.status !== "confirmed" || !boundedWeeklyCadenceMaster(continuation)) continue;
+          const receivedAt = new Date().toISOString();
+          const delivery: Delivery = {
+            id: `snapshot-reconcile:${profile}:calendar-continuation:${linkedMasterId}:${receivedAt}`,
+            kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
+            body: JSON.stringify({ kind: "calendar", event: continuation }),
+          };
+          const outcome = await this.applyCalendarSeries(delivery, continuation, todoist);
+          recordOutcome(outcome);
+          if (outcome === "repaired") {
+            providerMappings = buildProjectMappingIndex(await todoist.listProjectComments(projectId, true)).parsed
+              .filter(entry => entry.payload.profile === profile && entry.payload.projectId === projectId)
+              .sort((a, b) => a.payload.taskId.localeCompare(b.payload.taskId)
+                || b.payload.mappingRevision - a.payload.mappingRevision
+                || Date.parse(b.payload.updatedAt) - Date.parse(a.payload.updatedAt));
+            mappedTaskIds = new Set(providerMappings.map(entry => entry.payload.taskId));
+            recurrenceMappings = providerMappings.map(mappingFromProjectMappingComment)
+              .filter(candidate => candidate.seriesId && candidate.masterEventId);
+            masterIds = [...new Set(recurrenceMappings.map(candidate => candidate.masterEventId!))].sort();
+          }
+        }
+      }
+    }
     for (const masterEventId of masterIds) {
       let master: CalendarEvent;
       try { master = await calendar.getEvent(masterEventId); }
@@ -4298,7 +4340,7 @@ export class Synchronizer {
 
   /**
    * Recover only an exact, same-cadence all-day weekly Google split. The
-   * deterministic Google successor ID alone is NOT authority: require
+   * deterministic Google successor ID alone is not authority: require
    * independent provider-native task correlation or reciprocal split lineage,
    * a unique versioned project comment, and a non-overlapping history cap.
    * No provider create/delete or recurrence/date mutation is permitted here.
