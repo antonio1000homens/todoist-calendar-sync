@@ -29,9 +29,11 @@ export async function runReconciliationAcceptance({
 
   for (const profile of profiles) {
     for (let passNumber = 1; passNumber <= 2; passNumber += 1) {
-      await wait(async () => !(await state.getReconciliationState(profile))?.pending);
       let request;
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        // Request first: the repository coalesces fresh in-flight work and
+        // safely re-enqueues a stale pending generation. Waiting for pending
+        // to clear before requesting would strand stale queued generations.
         request = await requestProfileReconciliation(profile);
         if (request.queued) break;
         if (!request.coalesced && request.enqueueError) throw new Error("reconciliation_enqueue_failed");

@@ -22,6 +22,18 @@ for (const timestamp of ['lastStartedAt', 'lastEnqueuedAt']) {
   });
 }
 
+test('manual reconciliation re-enqueues a stale accepted generation with no worker start', async (t) => {
+  const previous = run({ status: 'queued', queueState: 'accepted', lastEnqueuedAt: old, lastProgressAt: old });
+  const db = reconciliationDatabase(t, [previous]);
+  const result = await new StateRepository().requestReconciliation('home', 'manual');
+
+  assert.equal(result.created, true);
+  assert.equal(result.shouldEnqueue, true);
+  assert.notEqual(result.state.generation, previous.generation);
+  assert.equal(db.get('RECONCILE_RUN#home#old').generation, previous.generation);
+  assert.equal(db.get('RECONCILE#home').pending, true);
+});
+
 test('a legacy run that resumes during retry is coalesced instead of superseded', async (t) => {
   const db = reconciliationDatabase(t, [run({ lastStartedAt: old })]);
   db.fault.beforeWrite = (items) => {
