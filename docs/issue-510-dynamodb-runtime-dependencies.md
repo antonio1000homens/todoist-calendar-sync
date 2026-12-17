@@ -68,6 +68,40 @@ DynamoDB mapping lookup as its authority. It does **not** prove that mapping or
 recurrence rows can be deleted: repository retirement/recovery transactions
 and unfinished provider cleanup paths still observe them.
 
+## Mapping and recurrence write paths
+
+The production creation path in `Synchronizer.persistProviderMapping()` requires
+the Todoist project-comment API, verifies the provider pair, then updates the
+machine-managed project comment. Its `StateRepository.putMapping()` fallback is
+reachable only for `isLegacyTestAdapter()` clients. `SnapshotReconciler` uses
+the same provider-comment path; its state-backed mapping reads are similarly
+limited to legacy test adapters. `future-split-execution.ts` permits a state
+lookup fallback only when provider clients are absent, which is a test adapter
+shape; production callers provide provider clients and inspect provider
+comments.
+
+An exhaustive source search for calls to `putMapping()`,
+`putNewRecurrenceMappingIfUnowned()`, `putRecurrenceLink()`,
+`commitFlattenMapping()`, and `commitRecurrenceConsolidation()` found no
+deployed production caller outside the repository declarations. Tests and
+test doubles do call these helpers. This is evidence that ordinary production
+creation no longer writes the DynamoDB correlation indexes; it does not make
+the records safe to delete while deployed cleanup and retirement paths still
+read or delete exact legacy rows.
+
+The remaining production path categories are therefore:
+
+| Path | Legacy row behavior | Existing replacement evidence |
+| --- | --- | --- |
+| Ordinary sync/reconciliation | No DynamoDB correlation lookup/write for real provider clients. | Todoist project comments and Calendar shared properties; live project-comment inventory is already used for relationship resolution. |
+| Verified deletion cleanup | Exact-key reads and conditional deletes of any matching legacy indexes that still exist. | Callers have fresh exact provider IDs; some paths re-read both providers across all configured profiles. State rows are cleanup residue, not correlation authority. |
+| Completion, occurrence and orphan retirement | Conditional reads/deletes of exact legacy mapping/recurrence rows, plus transient reservation, provider completion proof, writer/repair and erasure barriers. | The callers perform exact current provider reads; review each method before removing its cleanup transaction. Keep transient operational barriers only where still needed. |
+| Specialized future-series / recurrence operation state | `FUTURE_SPLIT`, consolidation receipts and short-lived operation guards may still gate specialized repair flows; they are distinct from ordinary correlation indexes. | These need state-machine-specific review; do not classify them as dead based only on missing `putMapping()` calls. |
+
+No exact production key allowlist is approved by this source audit. The partial
+inventory and controlled cutover are still required before deleting historical
+rows.
+
 ## Active occurrence and completion-progress persistence
 
 The ordinary provider-native mapping writer is series-based. `serializeMappingComment()`
