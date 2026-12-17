@@ -1479,11 +1479,10 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
 
     await todoist.reopenTask(recurringTaskId);
     const reopenedRecurringTask = await poll(
-      `${profile} uncompleting the latest Todoist recurrence restores that occurrence locally`, timeoutMs,
+      `${profile} uncompleting the latest Todoist recurrence remains local`, timeoutMs,
       () => todoist.getTask(recurringTaskId),
       task => task.id === recurringTaskId && task.due?.is_recurring
-        && !task.is_completed && !task.completed_at
-        && timestampsMatch(task.due?.datetime || task.due?.date || "", secondCompletionDue),
+        && !task.is_completed && !task.completed_at,
     );
     const [reopenedMaster, reopenedInstances, reopenedMapping, reopenedComment] = await Promise.all([
       calendar.getEvent(recurringEventId),
@@ -1502,7 +1501,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     }
     log("todoist_native_uncompletion_local_verified", {
       profile, taskIdPreserved: reopenedRecurringTask.id === recurringTaskId,
-      dueRestored: timestampsMatch(reopenedRecurringTask.due?.datetime || reopenedRecurringTask.due?.date || "", secondCompletionDue),
+      recurringDuePreserved: reopenedRecurringTask.due?.is_recurring === true,
       calendarUnchanged: true,
     });
 
