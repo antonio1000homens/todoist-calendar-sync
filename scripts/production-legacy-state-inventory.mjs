@@ -42,7 +42,7 @@ function safeFamily(pk) {
 function safeProfile(item, pk) {
   if (PROFILES.has(item.profile)) return item.profile;
   const segments = typeof pk === "string" ? pk.split("#") : [];
-  const profile = segments[1];
+  const profile = segments[0] === "SYNC_CONTROL" ? segments[1]?.split(":", 1)[0] : segments[1];
   return PROFILES.has(profile) ? profile : "unscoped";
 }
 

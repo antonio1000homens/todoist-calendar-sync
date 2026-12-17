@@ -12,9 +12,10 @@ test("legacy state inventory scans read-only and emits aggregate keys without pr
         Items: [
           { pk: "TASK#antonio#private-task-id", sk: "MAP", profile: "antonio", status: "open" },
           { pk: "REVIEW_CASE#private-case-id", sk: "STATE", profile: "work", status: "needs_review" },
+          { pk: "SYNC_CONTROL#home:todoist:private-control-id", sk: "STATE", status: "running" },
           { pk: "UNEXPECTED_PREFIX#private-id", sk: "unknown-sort-key", status: "secret-value" },
         ],
-        ScannedCount: 3,
+        ScannedCount: 4,
         ConsumedCapacity: { CapacityUnits: 1.5 },
       };
     },
@@ -28,18 +29,21 @@ test("legacy state inventory scans read-only and emits aggregate keys without pr
   assert.equal(calls[0].input.ConsistentRead, false);
   assert.deepEqual(report.familyByProfile, {
     "antonio.TASK": 1,
+    "home.SYNC_CONTROL": 1,
     "unscoped.OTHER": 1,
     "work.REVIEW_CASE": 1,
   });
   assert.deepEqual(report.statusByFamily, {
     "OTHER.other": 1,
     "REVIEW_CASE.needs_review": 1,
+    "SYNC_CONTROL.running": 1,
     "TASK.open": 1,
   });
   assert.equal(report.readCapacityUnits, 1.5);
   assert.equal(report.complete, true);
-  assert.equal(JSON.stringify(report).includes("private-task-id"), false);
+  assert.equal(JSON.stringify(report).includes("private-control-id"), false);
   assert.equal(JSON.stringify(report).includes("private-case-id"), false);
+  assert.equal(JSON.stringify(report).includes("private-task-id"), false);
   assert.equal(JSON.stringify(report).includes("secret-value"), false);
 });
 
