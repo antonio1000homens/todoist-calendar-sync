@@ -23,6 +23,7 @@ Resources:
             Effect: Allow
             Action:
               - dynamodb:GetItem
+              - dynamodb:Scan
             Resource:
               - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ResourceNamePrefix}-state-*
           - Sid: EnqueueProductionReconciliation
