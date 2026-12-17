@@ -33,6 +33,10 @@ export function workerLogFilterPatterns(profile) {
 export function sanitizeWorkerError(error) {
   if (!error || typeof error !== "object") return {};
   const cause = error.cause && typeof error.cause === "object" ? error.cause : {};
+  const safeCauseMessages = new Set([
+    "Todoist cancellation successor update did not verify",
+    "Todoist did not retain the verified Calendar exception successor due",
+  ]);
   return {
     errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name)
       ? error.name : null,
@@ -53,6 +57,7 @@ export function sanitizeWorkerError(error) {
       ? cause.code : null,
     causeStatus: Number.isInteger(cause.status) && cause.status >= 400 && cause.status < 600
       ? cause.status : null,
+    causeReason: safeCauseMessages.has(cause.message) ? cause.message : null,
   };
 }
 

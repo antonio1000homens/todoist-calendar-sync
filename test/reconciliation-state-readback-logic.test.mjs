@@ -35,6 +35,7 @@ test("worker error readback keeps bounded failure stage and provider codes, drop
     causeName: "GoogleCalendarError",
     causeCode: null,
     causeStatus: 412,
+    causeReason: null,
   });
   assert.deepEqual(sanitizeWorkerError({
     name: "Exception with free text",
@@ -53,6 +54,7 @@ test("worker error readback keeps bounded failure stage and provider codes, drop
     causeName: null,
     causeCode: null,
     causeStatus: null,
+    causeReason: null,
   });
 });
 
