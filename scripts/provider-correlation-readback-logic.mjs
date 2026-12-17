@@ -1,5 +1,14 @@
 import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 
+function parseLogRecord(message) {
+  if (typeof message !== "string") return undefined;
+  try { return JSON.parse(message); } catch { /* Runtime prefixes can precede the structured JSON payload. */ }
+  const start = message.indexOf("{");
+  const end = message.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try { return JSON.parse(message.slice(start, end + 1)); } catch { return undefined; }
+}
+
 export function summarizeProviderCorrelation({
   profile, projectId, calendarId, task, master, mappings, activeOccurrence, seriesInstances = [],
 }) {
@@ -192,8 +201,8 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
   ]);
   const selected = [];
   for (const event of events) {
-    let record;
-    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    const record = parseLogRecord(event.message);
+    if (!record || typeof record !== "object") continue;
     const eventProfile = record.profile || record.delivery?.profile;
     if (!allowed.has(record.event) || eventProfile !== profile
       || !profileOnly && record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
@@ -236,8 +245,8 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
 export function summarizeProfileAuditEventCounts(events, profile) {
   const counts = new Map();
   for (const event of events) {
-    let record;
-    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    const record = parseLogRecord(event.message);
+    if (!record || typeof record !== "object") continue;
     if ((record.profile || record.delivery?.profile) !== profile
       || typeof record.event !== "string" || !/^[a-z][a-z0-9_]{0,99}$/.test(record.event)) continue;
     counts.set(record.event, (counts.get(record.event) || 0) + 1);
@@ -248,6 +257,7 @@ export function summarizeProfileAuditEventCounts(events, profile) {
 
 export function summarizeProfileAuditMessageShapes(events, profile) {
   const result = { total: events.length, stringMessage: 0, missingMessage: 0, startsObject: 0, startsQuoted: 0,
+    containsObjectPayload: 0,
     json: 0, hasEventName: 0, topProfile: 0, nestedDeliveryProfile: 0, matchingProfileEvent: 0 };
   for (const event of events) {
     if (typeof event.message !== "string") { result.missingMessage += 1; continue; }
@@ -255,8 +265,9 @@ export function summarizeProfileAuditMessageShapes(events, profile) {
     const message = event.message.trimStart();
     if (message.startsWith("{")) result.startsObject += 1;
     if (message.startsWith('"')) result.startsQuoted += 1;
-    let record;
-    try { record = JSON.parse(message); } catch { continue; }
+    if (message.includes("{")) result.containsObjectPayload += 1;
+    const record = parseLogRecord(message);
+    if (!record || typeof record !== "object") continue;
     result.json += 1;
     if (typeof record.event === "string") result.hasEventName += 1;
     if (record.profile === profile) result.topProfile += 1;

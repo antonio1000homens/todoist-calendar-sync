@@ -49,7 +49,7 @@ test("profile-only audit readback shows DLQ disposition without message content 
 
 test("profile audit counts expose only event names for top-level and nested deliveries", () => {
   const events = [
-    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } }) },
+    { message: `runtime-prefix ${JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } })}` },
     { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "other-private-id" } }) },
     { message: JSON.stringify({ event: "calendar_recurrence_reconciliation_unverified", profile: "antonio",
       taskId: "private-id", reason: "private_reason" }) },
@@ -68,13 +68,13 @@ test("profile audit counts expose only event names for top-level and nested deli
 
 test("profile audit message shapes expose only parsing and profile-match counts", () => {
   const events = [
-    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } }) },
+    { message: `runtime-prefix ${JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } })}` },
     { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "home" } }) },
     { message: "private provider content" },
   ];
 
   assert.deepEqual(summarizeProfileAuditMessageShapes(events, "antonio"), {
-    total: 3, stringMessage: 3, missingMessage: 0, startsObject: 2, startsQuoted: 0,
+    total: 3, stringMessage: 3, missingMessage: 0, startsObject: 1, startsQuoted: 0, containsObjectPayload: 2,
     json: 2, hasEventName: 2, topProfile: 0, nestedDeliveryProfile: 1, matchingProfileEvent: 1,
   });
 });
