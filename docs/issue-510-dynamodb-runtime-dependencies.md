@@ -63,11 +63,42 @@ DynamoDB mapping lookup as its authority. It does **not** prove that mapping or
 recurrence rows can be deleted: repository retirement/recovery transactions
 and unfinished provider cleanup paths still observe them.
 
+## Active occurrence and completion-progress persistence
+
+The ordinary provider-native mapping writer is series-based. `serializeMappingComment()`
+writes the task ID, stable series/master IDs, and the allowed last-synced field
+baseline; it omits `activeInstanceId`, `activeEffectiveStart`,
+`calendarProgressVersion`, and `completedThroughOriginalStart`. It writes an
+`originalStart` only for the separate retained terminal-occurrence shape, not
+for a live active occurrence. `mappingFromProjectMappingComment()` also does
+not rehydrate legacy active/progress fields as current mapping state.
+
+Calendar correlation writes set the stable task/series/master identity. The
+provider adapter strips legacy `syncActiveInstanceId`, `syncOriginalStart`,
+`syncActiveEffectiveStart`, `syncProgressVersion`, and
+`syncCompletedThrough` properties, and its guarded correlation readback clears
+those old keys while preserving unrelated shared properties. The ordinary
+production mapping path persists through Todoist project comments;
+`StateRepository.putMapping()` is reached only by the legacy test-adapter path
+in `Synchronizer.persistProviderMapping()`. Repository persistence helpers
+strip active/progress fields from stable series rows and recurrence links.
+
+Existing regressions assert the serialized and rehydrated project mapping is
+series-only (`test/mapping-comments.test.mjs`) and that Calendar conversion and
+correlation cleanup removes old progress properties while retaining unrelated
+properties (`test/calendar-conversion.test.mjs` and
+`test/calendar-watch-provider.test.mjs`). This is source/test evidence, not a
+new live production readback. Previously persisted DynamoDB rows are still
+subject to the complete inventory and reviewed cutover; no such rows were
+deleted here.
+
 ## Evidence and remaining work
 
 - [PR #785](https://github.com/antonio1000homens/todoist-calendar-sync/pull/785)
-  removes the unused DynamoDB reconciliation baseline store. Its CI passed on
-  `7aec90384b0b806cc696033f97b92b8cffe48147`.
+  removes the unused DynamoDB reconciliation baseline store, removes the
+  cancelled-annual recovery baseline read/delete, and records this
+  active-occurrence persistence audit. CI passed on
+  `f9667579d1165a613c5508dbddc6c45995ab2176` before this documentation follow-up.
 - [PR #784](https://github.com/antonio1000homens/todoist-calendar-sync/pull/784)
   contains the low-rate sanitized inventory runner and key-family candidates.
   Its production workflow has not run because the current Actions role lacks
