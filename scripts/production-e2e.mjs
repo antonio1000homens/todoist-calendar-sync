@@ -19,10 +19,11 @@ import {
   deleteCurrentOccurrenceWithRetry,
   waitForReconciliationCompletion,
   reconciliationCanBeRecovered,
+  reconciliationFailureCode,
   sameProviderInstant,
   unsupportedCalendarRecurrencePreserved,
 } from "./production-e2e-assertions.mjs";
-import { providerNotFound, providerStatus, safeDeleteCalendar, safeDeleteTodoist } from "./production-provider-cleanup.mjs";
+import { providerNotFound, safeDeleteCalendar, safeDeleteTodoist } from "./production-provider-cleanup.mjs";
 
 const PROFILE_NAMES = ["antonio"];
 const DEFAULT_TIMEOUT_SECONDS = 180;
@@ -31,10 +32,11 @@ const RECONCILIATION_STALL_LEASE_MS = 15 * 60_000;
 let lastAcceptanceStage = "provider_scope_verification";
 
 class AcceptanceTimeoutError extends Error {
-  constructor(stage) {
+  constructor(stage, lastOperationFailureCode) {
     super(`Timed out waiting for ${stage}`);
     this.name = "AcceptanceTimeoutError";
     this.stage = stage;
+    this.lastOperationFailureCode = lastOperationFailureCode;
   }
 }
 
@@ -74,20 +76,9 @@ function safeFailure(error) {
   }
   if (error instanceof AcceptanceTimeoutError) {
     const stage = error.stage.replace(/\b(?:home|antonio|work)\b/gi, "profile");
-    return `timeout:${stage}`;
+    return `timeout:${stage}${error.lastOperationFailureCode ? `:${error.lastOperationFailureCode}` : ""}`;
   }
-  if (error?.name === "AbortError" || error?.name === "TimeoutError") return "provider_request_timeout";
-  const status = providerStatus(error);
-  if (status) return `provider_http_status_${status}`;
-  if (typeof error?.message === "string"
-    && /^Unable to request reconciliation for (?:antonio|home|work) because state changed repeatedly$/.test(error.message)) {
-    return "reconciliation_request_state_changed_repeatedly";
-  }
-  // AWS SDK exception names are safe machine diagnostics; never include their
-  // messages, which can contain provider resources or request details.
-  if (error?.$metadata && typeof error.name === "string"
-    && /^[A-Za-z][A-Za-z0-9]{0,60}$/.test(error.name)) return `aws_${error.name}`;
-  return "acceptance_operation_failed";
+  return reconciliationFailureCode(error) || "acceptance_operation_failed";
 }
 
 function sleep(ms) {
@@ -98,14 +89,17 @@ async function poll(description, timeoutMs, operation, predicate) {
   lastAcceptanceStage = description.replace(/\b(?:home|antonio|work)\b/gi, "profile");
   const deadline = Date.now() + timeoutMs;
   let lastValue;
+  let lastOperationFailureCode;
   while (Date.now() < deadline) {
     try {
       lastValue = await operation();
       if (await predicate(lastValue)) return lastValue;
-    } catch {}
+    } catch (error) {
+      lastOperationFailureCode = reconciliationFailureCode(error) || "operation_failed";
+    }
     await sleep(POLL_INTERVAL_MS);
   }
-  throw new AcceptanceTimeoutError(description);
+  throw new AcceptanceTimeoutError(description, lastOperationFailureCode);
 }
 
 async function reconcileAfterProviderEdit(profile, timeoutMs, requester) {
@@ -126,6 +120,16 @@ async function reconcileAfterProviderEdit(profile, timeoutMs, requester) {
     } catch (error) {
       if (error?.message !== `Unable to request reconciliation for ${profile} because state changed repeatedly`
         || attempt === 9) throw error;
+      await sleep(500);
+      continue;
+    }
+    if (request.enqueueError) {
+      log("provider_edit_reconciliation_queue_admission_retry", {
+        profile, attempt: attempt + 1,
+        errorName: request.enqueueErrorName || "unknown",
+        errorStatus: request.enqueueErrorStatus || null,
+      });
+      if (attempt === 9) throw new Error("Provider edit reconciliation queue admission failed");
       await sleep(500);
       continue;
     }

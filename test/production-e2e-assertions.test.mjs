@@ -12,7 +12,19 @@ import {
   reconciliationCanBeRecovered,
   deleteCurrentOccurrenceWithRetry,
   waitForReconciliationCompletion,
+  reconciliationFailureCode,
 } from "../scripts/production-e2e-assertions.mjs";
+
+test("reconciliation failures use safe stable codes rather than raw error messages", () => {
+  assert.equal(reconciliationFailureCode(new Error("Provider edit reconciliation queue admission failed")),
+    "reconciliation_queue_admission_failed");
+  assert.equal(reconciliationFailureCode(new Error("Provider edit reconciliation was not independently queued")),
+    "reconciliation_not_independently_queued");
+  assert.equal(reconciliationFailureCode(Object.assign(new Error("sensitive provider payload"), {
+    name: "AccessDeniedException", $metadata: { httpStatusCode: 403 },
+  })), "provider_http_status_403");
+  assert.equal(reconciliationFailureCode(new Error("arbitrary error with identifiers")), undefined);
+});
 
 test("unadmitted reconciliation requests recover immediately, while active runs observe the lease", () => {
   const now = Date.parse("2026-12-14T14:00:00Z");
@@ -58,6 +70,35 @@ test("independent reconciliation re-admits a stalled generation and waits for it
   assert.equal(terminal.status, "succeeded");
   assert.equal(requests, 1);
   assert.deepEqual(recoveries, [[1, "generation-2"]]);
+});
+
+test("independent reconciliation retries a transient queue admission failure", async () => {
+  let now = Date.parse("2026-12-14T14:00:00Z");
+  let current = { generation: "generation-1", pending: true, status: "running",
+    lastEnqueuedAt: new Date(now - 16 * 60_000).toISOString(),
+    lastProgressAt: new Date(now - 16 * 60_000).toISOString() };
+  let requests = 0;
+  const terminal = await waitForReconciliationCompletion({
+    state: { async getReconciliationState() { return structuredClone(current); } },
+    profile: "antonio",
+    initialRequest: { queued: true, generation: "generation-1" },
+    timeoutMs: 60_000,
+    pollIntervalMs: 1000,
+    now: () => now,
+    sleep: async ms => {
+      now += ms;
+      if (current.generation === "generation-2") current = { ...current, pending: false, status: "succeeded" };
+    },
+    async request() {
+      requests += 1;
+      if (requests === 1) return { queued: false, coalesced: false, enqueueError: "sensitive message" };
+      current = { generation: "generation-2", pending: true, status: "queued",
+        lastEnqueuedAt: new Date(now).toISOString(), lastProgressAt: new Date(now).toISOString() };
+      return { queued: true, generation: current.generation };
+    },
+  });
+  assert.equal(terminal.status, "succeeded");
+  assert.equal(requests, 2);
 });
 
 test("independent reconciliation fails closed when another request supersedes its generation", async () => {
