@@ -1041,6 +1041,45 @@ test("ambiguous series recovery audits every canonical candidate and mapped owne
   assert.deepEqual(audit.detail.reservedCandidateTaskIds, []);
 });
 
+test("mapped recurring task without canonical Calendar state reports a safe identity conflict reason", async () => {
+  const master = {
+    ...futureEvent("mapped-conflict-series", 12, "Calendar title"),
+    iCalUID: "mapped-conflict-series-uid",
+    recurrence: ["RRULE:FREQ=YEARLY"],
+    extendedProperties: { shared: { taskId: "mapped-conflict-task", syncTaskId: "mapped-conflict-task" } },
+  };
+  const occurrence = {
+    ...futureEvent("mapped-conflict-series_20990112", 12, "Calendar title"),
+    recurringEventId: master.id,
+    originalStartTime: { date: master.start.date },
+    extendedProperties: { shared: { taskId: "mapped-conflict-task", syncTaskId: "mapped-conflict-task" } },
+  };
+  const task = {
+    id: "mapped-conflict-task", content: "Different title", description: "",
+    project_id: profiles.home.todoistProjectId, due: { date: "2099-01-12" },
+  };
+  const mapping = {
+    profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
+    taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.iCalUID,
+    updatedAt: "2026-12-17T00:00:00.000Z",
+  };
+  const state = fakeState();
+  const clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "mapping-comment", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+  clients.pair.calendar.listInstances = async () => [occurrence];
+  clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
+
+  const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.providerMutations, 0);
+  assert.equal(clients.created, 0);
+  const finding = state.audits.find(({ action }) => action === "calendar_snapshot_recurring_identity_conflict");
+  assert.equal(finding?.detail?.reason, "mapped_task_lacks_canonical_calendar_state");
+  assert.deepEqual(finding?.detail?.candidateTaskIds, [task.id]);
+});
+
 test("ambiguous series recovery keeps the exact native master identity without mutating the second series", async () => {
   const firstMaster = { ...futureEvent("a-series", 11, "Same appointment"), recurrence: ["RRULE:FREQ=YEARLY"] };
   const secondMaster = { ...futureEvent("b-series", 11, "Same appointment"), recurrence: ["RRULE:FREQ=YEARLY"] };

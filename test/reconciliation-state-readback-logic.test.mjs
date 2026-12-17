@@ -51,7 +51,8 @@ test("reconciliation readback retains safe conflict categories and drops provide
 });
 
 test("reconciliation readback retains explicit recurring identity conflict branches", () => {
-  const reasons = ["shared_task_id_ambiguous_candidate_match", "shared_task_id_disagrees_with_candidate"];
+  const reasons = ["shared_task_id_ambiguous_candidate_match", "shared_task_id_disagrees_with_candidate",
+    "mapped_task_has_competing_recurring_candidate", "mapped_task_lacks_canonical_calendar_state"];
   const result = sanitizeReconciliationDiagnostics(reasons.map(reason => ({
     action: "calendar_snapshot_recurring_identity_conflict", reason,
   })));
