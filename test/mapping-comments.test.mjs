@@ -62,6 +62,23 @@ test("v1 project mapping comment round-trips recurrence metadata", () => {
   assert.equal(parsed.payload.mappingRevision, 3);
 });
 
+test("legacy active-occurrence fields are parsed for compatibility but never rehydrated as current mapping state", () => {
+  const payload = JSON.parse(serializeMappingComment(mapping(), "project-home").split("\n")[1]);
+  Object.assign(payload, {
+    activeInstanceId: "master-1_20260908T090000Z",
+    originalStart: "2026-09-08T09:00:00Z",
+    activeEffectiveStart: "2026-09-08T09:30:00Z",
+    calendarProgressVersion: 1,
+    completedThroughOriginalStart: "2026-09-01T09:00:00Z",
+  });
+  const parsed = parseMappingComment({ id: "legacy-progress", content: `${MAPPING_COMMENT_MARKER}\n${JSON.stringify(payload)}` });
+  assert.ok(parsed && !("error" in parsed));
+  const recovered = mappingFromProjectMappingComment(parsed);
+  for (const field of ["activeInstanceId", "originalStart", "activeEffectiveStart",
+    "calendarProgressVersion", "completedThroughOriginalStart"]) assert.equal(recovered[field], undefined, field);
+  assert.equal(recovered.eventId, "master-1");
+});
+
 test("provider-native v2 mapping preserves calendar identity and the last-synced field baseline", () => {
   const comment={id:"v2",content:serializeMappingComment(mapping({calendarId:"calendar-home",
     todoistPhaseBVersion:1,calendarProgressVersion:1,
