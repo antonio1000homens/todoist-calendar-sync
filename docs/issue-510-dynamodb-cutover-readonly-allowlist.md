@@ -5,18 +5,19 @@ Status: **inventory only; no state is approved for deletion yet**
 Audit date: 2026-12-17
 Production table: `todoist-calendar-sync-state-production` (`eu-west-2`, account `243857182133`)
 
-This document records candidate key families and runtime dependencies before the controlled cutover. It is not a deletion manifest: exact production keys/counts still need a complete sanitized inventory, BAU must resolve live cases, and the active code still reads or writes several candidate families.
+This document records candidate key families and runtime dependencies before the controlled cutover. It is not a deletion manifest: the full scan was an eventual, non-atomic traversal and exact keys still need review; some observed families remain unclassified, BAU must resolve live cases individually, and active code still reads or writes several candidate families.
 
 ## Read-only evidence collected
 
 - CloudFormation `DescribeStackResource` resolved logical resource `SyncState` to `todoist-calendar-sync-state-production`; type `AWS::DynamoDB::Table`.
 - DynamoDB `DescribeTable`: `ACTIVE`, estimated 10,315 items / 4,317,063 bytes, primary key `(pk, sk)`, GSI `ProfileLookupIndex`.
 - `DescribeTimeToLive`: TTL enabled on `expiresAt`.
-- A bounded read-only scan page requested only `pk`, `sk`, and `profile` for 500 rows. It returned 500 rows and consumed 43 read capacity units. This is explicitly partial and was not continued, to avoid an uncontrolled scan against the production table. No record values or provider identifiers were retained.
-- A new read-only inventory runner, `scripts/production-legacy-state-inventory.mjs`, now scans in 25-row pages, paces itself to a 2-RCU/s budget, and emits only profile/family/status aggregates. `.github/workflows/production-state-inventory.yml` exposes it as a separate protected manual workflow, not an E2E or reconciliation run. The workflow has not yet been run; it will provide a complete eventual-consistency inventory once merged and dispatched.
-- No DynamoDB write API was called. No deletion, reconciliation, E2E dispatch, or DLQ operation occurred during this inventory.
+- An early bounded read-only page requested only `pk`, `sk`, and `profile` for 500 rows and consumed 43 read capacity units. It was partial and is superseded by the owner-run full traversal below.
+- Owner evidence [#7823560070](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823560070): 113 pages, 11,230 rows, 584.5 consumed read capacity units; profile/family/status aggregates are in the comment. Workers were active and the scan was eventually consistent, so this is not an atomic snapshot. The then-current allowlist classified 4,423 rows as `OTHER`; follow-up identified `AUDIT`, `RETIREMENT`, `RETIREMENT_OPERATION`, and `RECONCILE_AUDIT` among those prefixes. The historical aggregate has not been recomputed.
+- The sanitized runner, `scripts/production-legacy-state-inventory.mjs`, scans in 25-row pages, paces itself to a 2-RCU/s budget, and emits only profile/family/status aggregates. Its protected manual workflow was not dispatched; the owner used an existing AWS connection for the one-off inventory. Do not dispatch a duplicate scan.
+- The early bounded scan made no writes. Later, after deployment and source verification, the owner conditionally deleted the 24 baseline rows and verified zero remained ([#7823675975](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823675975)); no other state, provider records, or IAM policy was changed.
 
-The table item estimate is approximate and must not be treated as an exact family count. The 500-row page does not prove absence or provide full-profile counts.
+The `DescribeTable` item estimate is approximate. The owner scan provides full profile/family aggregates for that traversal, but not exact candidate keys, an atomic snapshot, or proof that unclassified families are obsolete.
 
 ## Candidate allowlist for a future controlled cutover
 

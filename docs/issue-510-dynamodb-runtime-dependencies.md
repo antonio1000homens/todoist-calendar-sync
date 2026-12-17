@@ -1,9 +1,15 @@
 # Issue #510 DynamoDB runtime dependency audit
 
 This is a static source audit to guide the provider-native correlation cutover.
-It does not authorize production state removal. The only production table
-inventory completed so far was a bounded partial read; exact key and profile
-counts are still missing. The [read-only state allowlist in PR #784](https://github.com/antonio1000homens/todoist-calendar-sync/blob/codex/510-readonly-state-inventory/docs/issue-510-dynamodb-cutover-readonly-allowlist.md)
+It does not authorize production state removal. The owner completed an
+eventually consistent full traversal of 11,230 rows in 113 pages at 584.5
+consumed read capacity units; workers were active, so this was not an atomic
+snapshot. Profile/family aggregates and the 4,423 `OTHER` classifications are
+recorded in [owner comment #7823560070](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823560070).
+Later review identified `AUDIT`, `RETIREMENT`, `RETIREMENT_OPERATION`, and
+`RECONCILE_AUDIT` prefixes within `OTHER`; the inventory runner now classifies
+them separately, but the historic aggregate has not been recomputed. The
+[read-only state allowlist](issue-510-dynamodb-cutover-readonly-allowlist.md)
 and [issue #510](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510)
 carry the related evidence.
 
@@ -14,22 +20,22 @@ through the Todoist project mapping comment (`Mapping.syncBaseline`). The former
 `DynamoReconciliationStore` had no production callers and has been removed.
 The current source tree has no runtime access to historical
 `BASELINE#<profile>#TASK#<taskId>/RECONCILE` rows. Repository deletion and
-retirement transactions leave those rows untouched for the reviewed inventory
-and controlled cutover:
+retirement transactions do not read, condition on, or delete these rows. After
+deployment of #785, the owner conditionally deleted the 24 observed baseline
+rows and verified that none remained ([#7823675975](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823675975)):
 
 | Source | Current use | Cutover requirement |
 | --- | --- | --- |
-| `src/repository.ts` | Verified deletion and standalone, orphan, occurrence, and finite-series retirement do not read, condition on, or delete baseline rows. Decisions use exact provider evidence at callers, exact mapping/history snapshots, reservation CAS, erasure barriers, cross-profile checks, and transient controls. | Keep these provider and operational guards; remove historical baseline records only through the reviewed exact-key allowlist after the complete inventory and worker-suspended cutover. |
-| `src/reconciliation.ts` | Provider-verified standalone and finite-series retirement no longer reads or deletes baseline rows. The scheduled whole-table completed-history scanner was removed; retirement occurs only when normal reconciliation verifies an exact candidate. | Historical baseline rows remain for the reviewed inventory and cutover. |
+| `src/repository.ts` | Verified deletion and standalone, orphan, occurrence, and finite-series retirement do not read, condition on, or delete baseline rows. Decisions use exact provider evidence at callers, exact mapping/history snapshots, reservation CAS, erasure barriers, cross-profile checks, and transient controls. | Keep these provider and operational guards; do not reintroduce a DynamoDB baseline dependency. |
+| `src/reconciliation.ts` | Provider-verified standalone and finite-series retirement no longer reads or deletes baseline rows. The scheduled whole-table completed-history scanner was removed; retirement occurs only when normal reconciliation verifies an exact candidate. | No baseline rows remained in the owner's post-cleanup read-only verification. |
 
 A source-wide search on 2026-12-17 found no production `Put` or `Update` for
 these baseline keys. Cancelled annual recovery no longer reads or deletes its
 row. The verified-deletion planner in `src/review-store.ts` also no longer
 consults or deletes baseline rows; its production caller checks the exact task
 and Calendar IDs across all configured profiles twice immediately before
-cleanup. Those paths leave historical rows for the reviewed inventory/cutover.
-The rows appear to be legacy state, but this does not prove the production
-table contains no newer or unexpected rows. Historical-occurrence cleanup
+cleanup. Those paths previously left historical rows; the owner later removed
+the 24-row observed family after deployed-source verification. Historical-occurrence cleanup
 relies on the caller's exact completion, occurrence, master, active successor,
 and mapping-comment verification, while terminal-history cleanup relies on its
 completion markers/certificate, mapping absence and TTL checks. No runtime
@@ -98,9 +104,9 @@ The remaining production path categories are therefore:
 | Completion, occurrence and orphan retirement | Conditional reads/deletes of exact legacy mapping/recurrence rows, plus transient reservation, provider completion proof, writer/repair and erasure barriers. | The callers perform exact current provider reads; review each method before removing its cleanup transaction. Keep transient operational barriers only where still needed. |
 | Specialized future-series / recurrence operation state | `FUTURE_SPLIT`, consolidation receipts and short-lived operation guards may still gate specialized repair flows; they are distinct from ordinary correlation indexes. | These need state-machine-specific review; do not classify them as dead based only on missing `putMapping()` calls. |
 
-No exact production key allowlist is approved by this source audit. The partial
-inventory and controlled cutover are still required before deleting historical
-rows.
+No exact production key allowlist for the remaining families is approved by
+this source audit. The owner-directed baseline cleanup does not authorize
+deleting other rows.
 
 ## Active occurrence and completion-progress persistence
 
