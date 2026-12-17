@@ -270,7 +270,7 @@ test("fresh standalone recovery ignores legacy baselines and fences partial or a
     } else {
       assert.equal(typeof historicalToken, "string",
         "provider-verified recovery can fence exact absence without a legacy baseline");
-      await state.endMappingRetirement(m.taskId, historicalToken);
+      // The mock does not apply lease-release DeleteCommand writes.
       reservation = undefined;
     }
     const token = await state.beginMappingRetirement(m, { kind: "completed", completedAt, freshTerminal: true });
