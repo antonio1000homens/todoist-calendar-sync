@@ -1174,12 +1174,13 @@ export class Synchronizer {
     if (correlationEventId && typeof clients.calendar.ensureTaskCorrelation === "function") {
       const event = await clients.calendar.ensureTaskCorrelation(correlationEventId, next.taskId, expectedTaskId, next, guard?.masterEtag);
       const start = event.start?.dateTime || event.start?.date;
+      const syncedDue = (mappingOccurrence ? eventEffectiveStart(mappingOccurrence) : undefined) || next.activeEffectiveStart
+        || eventEffectiveStart(event) || start;
       next = {
         ...next,
         ...(event.summary !== undefined ? { syncedTitle: normalizedText(event.summary) } : {}),
         ...(event.description !== undefined ? { syncedDescription: normalizedDescription(event.description) } : {}),
-        ...((eventEffectiveStart(mappingOccurrence || event) || next.activeEffectiveStart || start)
-          ? { syncedDue: eventEffectiveStart(mappingOccurrence || event) || next.activeEffectiveStart || start } : {}),
+        ...(syncedDue ? { syncedDue } : {}),
       };
     }
     next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, observed || guard?.previous || mapping);
