@@ -21,6 +21,36 @@ test("matches a unique Calendar counterpart by exact normalized fields and all-d
   assert.equal(matchingTask(event, [{ ...tasks[1], description: "different details" }]), undefined);
 });
 
+test("Calendar correlation reads keep stable series identity and ignore legacy occurrence progress", () => {
+  const profile = "antonio";
+  const sync = new Synchronizer();
+  const mapping = sync.mappingFromCalendarCorrelation(profile, {
+    id: "master-1234",
+    recurrence: ["RRULE:FREQ=WEEKLY"],
+    extendedProperties: { shared: {
+      syncSchemaVersion: "2",
+      syncProfile: profile,
+      syncCalendarId: profiles[profile].calendarId,
+      taskId: "task-1234",
+      syncTaskId: "task-1234",
+      syncEventId: "master-1234",
+      syncMasterEventId: "master-1234",
+      syncSeriesId: "task-1234",
+      syncActiveInstanceId: "master-1234_20261218",
+      syncOriginalStart: "2026-12-18T10:00:00Z",
+      syncActiveEffectiveStart: "2026-12-18T11:00:00Z",
+    } },
+  });
+
+  assert.equal(mapping?.taskId, "task-1234");
+  assert.equal(mapping?.eventId, "master-1234");
+  assert.equal(mapping?.masterEventId, "master-1234");
+  assert.equal(mapping?.seriesId, "task-1234");
+  assert.equal(mapping?.activeInstanceId, undefined);
+  assert.equal(mapping?.originalStart, undefined);
+  assert.equal(mapping?.activeEffectiveStart, undefined);
+});
+
 test("a delayed Calendar delta preserves a newer Todoist edit against the last mirrored baseline", () => {
   const baseline = { syncedTitle: "Original", syncedDescription: "", syncedDue: "2026-11-30T10:00:00Z" };
   const event = { summary: "Original", description: "", start: { dateTime: "2026-11-30T10:00:00Z" } };
