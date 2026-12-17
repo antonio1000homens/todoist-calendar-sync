@@ -21,6 +21,7 @@ import {
   reconciliationCanBeRecovered,
   reconciliationFailureCode,
   sameProviderInstant,
+  currentOccurrenceDeletionConverged,
   findRecurringFixtureMasterForCleanup,
   unsupportedCalendarRecurrencePreserved,
 } from "./production-e2e-assertions.mjs";
@@ -62,11 +63,12 @@ function parseArgs(argv) {
   if (!cleanup) throw new Error("Production acceptance must clean up every disposable fixture");
   const correlationRecoveryOnly = values.get("correlation-recovery-only") === "true";
   const unlinkedRecurringDiscoveryOnly = values.get("unlinked-recurring-discovery-only") === "true";
-  if (correlationRecoveryOnly && unlinkedRecurringDiscoveryOnly) {
+  const currentOccurrenceDeletionOnly = values.get("current-occurrence-deletion-only") === "true";
+  if ([correlationRecoveryOnly, unlinkedRecurringDiscoveryOnly, currentOccurrenceDeletionOnly].filter(Boolean).length > 1) {
     throw new Error("Choose only one targeted production acceptance mode");
   }
   return { profiles: [profile], timeoutMs: timeoutSeconds * 1000, cleanup,
-    correlationRecoveryOnly, unlinkedRecurringDiscoveryOnly };
+    correlationRecoveryOnly, unlinkedRecurringDiscoveryOnly, currentOccurrenceDeletionOnly };
 }
 
 function log(event, detail = {}) {
@@ -662,6 +664,121 @@ async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag })
     if (cleanupFailure) throw new Error("Recurring fixture cleanup could not safely identify its Calendar master", { cause: cleanupFailure });
   }
   return { profile, token, cleanup: true, status: "passed", scope: "unlinked_recurring_discovery_only" };
+}
+
+async function runCurrentOccurrenceDeletionOnly(profile, { timeoutMs, runTag }) {
+  const config = profiles[profile];
+  const calendar = new GoogleCalendar(await googleCredentials(profile), config.calendarId);
+  const todoist = new Todoist(await todoistToken(profile));
+  const [project, calendarAccess] = await Promise.all([
+    todoist.getProject(config.todoistProjectId), calendar.listCalendarListForErasureAudit(),
+  ]);
+  const writable = calendarAccess.filter(entry => entry.configured && entry.id === config.calendarId
+    && ["owner", "writer", "writerWithoutPrivateAccess"].includes(entry.accessRole));
+  if (project.name.trim().toLowerCase() !== "antonio1000homens" || writable.length !== 1) {
+    throw new Error("Configured antonio acceptance project or calendar is not writable");
+  }
+  const token = `${runTag}-${profile}-${randomUUID().slice(0, 8)}`;
+  const fixture = {
+    title: `[E2E ${token}] current occurrence deletion`,
+    description: `Disposable current occurrence deletion fixture ${token}.`,
+  };
+  let failure;
+  try {
+    const task = await todoist.upsertTask({
+      content: fixture.title, description: fixture.description, project_id: config.todoistProjectId,
+      due: { string: "every week", is_recurring: true },
+    });
+    fixture.taskId = task.id;
+    const due = task.due?.datetime || task.due?.date;
+    fixture.due = due;
+    if (!fixture.taskId || !task.due?.is_recurring || !due) {
+      throw new Error("Todoist did not create a native recurring deletion fixture");
+    }
+    const master = await poll(`${profile} current deletion Calendar master`, timeoutMs,
+      () => calendar.findByTodoistTaskId(fixture.taskId), event => Boolean(event?.recurrence?.length));
+    fixture.eventId = master.id;
+    await poll(`${profile} current deletion provider mapping`, timeoutMs,
+      () => providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+      value => value?.taskId === fixture.taskId && value.masterEventId === fixture.eventId
+        && value.seriesId === fixture.taskId);
+    const dueMs = Date.parse(due);
+    const instances = await calendar.listOccurrencesInWindow(
+      new Date(dueMs - 2 * 86_400_000).toISOString(), new Date(dueMs + 16 * 86_400_000).toISOString(),
+    );
+    const currentMatches = instances.filter(event => event.recurringEventId === fixture.eventId
+      && event.status !== "cancelled"
+      && sameProviderInstant(event.originalStartTime?.dateTime || event.originalStartTime?.date
+        || event.start?.dateTime || event.start?.date, due));
+    if (currentMatches.length !== 1 || !currentMatches[0].etag) {
+      throw new Error("Current deletion fixture did not resolve to one ETag-guarded Calendar occurrence");
+    }
+    const current = await calendar.getEvent(currentMatches[0].id);
+    const next = instances.filter(event => event.recurringEventId === fixture.eventId
+      && event.status !== "cancelled" && event.id !== current.id
+      && Date.parse(event.originalStartTime?.dateTime || event.originalStartTime?.date
+        || event.start?.dateTime || event.start?.date || "") > dueMs)
+      .sort((left, right) => Date.parse(left.originalStartTime?.dateTime || left.originalStartTime?.date
+        || left.start?.dateTime || left.start?.date || "")
+        - Date.parse(right.originalStartTime?.dateTime || right.originalStartTime?.date
+          || right.start?.dateTime || right.start?.date || ""))[0];
+    if (!next) throw new Error("Current deletion fixture has no bounded next occurrence to verify");
+    const expectedNextDue = next.start?.dateTime || next.start?.date;
+    if (!expectedNextDue) throw new Error("Next Calendar occurrence has no effective start");
+    const masterBefore = await calendar.getEvent(fixture.eventId);
+    await calendar.deleteEventIfUnchanged(current.id, current.etag);
+    await poll(`${profile} current Calendar deletion advances the same Todoist task`, timeoutMs,
+      async () => {
+        const [liveTask, liveMaster, liveMapping, deletedOccurrence, tasks] = await Promise.all([
+          todoist.getTask(fixture.taskId), calendar.getEvent(fixture.eventId),
+          providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+          calendar.getEvent(current.id).catch(error => {
+            if (providerNotFound(error)) return undefined;
+            throw error;
+          }), todoist.listTasks(config.todoistProjectId),
+        ]);
+        return { liveTask, liveMaster, liveMapping, deletedOccurrence, tasks };
+      }, ({ liveTask, liveMaster, liveMapping, deletedOccurrence, tasks }) => currentOccurrenceDeletionConverged({
+        task: liveTask, master: liveMaster, mapping: liveMapping, deletedOccurrence, tasks,
+        taskId: fixture.taskId, projectId: config.todoistProjectId, masterEventId: fixture.eventId,
+        expectedDue: expectedNextDue, expectedRecurrence: masterBefore.recurrence, fixtureTitle: fixture.title,
+      }));
+    log("current_calendar_occurrence_deletion_advanced_without_completion", {
+      profile, taskIdPreserved: true, recurrencePreserved: true, completionNotFabricated: true,
+      nextDueVerified: true, mappingPreserved: true,
+    });
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    let cleanupFailure;
+    if (!fixture.eventId && fixture.taskId) {
+      try {
+        fixture.eventId = (await calendar.findByTodoistTaskId(fixture.taskId))?.id
+          || await findRecurringFixtureMasterForCleanup({ calendar, due: fixture.due,
+            title: fixture.title, description: fixture.description });
+      } catch (error) {
+        cleanupFailure = error;
+        log("current_occurrence_deletion_event_lookup_failed", { profile, error: safeFailure(error) });
+      }
+    }
+    if (fixture.taskId) await safeDeleteTodoist(todoist, fixture.taskId);
+    if (fixture.eventId) await safeDeleteCalendar(calendar, fixture.eventId);
+    if (fixture.eventId && fixture.taskId) {
+      const comment = await providerMappingComment(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
+      if (comment?.id) await todoist.deleteComment(comment.id);
+    }
+    if ((fixture.taskId || fixture.eventId) && !cleanupFailure) {
+      await poll(`${profile} current deletion cleanup`, Math.min(timeoutMs, 30_000),
+        () => fixtureStillPresent(calendar, todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+        present => !present);
+      log("current_occurrence_deletion_cleanup_verified", { profile,
+        taskRemoved: Boolean(fixture.taskId), eventRemoved: Boolean(fixture.eventId) });
+    }
+    if (failure) log("current_occurrence_deletion_finished_failed", { profile, error: safeFailure(failure) });
+    if (cleanupFailure) throw new Error("Current deletion cleanup could not safely identify its Calendar master", { cause: cleanupFailure });
+  }
+  return { profile, token, cleanup: true, status: "passed", scope: "current_occurrence_deletion_only" };
 }
 
 async function fixtureStillPresent(calendar, todoist, projectId, eventId, taskId) {
@@ -2429,7 +2546,8 @@ async function main() {
   const initialDlqDepth = await queueDepth(sqs, process.env.SYNC_DLQ_URL);
   log("run_started", { profiles: options.profiles, cleanup: options.cleanup,
     correlationRecoveryOnly: options.correlationRecoveryOnly,
-    unlinkedRecurringDiscoveryOnly: options.unlinkedRecurringDiscoveryOnly, initialDlqDepth });
+    unlinkedRecurringDiscoveryOnly: options.unlinkedRecurringDiscoveryOnly,
+    currentOccurrenceDeletionOnly: options.currentOccurrenceDeletionOnly, initialDlqDepth });
 
   try {
     for (const profile of options.profiles) {
@@ -2437,7 +2555,9 @@ async function main() {
         ? await runCorrelationRecoveryOnly(profile, { ...options, runTag })
         : options.unlinkedRecurringDiscoveryOnly
           ? await runUnlinkedRecurringDiscoveryOnly(profile, { ...options, runTag })
-          : await runProfile(profile, { ...options, runTag }));
+          : options.currentOccurrenceDeletionOnly
+            ? await runCurrentOccurrenceDeletionOnly(profile, { ...options, runTag })
+            : await runProfile(profile, { ...options, runTag }));
     }
     await sleep(2000);
     const finalDlqDepth = await queueDepth(sqs, process.env.SYNC_DLQ_URL);

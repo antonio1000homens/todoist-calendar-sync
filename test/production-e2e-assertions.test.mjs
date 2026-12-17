@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   calendarResourceAbsent,
+  currentOccurrenceDeletionConverged,
   findRecurringFixtureMasterForCleanup,
   calendarSchedule,
   calendarOwnedRecurrenceCorrelationMatches,
@@ -185,6 +186,27 @@ test("Calendar cleanup treats cancelled resources as deleted", () => {
   assert.equal(calendarResourceAbsent(undefined), true);
   assert.equal(calendarResourceAbsent({ status: "cancelled" }), true);
   assert.equal(calendarResourceAbsent({ status: "confirmed" }), false);
+});
+
+test("current Calendar occurrence deletion advances the same recurring task without completion or duplication", () => {
+  const expectedRecurrence = ["RRULE:FREQ=WEEKLY"];
+  const input = {
+    task: { id: "task-1", project_id: "project-1", content: "fixture", due: { date: "2026-12-25", is_recurring: true } },
+    master: { id: "master-1", recurrence: expectedRecurrence,
+      extendedProperties: { shared: { taskId: "task-1", syncTaskId: "task-1" } } },
+    mapping: { taskId: "task-1", masterEventId: "master-1", seriesId: "task-1" },
+    deletedOccurrence: { status: "cancelled" },
+    tasks: [{ id: "task-1", content: "fixture" }],
+    taskId: "task-1", projectId: "project-1", masterEventId: "master-1",
+    expectedDue: "2026-12-25T00:00:00Z", expectedRecurrence, fixtureTitle: "fixture",
+  };
+  assert.equal(currentOccurrenceDeletionConverged(input), true);
+  assert.equal(currentOccurrenceDeletionConverged({ ...input,
+    task: { ...input.task, is_completed: true } }), false, "deletion must not fabricate a completion");
+  assert.equal(currentOccurrenceDeletionConverged({ ...input,
+    mapping: { ...input.mapping, seriesId: "other-series" } }), false, "series identity must stay stable");
+  assert.equal(currentOccurrenceDeletionConverged({ ...input,
+    tasks: [...input.tasks, { id: "duplicate", content: "fixture" }] }), false, "no duplicate Todoist task is allowed");
 });
 
 test("recurring fixture cleanup recovers only the exact unique master in a bounded due window", async () => {
