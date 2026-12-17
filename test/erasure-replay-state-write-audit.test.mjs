@@ -4,7 +4,6 @@ import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import path from "node:path";
 import {StateRepository} from "../dist/repository.js";
-import {DynamoReconciliationStore} from "../dist/reconciliation.js";
 import {documentClient} from "../dist/dynamodb-capacity.js";
 import {assertReplayAdmissionIfEnabled,ErasureReplayUnavailableError} from "../dist/erasure-replay-barrier.js";
 
@@ -15,6 +14,7 @@ test("production reconciliation baselines are persisted with provider correlatio
   const body=reconciliationSource.slice(start,next);
   assert.match(body,/process\.env\.NODE_ENV === "test" && this\.store/);
   assert.match(body,/return this\.persistProviderMapping\(\{ \.\.\.mapping, syncBaseline:/);
+  assert.doesNotMatch(reconciliationSource,/DynamoReconciliationStore|BASELINE#.*TASK#/);
 });
 
 test("stale retired HMAC setting does not block ordinary identity writes",async t=>{

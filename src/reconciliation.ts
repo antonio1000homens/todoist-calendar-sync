@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
 import {defaultProviderClientFactory} from "./mutation-budget.js";
-import { DeleteCommand, GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
-import { documentClient } from "./dynamodb-capacity.js";
 import { ReviewStore, reviewHash } from "./review-store.js";
 import { cancelledOccurrenceMasterId, verifyCancelledSeries, verifyCancelledSeriesInstances } from "./verified-deletion.js";
 import { googleCredentials, profileForTodoistProject, profiles, todoistToken } from "./config.js";
@@ -142,19 +140,9 @@ function standaloneCalendarCompletionIdentity(event: CalendarEvent | undefined, 
     && (ids.length > 0 || allowUntagged);
 }
 const DEFAULT_RECONCILIATION_CANDIDATE_LIMIT = 20;
-const tableName = process.env.STATE_TABLE_NAME || "";
-
 function reconciliationCandidateLimit(): number {
   const configured = Number(process.env.TODOIST_CALENDAR_SYNC_RECONCILIATION_CANDIDATE_LIMIT);
   return Number.isInteger(configured) && configured > 0 ? configured : DEFAULT_RECONCILIATION_CANDIDATE_LIMIT;
-}
-
-function key(pk: string, sk = "STATE"): { pk: string; sk: string } {
-  return { pk, sk };
-}
-
-function ttl(days: number): number {
-  return Math.floor(Date.now() / 1000) + days * 24 * 60 * 60;
 }
 
 function canonicalTodoist(task: TodoistTask): TodoistCanonicalState {
@@ -327,63 +315,6 @@ function emptyCounts(): Record<ReconcileOutcome, number> {
     recurrence_reported: 0,
     recurrence_total: 0,
   };
-}
-
-export class DynamoReconciliationStore implements ReconciliationStore {
-  private ensureTable(): string {
-    if (!tableName) throw new Error("STATE_TABLE_NAME is not configured");
-    return tableName;
-  }
-
-  async getBaseline(profile: Profile, taskId: string): Promise<ReconciliationBaseline | undefined> {
-    const result = await documentClient.send(new GetCommand({
-      TableName: this.ensureTable(),
-      Key: key(`BASELINE#${profile}#TASK#${taskId}`, "RECONCILE"),
-    }));
-    return result.Item?.baseline as ReconciliationBaseline | undefined;
-  }
-
-  async putBaseline(profile: Profile, taskId: string, task: TodoistTask, event: CalendarEvent): Promise<void> {
-    const baseline: ReconciliationBaseline = {
-      todoist: canonicalTodoist(task),
-      calendar: canonicalCalendar(event),
-      updatedAt: new Date().toISOString(),
-    };
-    await documentClient.send(new PutCommand({
-      TableName: this.ensureTable(),
-      Item: {
-        ...key(`BASELINE#${profile}#TASK#${taskId}`, "RECONCILE"),
-        baseline,
-        updatedAt: baseline.updatedAt,
-        expiresAt: ttl(90),
-      },
-    }));
-  }
-
-  async deleteBaseline(profile: Profile, taskId: string): Promise<void> {
-    await documentClient.send(new DeleteCommand({
-      TableName: this.ensureTable(),
-      Key: key(`BASELINE#${profile}#TASK#${taskId}`, "RECONCILE"),
-    }));
-  }
-
-  async deleteBaselineIfUnchanged(profile:Profile,taskId:string,expected:ReconciliationBaseline|null|undefined,allowAbsentAfterCheckpoint=false):Promise<boolean> {
-    if(!tableName) throw new Error("STATE_TABLE_NAME is not configured");
-    const key= {pk:`BASELINE#${profile}#TASK#${taskId}`,sk:"RECONCILE"};
-    const current=await documentClient.send(new GetCommand({TableName:tableName,Key:key,ConsistentRead:true}));
-    if(!expected) return !current.Item;
-    if(!current.Item) return allowAbsentAfterCheckpoint;
-    if(reviewHash(current.Item.baseline)!==reviewHash(expected) || current.Item.updatedAt!==expected.updatedAt) return false;
-    try {
-      await documentClient.send(new DeleteCommand({TableName:tableName,Key:key,
-        ConditionExpression:"updatedAt = :updated AND baseline = :baseline",
-        ExpressionAttributeValues:{":updated":expected.updatedAt,":baseline":expected}}));
-      return true;
-    } catch(error) {
-      if((error as {name?:string}).name!=="ConditionalCheckFailedException") throw error;
-      return false;
-    }
-  }
 }
 
 export class SnapshotReconciler {
