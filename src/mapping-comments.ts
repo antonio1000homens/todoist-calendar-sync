@@ -81,6 +81,8 @@ export function mappingFromProjectMappingComment(parsed: ParsedMappingComment): 
     ...(payload.mappingRevision ? { mappingRevision: payload.mappingRevision } : {}),
     ...(payload.seriesId ? { seriesId: payload.seriesId } : {}),
     ...(payload.masterEventId ? { masterEventId: payload.masterEventId } : {}),
+    ...(payload.originalStart && payload.eventId !== payload.masterEventId
+      && !payload.activeInstanceId && !payload.activeEffectiveStart ? { originalStart: payload.originalStart } : {}),
     ...(payload.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(payload.syncedTitle !== undefined ? { syncedTitle: payload.syncedTitle } : {}),
     ...(payload.syncedDescription !== undefined ? { syncedDescription: payload.syncedDescription } : {}),
@@ -169,12 +171,16 @@ export function serializeMappingComment(
     ...(mapping.calendarId ? { calendarId: mapping.calendarId } : {}),
     projectId,
     taskId: mapping.taskId,
-    // Recurring correlations always identify the stable master. Occurrence
-    // identity is resolved from current provider state when needed.
-    eventId: mapping.masterEventId || mapping.eventId,
+    // Live recurring correlations identify the stable master. A retained
+    // terminal occurrence remains distinct for its bounded completion window.
+    eventId: mapping.masterEventId && !(mapping.originalStart && mapping.eventId !== mapping.masterEventId
+      && !mapping.activeInstanceId && !mapping.activeEffectiveStart)
+      ? mapping.masterEventId : mapping.eventId,
     ...(calendarUrl ? { calendarUrl } : {}),
     ...(mapping.seriesId ? { seriesId: mapping.seriesId } : {}),
     ...(mapping.masterEventId ? { masterEventId: mapping.masterEventId } : {}),
+    ...(mapping.masterEventId && mapping.eventId !== mapping.masterEventId && mapping.originalStart
+      && !mapping.activeInstanceId && !mapping.activeEffectiveStart ? { originalStart: mapping.originalStart } : {}),
     ...(mapping.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(metadataBaseline ? { metadataBaseline } : {}),
     ...(mapping.syncedDue !== undefined ? { syncedDue: mapping.syncedDue } : {}),

@@ -1178,8 +1178,8 @@ export class Synchronizer {
         ...next,
         ...(event.summary !== undefined ? { syncedTitle: normalizedText(event.summary) } : {}),
         ...(event.description !== undefined ? { syncedDescription: normalizedDescription(event.description) } : {}),
-        ...((eventEffectiveStart(mappingOccurrence || event) || start)
-          ? { syncedDue: eventEffectiveStart(mappingOccurrence || event) || start } : {}),
+        ...((eventEffectiveStart(mappingOccurrence || event) || next.activeEffectiveStart || start)
+          ? { syncedDue: eventEffectiveStart(mappingOccurrence || event) || next.activeEffectiveStart || start } : {}),
       };
     }
     next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, observed || guard?.previous || mapping);
