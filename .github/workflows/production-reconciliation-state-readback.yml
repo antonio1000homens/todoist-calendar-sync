@@ -29,6 +29,7 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ROLE_TO_ASSUME: ${{ vars.AWS_ROLE_TO_ASSUME }}
       STACK_NAME: ${{ vars.STACK_NAME }}
+      SYNC_PROFILE_CONFIG_JSON: ${{ vars.SYNC_PROFILE_CONFIG_JSON }}
       RECONCILIATION_STATE_PROFILE: ${{ inputs.profile }}
       RECONCILIATION_STATE_RESULT_FILE: reconciliation-state-readback.json
     steps:
@@ -36,7 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in AWS_REGION AWS_ROLE_TO_ASSUME STACK_NAME RECONCILIATION_STATE_PROFILE; do
+          for name in AWS_REGION AWS_ROLE_TO_ASSUME STACK_NAME SYNC_PROFILE_CONFIG_JSON RECONCILIATION_STATE_PROFILE; do
             if [ -z "${!name:-}" ]; then
               echo "Missing production environment variable: $name" >&2
               exit 1
