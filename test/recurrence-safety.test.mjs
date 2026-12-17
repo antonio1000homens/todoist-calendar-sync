@@ -665,6 +665,21 @@ test("Calendar-owned four-week rule accepts a moved historical occurrence and st
   assert.equal(clients.calendarUpserts.length, 0);
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(clients.projectComments[0].content, commentBeforeReplay);
+
+  const changedWithoutOldItem = { ...task, updated_at: "2026-12-15T17:03:00Z",
+    due: { ...task.due, string: "every 3 weeks at 10am" } };
+  tasks.set(taskId, changedWithoutOldItem);
+  await sync.process({ ...delivery, id: "four-week-unsupported-task-rule",
+    body: JSON.stringify({ event_name: "item:updated", event_data: changedWithoutOldItem,
+      event_data_extra: { update_intent: "item_updated" } }) });
+  const unsupported = state.audits.find(entry => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+    && entry.detail.reason === "native_rule_changed_or_unsupported");
+  assert.equal(unsupported?.detail.nonBlocking, true);
+  assert.equal(unsupported?.detail.outcome, "source_left_unchanged");
+  assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"
+    && entry.detail.reason === "native_rule_changed_or_unsupported"), false);
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
 });
 
 test("ordinary reconciliation normalizes a verified legacy occurrence-linked series mapping", async () => {

@@ -6337,10 +6337,11 @@ export class Synchronizer {
           }
         }
         if (!matches) {
-          return this.state.audit(delivery.profile, "calendar_owned_todoist_recurrence_requires_review", {
+          return this.state.audit(delivery.profile, "calendar_recurrence_todoist_rule_unsupported", {
             taskId: task.id, masterEventId: mapping.masterEventId,
             taskUpdatedAt: task.updated_at, calendarEtag: master.etag,
-            reason: "native_rule_changed_or_unsupported",
+            reason: "native_rule_changed_or_unsupported", outcome: "source_left_unchanged",
+            nonBlocking: true, todoistProjectionCreated: false,
           });
         }
       }
