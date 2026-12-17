@@ -5,6 +5,7 @@ import { ReviewStore, SyncControls } from '../dist/review-store.js';
 import { documentClient } from '../dist/dynamodb-capacity.js';
 import { profiles } from '../dist/config.js';
 import { serializeMappingComment } from '../dist/mapping-comments.js';
+import { Todoist } from '../dist/providers.js';
 import {
   decisionBlocks,
   MANUAL_DECISION_CATALOG,
@@ -102,6 +103,27 @@ function providerMappingReader(mapping) {
     async updateComment() { throw new Error('mapping detection must not update provider comments'); },
   };
 }
+
+test('manual mapping lookup fails closed instead of falling back to DynamoDB for a production Todoist client', async () => {
+  const todoist = new Todoist('test-token');
+  todoist.listProjectComments = undefined;
+  todoist.upsertProjectComment = undefined;
+  todoist.updateComment = undefined;
+  let legacyReads = 0;
+  const state = {
+    async getMappingByTask() { legacyReads += 1; return mappedCalendarRecurrence(); },
+    async getMappingByEvent() { legacyReads += 1; return mappedCalendarRecurrence(); },
+  };
+  const service = new ManualInterventionService(
+    new FakeDecisionStore(), new FakeNotifier(), async () => ({ todoist, calendar: {} }), new FakePolicyStore(),
+  );
+
+  await assert.rejects(service.providerMappingByTask(state, 'antonio', 'task-1'),
+    /Todoist project comment correlation API unavailable/);
+  await assert.rejects(service.providerMappingByEvent(state, 'antonio', 'instance-1'),
+    /Todoist project comment correlation API unavailable/);
+  assert.equal(legacyReads, 0, 'production code must not consult DynamoDB correlation rows');
+});
 
 function todoistDeleteDelivery() {
   return {

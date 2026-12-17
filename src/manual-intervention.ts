@@ -18,6 +18,7 @@ import { ProjectAwareSynchronizer } from "./project-sync.js";
 import { profiles } from "./config.js";
 import { normalizedText } from "./security.js";
 import { deleteMappingComments } from "./mapping-comments.js";
+import { Todoist } from "./providers.js";
 import { todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { planFutureSeriesSplit, type FutureSeriesSplitPlan } from "./recurrence-split.js";
 import { retainedConflictIdentity } from "./audit-policy.js";
@@ -1300,6 +1301,10 @@ export class ManualInterventionService {
     return (this.executionClientFactory || this.clients)(profile);
   }
 
+  private isLegacyTestAdapter(todoist: Todoist): boolean {
+    return process.env.NODE_ENV === "test" && !(todoist instanceof Todoist);
+  }
+
   private async persistProviderMapping(state: StateRepository, mapping: Mapping, pair: Awaited<ReturnType<ManualInterventionService["providerClients"]>>): Promise<Mapping> {
     return new Synchronizer(state, undefined, async () => pair).persistProviderMapping(mapping, pair.todoist);
   }
@@ -1324,7 +1329,10 @@ export class ManualInterventionService {
     const pair = await this.providerClients(profile);
     if (typeof pair.todoist.listProjectComments !== "function"
       || typeof pair.todoist.upsertProjectComment !== "function"
-      || typeof pair.todoist.updateComment !== "function") return state.getMappingByTask?.(profile, taskId);
+      || typeof pair.todoist.updateComment !== "function") {
+      if (this.isLegacyTestAdapter(pair.todoist)) return state.getMappingByTask?.(profile, taskId);
+      throw new Error("Todoist project comment correlation API unavailable");
+    }
     return new Synchronizer(state, undefined, async () => pair).providerMappingByTask(profile, taskId, pair.todoist);
   }
 
@@ -1332,7 +1340,10 @@ export class ManualInterventionService {
     const pair = await this.providerClients(profile);
     if (typeof pair.todoist.listProjectComments !== "function"
       || typeof pair.todoist.upsertProjectComment !== "function"
-      || typeof pair.todoist.updateComment !== "function") return state.getMappingByEvent?.(profile, eventId);
+      || typeof pair.todoist.updateComment !== "function") {
+      if (this.isLegacyTestAdapter(pair.todoist)) return state.getMappingByEvent?.(profile, eventId);
+      throw new Error("Todoist project comment correlation API unavailable");
+    }
     return new Synchronizer(state, undefined, async () => pair).providerMappingByEvent(profile, eventId, pair.todoist);
   }
 
