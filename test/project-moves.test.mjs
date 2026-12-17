@@ -403,8 +403,10 @@ test("recurring Calendar projection moves its master and active-instance mapping
   assert.equal(state.mapping?.profile, "work");
   assert.equal(state.mapping?.recurrenceOwner, undefined);
   assert.equal(state.mapping?.masterEventId, "work-event-1");
-  assert.equal(state.mapping?.eventId, "work-event-1-instance");
-  assert.equal(state.mapping?.activeEffectiveStart, "2026-09-10");
+  assert.equal(state.mapping?.eventId, "work-event-1", "series correlation remains anchored to the master");
+  assert.equal(state.mapping?.activeInstanceId, undefined);
+  assert.equal(state.mapping?.originalStart, undefined);
+  assert.equal(state.mapping?.activeEffectiveStart, undefined);
   assert.equal(state.mapping?.seriesId, "work-ical-work-event-1");
   assert.equal(state.operations.some((operation) => operation.startsWith("tombstone:")), false);
   assert.equal(state.operations.some((operation) => operation === "delete-mapping:home:home-instance"), false);
@@ -454,10 +456,14 @@ test("native Todoist RRULE move binds the destination master and current instanc
   assert.equal(state.mapping?.recurrenceOwner, undefined);
   assert.equal(state.mapping?.eventId, "work-event-1");
   assert.equal(state.mapping?.masterEventId, "work-event-1");
-  assert.equal(state.mapping?.activeInstanceId, "work-event-1-instance");
-  assert.equal(state.mapping?.originalStart, "2026-09-12");
-  assert.equal(state.mapping?.activeEffectiveStart, "2026-09-12");
-  assert.equal(state.mapping?.activeInstanceId, "work-event-1-instance");
+  assert.equal(state.mapping?.activeInstanceId, undefined);
+  assert.equal(state.mapping?.originalStart, undefined);
+  assert.equal(state.mapping?.activeEffectiveStart, undefined);
+  const serialized = JSON.parse(serializeMappingComment(state.mapping, WORK).split("\n")[1]);
+  assert.equal(serialized.eventId, "work-event-1");
+  assert.equal(serialized.activeInstanceId, undefined);
+  assert.equal(serialized.originalStart, undefined);
+  assert.equal(serialized.activeEffectiveStart, undefined);
 });
 
 test("Phase B native master stays intact when cross-profile copy protocol is unavailable", async () => {

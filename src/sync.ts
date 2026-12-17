@@ -1103,6 +1103,7 @@ export class Synchronizer {
       }
       throw new Error("Todoist project comment correlation API unavailable");
     }
+    let mappingOccurrence: CalendarEvent | undefined;
     if (typeof commentClient.getTask === "function" && typeof clients.calendar.getEvent === "function") {
       const [baselineTask, event, master] = await Promise.all([
         commentClient.getTask(next.taskId),
@@ -1116,6 +1117,7 @@ export class Synchronizer {
       } else if (next.activeInstanceId && next.activeInstanceId !== next.eventId) {
         active = await clients.calendar.getEvent(next.activeInstanceId).catch(() => undefined);
       }
+      mappingOccurrence = active;
       if (observedOccurrence && (!active || active.id !== observedOccurrence.id || active.etag !== observedOccurrence.etag
         || active.status !== "confirmed" || active.recurringEventId !== next.masterEventId
         || !sameOccurrenceStart(recurrenceOriginalStart(active), recurrenceOriginalStart(observedOccurrence)))) {
@@ -1176,7 +1178,8 @@ export class Synchronizer {
         ...next,
         ...(event.summary !== undefined ? { syncedTitle: normalizedText(event.summary) } : {}),
         ...(event.description !== undefined ? { syncedDescription: normalizedDescription(event.description) } : {}),
-        ...((next.activeEffectiveStart || start) ? { syncedDue: next.activeEffectiveStart || start } : {}),
+        ...((eventEffectiveStart(mappingOccurrence || event) || start)
+          ? { syncedDue: eventEffectiveStart(mappingOccurrence || event) || start } : {}),
       };
     }
     next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, observed || guard?.previous || mapping);

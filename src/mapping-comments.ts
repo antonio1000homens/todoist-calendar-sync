@@ -81,8 +81,6 @@ export function mappingFromProjectMappingComment(parsed: ParsedMappingComment): 
     ...(payload.mappingRevision ? { mappingRevision: payload.mappingRevision } : {}),
     ...(payload.seriesId ? { seriesId: payload.seriesId } : {}),
     ...(payload.masterEventId ? { masterEventId: payload.masterEventId } : {}),
-    ...(payload.originalStart && !payload.activeInstanceId && !payload.activeEffectiveStart
-      ? { originalStart: payload.originalStart } : {}),
     ...(payload.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(payload.syncedTitle !== undefined ? { syncedTitle: payload.syncedTitle } : {}),
     ...(payload.syncedDescription !== undefined ? { syncedDescription: payload.syncedDescription } : {}),
@@ -171,17 +169,12 @@ export function serializeMappingComment(
     ...(mapping.calendarId ? { calendarId: mapping.calendarId } : {}),
     projectId,
     taskId: mapping.taskId,
-    // Live recurring correlations point at the stable master. A terminal
-    // historical occurrence is a separate retained identity and keeps its
-    // event ID when no active occurrence fields are present.
-    eventId: mapping.masterEventId && !(mapping.originalStart
-      && !mapping.activeInstanceId && !mapping.activeEffectiveStart)
-      ? mapping.masterEventId : mapping.eventId,
+    // Recurring correlations always identify the stable master. Occurrence
+    // identity is resolved from current provider state when needed.
+    eventId: mapping.masterEventId || mapping.eventId,
     ...(calendarUrl ? { calendarUrl } : {}),
     ...(mapping.seriesId ? { seriesId: mapping.seriesId } : {}),
     ...(mapping.masterEventId ? { masterEventId: mapping.masterEventId } : {}),
-    ...(mapping.masterEventId && mapping.originalStart && !mapping.activeInstanceId
-      && !mapping.activeEffectiveStart ? { originalStart: mapping.originalStart } : {}),
     ...(mapping.todoistPhaseBVersion === 1 ? { todoistPhaseBVersion: 1 as const } : {}),
     ...(metadataBaseline ? { metadataBaseline } : {}),
     ...(mapping.syncedDue !== undefined ? { syncedDue: mapping.syncedDue } : {}),

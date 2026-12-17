@@ -655,7 +655,7 @@ test("migration rejects competing claims across all event identity fields and st
   assert.equal(stale.writes,0);
 });
 
-test("legacy occurrence mapping recovery observes its revision, migrates to the master, and retries idempotently", async () => {
+test("legacy occurrence mapping recovery migrates to master-only correlation and retries idempotently", async () => {
   const f = legacyMigrationFixture({ eventId: "annual-next-instance", masterEventId: undefined,
     seriesId: undefined, activeInstanceId: undefined, activeEffectiveStart: undefined,
     originalStart: "2026-12-31", mappingRevision: 15 });
@@ -672,7 +672,7 @@ test("legacy occurrence mapping recovery observes its revision, migrates to the 
     "the recovered mapping targets the master, never the occurrence");
   assert.equal(firstRead.payload.seriesId, "annual-series");
   assert.equal(firstRead.payload.masterEventId, "annual-master");
-  assert.equal(firstRead.payload.originalStart, "2026-12-31");
+  assert.equal(firstRead.payload.originalStart, undefined, "new series mappings do not persist occurrence progress");
   assert.equal(firstRead.payload.mappingRevision, 16);
   assert.equal(f.records.size, 1, "recovery rewrites the existing comment without creating a duplicate");
   f.onWrite(undefined);
