@@ -8,7 +8,7 @@ const deploymentRole=readFileSync(new URL("../infrastructure/github-actions-depl
 test("production deploy enforces the resource-policy boundary after SAM publishes versions",()=>{
   const deployIndex=workflow.indexOf("- name: Deploy todoist-calendar-sync");
   const boundaryIndex=workflow.indexOf("- name: Enforce qualified Lambda invocation boundary");
-  const verifyIndex=workflow.indexOf("- name: Verify completed-history retirement schedule and Lambda mode");
+  const verifyIndex=workflow.indexOf("- name: Verify erasure worker execution flag and protocol");
   assert.ok(deployIndex>=0&&boundaryIndex>deployIndex&&verifyIndex>boundaryIndex);
   assert.match(workflow.slice(boundaryIndex,verifyIndex),/scripts\/enforce-erasure-lambda-invocation-boundary\.mjs --region="\$AWS_REGION"/);
 });
