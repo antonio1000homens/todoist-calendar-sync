@@ -43,22 +43,20 @@ test("live Calendar acceptance falls back from missed push delivery to the deplo
   assert.match(productionE2e, /calendar_deletion_reconciliation_projection_observed/);
 });
 
-test("completed-history EventBridge rule is conditionally managed after SAM transform", () => {
-  assert.match(template, /CompletedHistoryCleanupApply:[\s\S]*?Default:\s*"false"/);
-  assert.match(template, /RunCompletedHistoryCleanup:\s*!Equals \[!Ref CompletedHistoryCleanupApply, "true"\]/);
-  const functionBlock = template.match(/CompletedHistoryCleanupFunction:[\s\S]*?CompletedHistoryCleanupFunctionDailyCompletedHistoryReview:/)?.[0] || "";
-  assert.doesNotMatch(functionBlock, /^\s{8}DailyCompletedHistoryReview:/m, "do not rely on a nested SAM Schedule.Enabled event");
-  const rule = template.match(/  CompletedHistoryCleanupFunctionDailyCompletedHistoryReview:[\s\S]*?  WatchFunction:/)?.[0] || "";
-  assert.match(rule, /Type:\s*AWS::Events::Rule/);
-  assert.match(rule, /State:\s*!If \[RunCompletedHistoryCleanup, ENABLED, DISABLED\]/);
-  assert.match(rule, /CompletedHistoryCleanupFunctionDailyCompletedHistoryReviewPermission:/);
-  assert.match(rule, /SourceArn:\s*!GetAtt CompletedHistoryCleanupFunctionDailyCompletedHistoryReview.Arn/);
-  assert.match(deployScript, /CompletedHistoryCleanupApply=\$completed_history_cleanup_apply/);
-  assert.match(productionWorkflow, /COMPLETED_HISTORY_CLEANUP_APPLY:.*vars\.COMPLETED_HISTORY_CLEANUP_APPLY\s*\|\|\s*'false'/);
-  assert.match(productionWorkflow, /Gate cleanup activation on retained-mapping implementation/);
-  assert.match(productionWorkflow, /Refusing automatic cleanup: #277 seven-day retained-mapping lifecycle is absent/);
-  assert.doesNotMatch(productionWorkflow, /^\s*COMPLETED_HISTORY_CLEANUP_APPLY:\s*'true'\s*$/m);
-  assert.match(productionWorkflow, /Verify completed-history retirement schedule and Lambda mode/);
+test("completed history is retired only from provider-verified reconciliation, not a DynamoDB history scan", async () => {
+  const packageJson = JSON.parse(await readText("../package.json"));
+  const cleanupWorker = await readText("../src/completed-history-cleanup.ts").catch(() => "");
+  const cleanupScript = await readText("../scripts/cleanup-terminal-completions.mjs").catch(() => "");
+  const lifecycleRegression = await readText("./terminal-series-lifecycle-regression.test.mjs");
+  assert.doesNotMatch(template, /CompletedHistoryCleanup/);
+  assert.doesNotMatch(deployScript, /CompletedHistoryCleanup/);
+  assert.doesNotMatch(productionWorkflow, /COMPLETED_HISTORY_CLEANUP/);
+  assert.equal(packageJson.scripts["state:cleanup-completed"], undefined);
+  assert.equal(cleanupWorker, "");
+  assert.equal(cleanupScript, "");
+  assert.match(reconciliationSource, /retireCompletedStandaloneCandidate/);
+  assert.match(reconciliationSource, /retireCompletedSeriesCandidate/);
+  assert.match(lifecycleRegression, /retired from provider-verified reconciliation, not a table scan/);
 });
 
 test("legacy cutover inventory includes consumed confirmation records", () => {

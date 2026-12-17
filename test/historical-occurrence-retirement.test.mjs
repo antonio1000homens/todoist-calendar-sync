@@ -20,8 +20,10 @@ test("occurrence retirement CAS-deletes only captured task mapping rows and reta
   const persistedSnapshot=JSON.stringify({eventUpdatedAt:rows[0].updatedAt,taskUpdatedAt:rows[1].updatedAt,
     ownerUpdatedAt:rows[2].updatedAt,completedRows:rows,recurrenceRow:null});
   let transaction;
+  const reads=[];
   t.mock.method(documentClient,"send",async command=>{
     if(command instanceof GetCommand){
+      reads.push(command.input.Key);
       if(command.input.Key.pk===`MAPPING_RETIREMENT#${mapping.taskId}`)return {Item:{token,profile:mapping.profile,
         taskId:mapping.taskId,eventId:mapping.eventId,projectId:mapping.projectId,projectCommentId:mapping.projectCommentId,
         mappingRevision:mapping.mappingRevision,kind:"occurrence",persistedSnapshot}};
@@ -42,6 +44,10 @@ test("occurrence retirement CAS-deletes only captured task mapping rows and reta
   assert.ok(deletes.every(item=>!item.Delete.Key.pk.startsWith("COMPLETED_")));
   assert.equal(transaction.filter(item=>item.ConditionCheck?.Key.pk.startsWith("COMPLETED_")).length,2);
   assert.ok(transaction.some(item=>item.Delete?.Key.pk===`MAPPING_RETIREMENT#${mapping.taskId}`));
+  assert.equal(reads.some(key=>key.pk.startsWith("BASELINE#")),false,
+    "historical occurrence retirement does not consult legacy reconciliation baselines");
+  assert.equal(deletes.some(item=>item.Delete.Key.pk.startsWith("BASELINE#")),false,
+    "historical baseline remains for the reviewed inventory/cutover");
   assert.ok(deletes.filter(item=>item.Delete.Key.sk==="MAP")
     .every(item=>/updatedAt = :updated/.test(item.Delete.ConditionExpression)));
 });

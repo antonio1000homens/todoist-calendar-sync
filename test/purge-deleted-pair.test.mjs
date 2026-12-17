@@ -42,11 +42,11 @@ test("verified pair purge removes exact rows and reports request counts plus cap
   };
   try {
     assert.equal(await new StateRepository().purgeDeletedPair({profile:"home",taskId:"task-1",eventIds:["event-1","master-1"],seriesIds:["series-1"]}),true);
-    assert.equal(transaction.length,11,"all mapping families, task-scoped recovery records and the second event index are deleted atomically");
+    assert.equal(transaction.length,10,"all live mapping and task-scoped recovery records are deleted atomically");
     const metric=log.mock.calls.map(call=>JSON.parse(call.arguments[0])).find(item=>item.event==="dynamodb_verified_deletion_cleanup");
     assert.deepEqual({readCount:metric.readCount,readCapacityUnits:metric.readCapacityUnits,
       candidateDeleteCount:metric.candidateDeleteCount,writeCapacityUnits:metric.writeCapacityUnits,outcome:metric.outcome},
-    {readCount:12,readCapacityUnits:6,candidateDeleteCount:11,writeCapacityUnits:2,outcome:"deleted"});
+    {readCount:11,readCapacityUnits:5.5,candidateDeleteCount:10,writeCapacityUnits:2,outcome:"deleted"});
     const deleted=transaction.map(item=>item.Delete);
     assert.ok(deleted.every(Boolean));
     assert.ok(deleted.every(item=>item.ConditionExpression.includes("#a0 = :v0")));
@@ -56,10 +56,12 @@ test("verified pair purge removes exact rows and reports request counts plus cap
     }
     assert.equal(new Set(readKeys).size,readKeys.length,"cleanup uses only exact strongly-consistent keys");
     for(const pk of ["TASK#home#task-1","TASKOWNER#task-1","EVENT#home#event-1","EVENT#home#master-1",
-      "RECURRENCE#home#series-1","BASELINE#home#TASK#task-1","VERSION#TASK#task-1",
+      "RECURRENCE#home#series-1","VERSION#TASK#task-1",
       "ANNUAL_RECOVERY#home#task-1","FUTURE_SPLIT#TASK#task-1",
       "CANONICAL#home#todoist#task-1","CANONICAL#home#calendar#event-1"])
       assert.equal(rows.has(pk),false,`${pk} is gone after cleanup`);
+    assert.equal(rows.has("BASELINE#home#TASK#task-1"),true,
+      "legacy baseline remains for the reviewed inventory/cutover");
     for(const pk of ["TASK#home#unrelated-task","TASKOWNER#unrelated-task","EVENT#home#unrelated-event",
       "TASK#work#unrelated-task","COMPLETED_EVENT#home#event-1","AUDIT#delivery-1","DELIVERY#delivery-1"])
       assert.equal(rows.has(pk),true,`${pk} is preserved`);

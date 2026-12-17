@@ -105,44 +105,29 @@ previously retired `COMPLETED_TASK` row.
 An explicit *uncompletion within the grace* keeps the same mapping and
 Calendar event unchanged, and may withdraw the completion markers only after
 fresh Todoist active-state and mapping-version verification. It is not a
-Calendar update. When seven full days have elapsed without uncompletion, the
-guarded cleanup can **atomically retire the unchanged standalone mapping
-triplet together with its `COMPLETED_TASK#` lookup**, while retaining
-`COMPLETED_EVENT#` and the Calendar event. Uncompletion after expiry
-does not recover a retired mapping; a newly created Todoist task must use
-its **new task ID** and create a **new Calendar event**, even when the title
-and date are identical to old history.
+Calendar update. After seven full days of continuous terminal completion,
+ordinary reconciliation may **retire the unchanged standalone mapping triplet
+and `COMPLETED_TASK#` lookup** after verifying the exact current Todoist task,
+Calendar occurrence and master, completion proof, mapping comment, and any
+active successor. It retains `COMPLETED_EVENT#` and Calendar history.
+Uncompletion after retirement does not recover a retired mapping; a newly
+created Todoist task must use its **new task ID** and create a **new Calendar
+event**, even when the title and date are identical to old history.
 
-The `CompletedHistoryCleanupFunction` processes at most ten scan pages of
-25 evaluated items per invocation, paced at five read units/second. A
-post-read scan filter identifies `COMPLETED_TASK#` records, and the worker
-strongly reads the exact completion guards and all mapping ownership views.
-It handles a retained complete standalone mapping and the legacy
-already-retired triplet, without treating an unrelated live/competing mapping
-as a cleanup candidate. Missing/partial/mismatched indexes are safety skips.
-
-The EventBridge schedule is controlled by an explicit
-`AWS::Events::Rule.State` conditional; the original SAM
-`Schedule.Enabled` condition was flattened in the live transformed stack.
-Its rule and Lambda permission retain their prior CloudFormation logical IDs.
-Production GitHub Actions reads externally controlled
-`vars.COMPLETED_HISTORY_CLEANUP_APPLY` with a **disabled `false` default**.
-It also refuses enabled cleanup unless the #277 implementation exists
-in the exact deployed source revision. The workflow verifies the deployed
-CloudFormation parameter, Lambda environment flag and actual EventBridge
-rule state. Operators can manually run the dry-run
-`npm run state:cleanup-completed` CLI while the schedule is disabled;
-manual dry-run checkpoint state is separate from the apply cursor.
+There is no scheduled or manual whole-table completed-history scanner. Old
+completed history is considered only when ordinary provider-driven
+reconciliation encounters an exact candidate and can verify it against fresh
+provider state. A seven-day age alone never authorizes retirement. Missing,
+partial, mismatched or ambiguous evidence leaves history in place.
 
 A verified exhausted recurrence uses the existing immutable
-`COMPLETED_SERIES#profile#seriesId` terminal certificate (no Todoist
-task reference) for bounded terminal task-side cleanup; active recurrence
-ownership or ambiguous completion remains in `skipped_ambiguous`.
-The standalone seven-day rule does **not** imply that a rolling recurrence
-has ended. The worker never modifies either provider and cannot purge
-permanent Calendar event-side completion history. No Todoist project
-comment is deleted by this automatic maintenance task; the separately
-guarded manual comment procedure below remains available.
+`COMPLETED_SERIES#profile#seriesId` terminal certificate (no Todoist task
+reference) for bounded terminal task-side cleanup; active recurrence
+ownership or ambiguous completion remains retained. The standalone seven-day
+rule does **not** imply that a rolling recurrence has ended. Retirement never
+modifies either provider or purges permanent Calendar event-side completion
+history. Todoist project comments are handled only by the separately guarded
+single-comment procedure below.
 
 ### Operator-only project-comment retirement
 
@@ -193,48 +178,13 @@ bulk automation and exact provider-write race coordination require a
 separately reviewed design; until then do not claim that *all* legacy
 project comments have been retired.
 
-### Verification and staged activation
+### Verification
 
-1. Merge and deploy **#277 first** with cleanup off. Confirm the mapping
-   remains during the seven-day grace; Calendar never changes on completion
-   or uncompletion. Keep the production environment variable
-   `COMPLETED_HISTORY_CLEANUP_APPLY` absent or `false` and verify the
-   rule is `DISABLED` after deploying #275. Once #277 and #275 have both
-   been deployed and tested, a production operator can set that variable to
-   `true` and re-run the deployment. The workflow checks the #277 source
-   prerequisite, Lambda apply flag and live rule state before reporting
-   success. To disable further retirement, change the variable back to
-   `false`, redeploy and verify `DISABLED`; already retired indexes are
-   not recreated. Manual dry-run may persist an independent `DRY_RUN_STATE`
-   checkpoint without modifying completion records.
-2. Use an authorized read-only session to run `npm ci` then
-   `npm run state:cleanup-completed -- --max-pages=40`. The output is a
-   dry-run report with `eligible`, `retired`, `skipped_active`,
-   `skipped_ambiguous`, `too_recent`, `failed`, and an encoded
-   `nextCursor`. Continue with `--cursor=<nextCursor>` to audit other
-   bounded pages. Do not interpret a page report as a whole-table count.
-3. Inspect sample task/event marker pairs, recurrence links, all three mapping
-   copies, and any Todoist project comment references. Check Calendar events
-   are still visible and replaying those events does not recreate tasks.
-4. After separate change approval, create an on-demand DynamoDB backup for the
-   exact state table and verify backup AVAILABLE and PITR enabled. For a
-   small operator-controlled apply run, execute:
-
-   ```bash
-   npm run state:cleanup-completed -- \
-     --apply --max-pages=2 \
-     --confirm=RETIRE_TERMINAL_COMPLETED_TASK_REFERENCES \
-     --backup-arn="$BACKUP_ARN"
-   ```
-
-   The CLI validates the backup belongs to this table, is AVAILABLE and was
-   created in the last 24 hours. Scheduled apply additionally requires an
-   explicitly reviewed stack configuration change setting the parameter to
-   `true` and has no provider write permissions.
-5. Compare the before/after `COMPLETED_TASK` rows, permanent
-   `COMPLETED_EVENT` markers and mapping triplets; replay an old Calendar
-   delta, Todoist deletion and snapshot; watch for throttling and failed
-   conditions. Do not run any production backfill or apply as part of the PR.
+Verify retirement through focused reconciliation regression coverage for the
+seven-day boundary, exact provider identity, unchanged mapping, active
+successors, and repeated reconciliation. Production inventory and any later
+state cutover are separate reviewed work; do not scan old completed history or
+infer a whole-table count from individual reconciliation candidates.
 
 Late Todoist `item:deleted` after seven days is suppressed independently of
 this schedule, even when COMPLETED_TASK is still present. Once the task lookup

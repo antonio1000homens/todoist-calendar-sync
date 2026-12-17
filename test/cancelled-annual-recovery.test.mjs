@@ -125,7 +125,9 @@ test("creates one guarded recovery receipt without deleting provider correlation
   assert.equal(await run(h),true);
   assert.equal(h.transactions.length,1);
   const items=h.transactions[0].TransactItems;
-  assert.equal(items.filter(x=>x.Delete).length,1,"only the minimal reconciliation baseline is retired");
+  assert.equal(items.filter(x=>x.Delete).length,0,"recovery leaves legacy reconciliation state for the reviewed cutover");
+  assert.equal(h.rows.has("BASELINE#home#TASK#task-annual|RECONCILE"),true,
+    "recovery must not retire a legacy baseline row");
   assert.equal(items.filter(x=>x.Update).length,3,"repair plus 2 owned control references");
   assert.equal(items.filter(x=>x.Put).length,1,"only one pending replay-safe reset receipt");
   assert.ok(items.some(x=>x.Put?.Item?.pk==="ANNUAL_RECOVERY#home#task-annual"));
