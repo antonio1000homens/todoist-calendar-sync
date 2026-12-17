@@ -99,28 +99,41 @@ async function readWorkerEvents() {
       }
       return { source: group.source, events, truncated: Boolean(nextToken) };
     }));
-    const safeEvents = results.flatMap(result => result.events.flatMap(entry => {
-      let record;
-      try { record = JSON.parse(entry.message || ""); } catch { return []; }
-      const delivery = record.delivery && typeof record.delivery === "object" ? record.delivery : {};
-      const sqsDetails = record.sqs && typeof record.sqs === "object" ? record.sqs : {};
-      const error = record.error && typeof record.error === "object" ? record.error : {};
-      if (!workerEventAllowlist.has(record.event) || (delivery.profile || record.profile) !== profile) return [];
-      return [{
-        timestamp: Number.isFinite(entry.timestamp) ? new Date(entry.timestamp).toISOString() : null,
-        source: result.source,
-        event: record.event,
-        deliveryKind: ["calendar", "todoist", "reconcile", "slack"].includes(delivery.kind) ? delivery.kind : null,
-        receiveCount: Number.isFinite(sqsDetails.receiveCount) ? sqsDetails.receiveCount : null,
-        errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name) ? error.name : null,
-        errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code) ? error.code : null,
-        errorStatus: Number.isInteger(error.status) ? error.status : null,
-      }];
-    }));
+    const safeEvents = [];
+    const projectionCounts = {};
+    for (const result of results) {
+      let parseable = 0;
+      let allowlisted = 0;
+      let profileMatched = 0;
+      for (const entry of result.events) {
+        let record;
+        try { record = JSON.parse(entry.message || ""); } catch { continue; }
+        parseable += 1;
+        const delivery = record.delivery && typeof record.delivery === "object" ? record.delivery : {};
+        if (!workerEventAllowlist.has(record.event)) continue;
+        allowlisted += 1;
+        if ((delivery.profile || record.profile) !== profile) continue;
+        profileMatched += 1;
+        const sqsDetails = record.sqs && typeof record.sqs === "object" ? record.sqs : {};
+        const error = record.error && typeof record.error === "object" ? record.error : {};
+        safeEvents.push({
+          timestamp: Number.isFinite(entry.timestamp) ? new Date(entry.timestamp).toISOString() : null,
+          source: result.source,
+          event: record.event,
+          deliveryKind: ["calendar", "todoist", "reconcile", "slack"].includes(delivery.kind) ? delivery.kind : null,
+          receiveCount: Number.isFinite(sqsDetails.receiveCount) ? sqsDetails.receiveCount : null,
+          errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name) ? error.name : null,
+          errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code) ? error.code : null,
+          errorStatus: Number.isInteger(error.status) ? error.status : null,
+        });
+      }
+      projectionCounts[result.source] = { parseable, allowlisted, profileMatched };
+    }
     return {
       status: "readback_completed",
       events: safeEvents.sort((left, right) => (left.timestamp || "").localeCompare(right.timestamp || "")).slice(-100),
       matchedEventCounts: Object.fromEntries(results.map(result => [result.source, result.events.length])),
+      projectionCounts,
       truncated: results.some(result => result.truncated),
     };
   } catch (error) {
