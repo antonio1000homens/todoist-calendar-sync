@@ -739,7 +739,7 @@ export class StateRepository {
     try {
       await client.send(new PutCommand({
         TableName: this.ensureTable(),
-        Item: { ...key(`DELIVERY#${id}`), expiresAt: ttl(14), receivedAt: now() },
+        Item: { ...key(`DELIVERY#${id}`), expiresAt: ttl(1), receivedAt: now() },
         ConditionExpression: "attribute_not_exists(pk)",
       }));
       return true;
@@ -778,7 +778,7 @@ export class StateRepository {
           ...(identityRefs.generation ? { generation: identityRefs.generation } : {}),
         },
         completedAt,
-        expiresAt: ttl(14),
+        expiresAt: ttl(1),
       },
     }));
   }
