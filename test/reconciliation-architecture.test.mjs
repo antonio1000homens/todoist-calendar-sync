@@ -300,10 +300,12 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "Home-only acceptance must not enqueue Antonio or Work reconciliations");
   assert.match(productionReconciliation, /scope === "work" \? \["work"\]/,
     "Work-only acceptance must not enqueue Antonio or Home reconciliations");
-  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.reconciliation_only != true \}\}/,
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.reconciliation_only != true \}\}/,
     "reconciliation-only acceptance must not create disposable provider fixtures");
-  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| inputs\.correlation_recovery_only != true\) \}\}/,
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| \(inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true\)\) \}\}/,
     "the reconciliation-only path must run the existing all-profile two-pass acceptance");
+  assert.match(e2eWorkflow, /unlinked_recurring_discovery_only:[\s\S]*?type: boolean[\s\S]*?Run targeted unlinked weekly rediscovery diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --unlinked-recurring-discovery-only/,
+    "weekly no-legacy rediscovery must be independently dispatchable with its disposable fixture cleanup");
   assert.match(e2eWorkflow, /provider_readback_only:[\s\S]*?default: false[\s\S]*?type: boolean/,
     "exact provider correlation readback must be independently dispatchable");
   assert.match(e2eWorkflow, /provider_readback_profile:[\s\S]*?default: antonio[\s\S]*?options:[\s\S]*?- antonio[\s\S]*?- home[\s\S]*?PROVIDER_READBACK_PROFILE: \$\{\{ inputs\.provider_readback_profile \|\| 'antonio' \}\}/,

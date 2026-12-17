@@ -34,6 +34,32 @@ export function calendarResourceAbsent(event) {
   return !event || event.status === "cancelled";
 }
 
+/** Recover a disposable recurring master for cleanup from a bounded occurrence
+ * window when provider correlation was never written. Require the unique token
+ * title and description on both the expanded occurrence and its live master. */
+export async function findRecurringFixtureMasterForCleanup({ calendar, due, title, description }) {
+  const dueMs = Date.parse(due || "");
+  if (!Number.isFinite(dueMs) || typeof title !== "string" || typeof description !== "string") {
+    throw new Error("Recurring fixture cleanup identity is incomplete");
+  }
+  const start = new Date(dueMs - 3 * 24 * 60 * 60 * 1000).toISOString();
+  const end = new Date(dueMs + 4 * 24 * 60 * 60 * 1000).toISOString();
+  const occurrences = await calendar.listOccurrencesInWindow(start, end);
+  const masterIds = new Set(occurrences
+    .filter(event => event.summary === title && event.description === description
+      && typeof event.recurringEventId === "string" && event.recurringEventId)
+    .map(event => event.recurringEventId));
+  if (masterIds.size > 1) throw new Error("Recurring fixture cleanup found ambiguous masters");
+  if (masterIds.size === 0) return undefined;
+  const [masterId] = masterIds;
+  const master = await calendar.getEvent(masterId);
+  if (!master || master.id !== masterId || !Array.isArray(master.recurrence) || !master.recurrence.length
+    || master.summary !== title || master.description !== description) {
+    throw new Error("Recurring fixture cleanup master did not match its exact identity");
+  }
+  return master.id;
+}
+
 export function sameProviderInstant(left, right) {
   const leftTime = Date.parse(left || "");
   const rightTime = Date.parse(right || "");

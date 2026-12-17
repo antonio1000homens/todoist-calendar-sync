@@ -52,3 +52,25 @@ test("obsolete HMAC gate settings do not block provider correlation writes",asyn
   assert.equal(commands.length,1,"the test adapter can persist its mapping without consulting retired HMAC markers");
   assert.equal(commands[0].constructor.name,"TransactWriteCommand");
 });
+
+test("stable recurring state rows omit transient occurrence and completion progress", async t => {
+  setEnvironment(t, { STATE_TABLE_NAME: "test-state", ERASURE_REPLAY_BARRIER_VERSION: "1" });
+  const commands = [];
+  t.mock.method(documentClient, "send", async command => { commands.push(command); return {}; });
+  await new StateRepository().putMapping({
+    profile: "work", projectId: "project-203", calendarId: "calendar-203",
+    taskId: "task-203", eventId: "master-203", masterEventId: "master-203", seriesId: "series-203",
+    activeInstanceId: "instance-203", originalStart: "2026-12-17",
+    activeEffectiveStart: "2026-12-18", calendarProgressVersion: 1,
+    completedThroughOriginalStart: "2026-12-10", updatedAt: "2026-10-29T14:30:00.000Z",
+  });
+  const rows = commands[0].input.TransactItems.filter(item => item.Put).map(item => item.Put.Item);
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.eventId, "master-203");
+    assert.equal(row.masterEventId, "master-203");
+    assert.equal(row.seriesId, "series-203");
+    for (const field of ["activeInstanceId", "originalStart", "activeEffectiveStart",
+      "calendarProgressVersion", "completedThroughOriginalStart"]) assert.equal(row[field], undefined, field);
+  }
+});

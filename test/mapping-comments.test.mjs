@@ -327,7 +327,9 @@ test("project mapping upsert replaces stale same-task comments, removes duplicat
     async deleteComment(id){const index=comments.findIndex(comment=>comment.id===id);if(index>=0)comments.splice(index,1);},
   };
   const next=await upsertProjectMappingComment(client,mapping({eventId:"new-event",seriesId:"new-series",
-    masterEventId:"new-event",activeInstanceId:"new-event"}),"project-home");
+    masterEventId:"new-event",activeInstanceId:"new-instance",originalStart:"2026-12-17",
+    activeEffectiveStart:"2026-12-20",calendarProgressVersion:1,
+    completedThroughOriginalStart:"2026-12-10"}),"project-home");
   assert.deepEqual(writes,["stale"],"recreation updates one verified same-task machine comment in place");
   assert.equal(comments.length,2);
   assert.equal(comments.find(comment=>comment.id==="human").content,"Personal note");
@@ -335,6 +337,12 @@ test("project mapping upsert replaces stale same-task comments, removes duplicat
   assert.equal(owned.length,1);
   assert.equal(owned[0].payload.eventId,"new-event");
   assert.equal(owned[0].payload.masterEventId,"new-event");
+  assert.equal(owned[0].payload.seriesId,"new-series");
+  assert.equal(owned[0].payload.activeInstanceId,undefined);
+  assert.equal(owned[0].payload.originalStart,undefined);
+  assert.equal(owned[0].payload.activeEffectiveStart,undefined);
+  assert.equal(owned[0].payload.calendarProgressVersion,undefined);
+  assert.equal(owned[0].payload.completedThroughOriginalStart,undefined);
   assert.equal(next.projectCommentId,"stale");
 });
 

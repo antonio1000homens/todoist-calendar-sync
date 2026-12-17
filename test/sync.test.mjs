@@ -159,9 +159,6 @@ function candidateSyncFixture(task, event, initialComments = []) {
         syncCalendarId: profiles.home.calendarId, syncTaskId: taskId, syncEventId: id,
         ...(mapping.seriesId ? { syncSeriesId: mapping.seriesId } : {}),
         ...(mapping.masterEventId ? { syncMasterEventId: mapping.masterEventId } : {}),
-        ...(mapping.activeInstanceId ? { syncActiveInstanceId: mapping.activeInstanceId } : {}),
-        ...(mapping.originalStart ? { syncOriginalStart: mapping.originalStart } : {}),
-        ...(mapping.activeEffectiveStart ? { syncActiveEffectiveStart: mapping.activeEffectiveStart } : {}),
       } };
       return structuredClone(value);
     },
@@ -182,12 +179,55 @@ test("Todoist incremental sync recovers an untagged exact Calendar counterpart",
 
   assert.equal(fixture.effects.correlationWrites, 1);
   assert.equal(fixture.effects.commentWrites, 1);
-  assert.equal(fixture.comments.length, 1);
+  assert.equal(fixture.comments.length, 1, JSON.stringify(fixture.audits));
   const mapping = JSON.parse(fixture.comments[0].content.split("\n")[1]);
   assert.equal(mapping.taskId, task.id);
   assert.equal(mapping.eventId, event.id);
   assert.equal(fixture.events.get(event.id).extendedProperties.shared.taskId, task.id);
   assert.ok(fixture.audits.some(entry => entry.action === "todoist_provider_pair_recovered_by_unique_match"));
+});
+
+test("Todoist incremental sync adopts an unlinked recurring Calendar master without occurrence progress metadata", async () => {
+  const task = { id: "unmapped-weekly-task", project_id: profiles.home.todoistProjectId,
+    content: "Weekly inventory", description: "Count cold storage", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-09", string: "every week", is_recurring: true } };
+  const master = { id: "untagged-weekly-master", status: "confirmed", summary: task.content,
+    description: task.description, start: { date: "2098-01-03" }, end: { date: "2098-01-04" },
+    recurrence: ["RRULE:FREQ=WEEKLY"], etag: "weekly-master-v1" };
+  const active = { id: "untagged-weekly-current", status: "confirmed", recurringEventId: master.id,
+    summary: task.content, description: task.description, originalStartTime: { date: task.due.date },
+    start: { date: task.due.date }, end: { date: "2099-01-10" }, etag: "weekly-instance-v1" };
+  const fixture = candidateSyncFixture(task, master);
+  fixture.events.set(active.id, structuredClone(active));
+  fixture.calendar.listInstancesInWindow = async id => {
+    assert.equal(id, master.id);
+    return [structuredClone(active)];
+  };
+
+  await fixture.sync.process({ id: "recover-unlinked-weekly", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task }) });
+
+  const shared = fixture.events.get(master.id).extendedProperties?.shared || {};
+  assert.equal(fixture.comments.length, 1, JSON.stringify(fixture.audits));
+  assert.equal(fixture.effects.commentWrites, 1);
+  assert.equal(fixture.effects.correlationWrites, 1);
+  assert.equal(fixture.events.size, 2, "candidate recovery must preserve one Calendar master and its current instance");
+  assert.equal(JSON.parse(fixture.comments[0].content.split("\n")[1]).taskId, task.id);
+  assert.equal(shared.taskId, task.id);
+  assert.equal(shared.syncMasterEventId, master.id);
+  assert.equal(shared.syncSeriesId, task.id);
+  assert.equal(shared.syncActiveInstanceId, undefined);
+  assert.equal(shared.syncOriginalStart, undefined);
+  assert.equal(shared.syncActiveEffectiveStart, undefined);
+  assert.equal(fixture.audits.some(entry => entry.action === "todoist_provider_pair_recovered_by_unique_match"), true);
+
+  await fixture.sync.process({ id: "recover-unlinked-weekly-replay", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:02Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task }) });
+  assert.equal(fixture.comments.length, 1, "reconciliation replay must retain one provider mapping");
+  assert.equal(fixture.events.size, 2, "reconciliation replay must not duplicate the Calendar series");
+  assert.equal(fixture.audits.filter(entry => entry.action === "todoist_provider_pair_recovered_by_unique_match").length, 1);
 });
 
 test("Todoist incremental recovery refuses a candidate linked only by another task's project comment", async () => {
