@@ -24,12 +24,12 @@ The table item estimate is approximate and must not be treated as an exact famil
 
 | Family | Candidate key pattern | Current runtime dependency / disposition |
 | --- | --- | --- |
-| Task mapping | `TASK#<profile>#<taskId>` / `MAP` | `StateRepository` reads/writes these in ordinary sync and reconciliation. Remove only after provider-native resolution is the sole common path and all write/retirement paths are removed. |
-| Event mapping | `EVENT#<profile>#<eventId>` / `MAP` | Same active dependency as task mapping; paired mapping row. |
-| Task owner | `TASKOWNER#<taskId>` / `MAP` | Read by cross-profile/ownership and guarded cleanup paths. Remove only with those paths and their safeguards redesigned and verified. |
-| Recurrence link/owner | `RECURRENCE#<profile>#<seriesId>` / `STATE` | Active reads/writes in `repository.ts` and recurrence/reconciliation paths; contains series identity/owner state. Not deletable while runtime code depends on it. |
+| Task mapping | `TASK#<profile>#<taskId>` / `MAP` | Current source audit finds no ordinary production sync/reconciliation lookup or write for real provider clients; exact-key repository cleanup/retirement and specialized recovery consumers remain. Remove only after every remaining consumer is removed or explicitly retained as minimal operational state. |
+| Event mapping | `EVENT#<profile>#<eventId>` / `MAP` | Same provider-native ordinary-path boundary as task mapping; exact-key deletion/retirement/recovery consumers remain. |
+| Task owner | `TASKOWNER#<taskId>` / `MAP` | Read by cross-profile/ownership and guarded cleanup paths. Remove only after these paths and their safeguards are redesigned and verified. |
+| Recurrence link/owner | `RECURRENCE#<profile>#<seriesId>` / `STATE` | Provider correlation is series-based in comments/shared properties, but repository retirement/recovery and specialized recurrence paths still consume recurrence rows. Not deletable while these runtime dependencies remain. |
 | Canonical identity | `CANONICAL#<profile>#todoist#<taskId>` or `CANONICAL#<profile>#calendar#<eventId>` / `STATE` | Active identity/ownership guards in repository/review paths. Must be removed or proven non-authoritative before the state family can be considered obsolete. |
-| Reconciliation baseline | `BASELINE#<profile>#TASK#<taskId>` / `RECONCILE` | Active read/write in `reconciliation.ts` and `repository.ts`; used for edit/conflict safeguards. Do not delete while this dependency remains. |
+| Reconciliation baseline | `BASELINE#<profile>#TASK#<taskId>` / `RECONCILE` | PR #785 removed the unused DynamoDB baseline store and all source runtime baseline reads/conditions/deletes. Baselines for ordinary reconciliation are held in provider-native Todoist mapping comments. Keep historical rows in the reviewed inventory until an exact-key cutover is approved; do not reintroduce a DDB baseline consumer. |
 | Conflict/review state | `CONFLICT_STATE#<profile>#<hash>` / `STATE`; `REVIEW_CASE#<caseId>` / `STATE`; `REVIEW_CONFLICT#<profile>#<hash>` / `INCIDENT#<caseId>`; `DELETION_REVIEW#<profile>#<side>#<providerId>` / `CASE#<caseId>` | Active `ReviewStore`, reconciliation diagnostics, and manual-intervention code. Only closed/resolved/verified-obsolete rows could be candidates after runtime review dependencies are removed. Open actionable cases are BAU-owned and must not be bulk deleted. |
 
 Do not widen this allowlist based only on a matching string prefix. Every candidate must be inspected by exact `(pk, sk)`, profile, status, and current provider evidence; unrelated and malformed rows remain protected.
@@ -48,10 +48,10 @@ The issue's desired removal of obsolete correlation/review state does not author
 
 ## Runtime dependency evidence
 
-- `src/repository.ts` implements direct exact-key reads/writes and conditional transactions for task/event mappings, task owner, recurrence links, canonical identities, baselines, mutation reservations, and retirement barriers.
-- `src/reconciliation.ts` directly reads, writes, and conditionally removes the per-task `BASELINE` record.
+- `src/repository.ts` implements direct exact-key reads/writes and conditional transactions for task/event mappings, task owner, recurrence links, canonical identities, mutation reservations, and retirement barriers. These remain active consumers and require path-by-path review.
+- PR #785 removes the unused `DynamoReconciliationStore` and all source runtime `BASELINE#.../RECONCILE` reads/conditions/deletes. `src/reconciliation.ts` stores the minimal comparison baseline in the provider-native Todoist project mapping comment; historic DynamoDB rows remain for inventory/cutover.
 - `src/review-store.ts` reads/writes review cases, conflict pointers, deletion review references, sync controls, and review/repair state.
-- Production entry points import these stores: `worker.ts`, `handler.ts`, `reconcile.ts`, `sync.ts`, and `calendar-reconciliation.ts`. The merged/deployed implementation therefore still has runtime dependencies on the candidate families above.
+- Production entry points import operational/recovery stores: `worker.ts`, `handler.ts`, `reconcile.ts`, `sync.ts`, and `calendar-reconciliation.ts`. Ordinary mapping resolution uses provider comments/shared properties, but cleanup/retirement/recovery still consumes some mapping, recurrence, canonical, review and safety families. The baseline family is no longer a source runtime dependency.
 - `template.yaml` injects `STATE_TABLE_NAME` into all Lambdas and grants table access to worker, reconciler, and recovery functions. The production deployment run for merge `0658ccb2bc556940f008e4b38668822e9e964835` succeeded, but that is not evidence that these record families are no longer read.
 
 ## Exit checks before any removal
