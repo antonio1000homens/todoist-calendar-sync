@@ -247,10 +247,16 @@ export function summarizeProfileAuditEventCounts(events, profile) {
 }
 
 export function summarizeProfileAuditMessageShapes(events, profile) {
-  const result = { total: events.length, json: 0, hasEventName: 0, topProfile: 0, nestedDeliveryProfile: 0, matchingProfileEvent: 0 };
+  const result = { total: events.length, stringMessage: 0, missingMessage: 0, startsObject: 0, startsQuoted: 0,
+    json: 0, hasEventName: 0, topProfile: 0, nestedDeliveryProfile: 0, matchingProfileEvent: 0 };
   for (const event of events) {
+    if (typeof event.message !== "string") { result.missingMessage += 1; continue; }
+    result.stringMessage += 1;
+    const message = event.message.trimStart();
+    if (message.startsWith("{")) result.startsObject += 1;
+    if (message.startsWith('"')) result.startsQuoted += 1;
     let record;
-    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    try { record = JSON.parse(message); } catch { continue; }
     result.json += 1;
     if (typeof record.event === "string") result.hasEventName += 1;
     if (record.profile === profile) result.topProfile += 1;

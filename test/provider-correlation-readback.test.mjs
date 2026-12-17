@@ -74,7 +74,8 @@ test("profile audit message shapes expose only parsing and profile-match counts"
   ];
 
   assert.deepEqual(summarizeProfileAuditMessageShapes(events, "antonio"), {
-    total: 3, json: 2, hasEventName: 2, topProfile: 0, nestedDeliveryProfile: 1, matchingProfileEvent: 1,
+    total: 3, stringMessage: 3, missingMessage: 0, startsObject: 2, startsQuoted: 0,
+    json: 2, hasEventName: 2, topProfile: 0, nestedDeliveryProfile: 1, matchingProfileEvent: 1,
   });
 });
 
