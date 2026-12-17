@@ -1692,6 +1692,30 @@ test("Calendar reconciliation refuses multiple compatible unlinked recurring tas
   assert.equal(state.audits.at(-1).action,"calendar_provider_pair_ambiguous");
 });
 
+test("Calendar-origin recurring discovery fails closed when the Todoist project inventory is unavailable", async () => {
+  const current=instance("inventory-current","2099-01-01","2099-01-02");
+  const task={id:"existing-unlinked-task",project_id:profiles[PROFILE].todoistProjectId,
+    content:current.summary,description:current.description,
+    due:{date:current.start.date,string:"every day",is_recurring:true}};
+  const state=new FakeState();
+  const master={id:MASTER,iCalUID:SERIES,status:"confirmed",summary:task.content,description:task.description,
+    start:{date:"2099-01-01"},end:{date:"2099-01-02"},recurrence:["RRULE:FREQ=DAILY"],etag:"inventory-master"};
+  const clients=fakeClients(state,[current],new Map([[task.id,task]]),undefined,[master]);
+  clients.todoist.listTasks=async()=>{throw new Error("Todoist project inventory timed out");};
+  const sync=new Synchronizer(state,undefined,async()=>clients);
+
+  await assert.rejects(sync.applyCalendarSeries({id:"incomplete-todoist-inventory",kind:"calendar",profile:PROFILE,
+    mode:"aws",receivedAt:"2026-11-26T12:00:00Z",headers:{},body:""},master,clients.todoist),
+  /Todoist project inventory timed out/);
+
+  assert.equal(clients.projectComments.length,0);
+  assert.equal(clients.todoistUpserts.length,0);
+  assert.equal(clients.todoistDeletes.length,0);
+  assert.equal(clients.todoistRecurringUpdates.length,0);
+  assert.equal(state.links.length,0);
+  assert.equal(clients.events.get(master.id).extendedProperties,undefined);
+});
+
 test("repeated Calendar master notifications upgrade an exact one-off mirror to native recurrence once", async () => {
   const current = instance("current", "2099-01-01", "2099-01-02");
   const next = instance("next", "2100-01-01", "2100-01-02");
