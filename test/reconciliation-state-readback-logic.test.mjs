@@ -23,6 +23,8 @@ test("reconciliation readback retains safe conflict categories and drops provide
     taskId: "private-task-id",
     eventId: "private-event-id",
     seriesId: "private-series-id",
+    candidateTaskIds: ["private-candidate-1", "private-candidate-2"],
+    candidateEventIds: ["private-event-candidate"],
     recurrenceOwner: "calendar",
     caseStatus: "open",
     detail: { mismatchCategories: ["title_mismatch", "recurrence_mismatch", "private-event-id"] },
@@ -41,6 +43,8 @@ test("reconciliation readback retains safe conflict categories and drops provide
       hasTaskId: true,
       hasEventId: true,
       hasSeriesId: true,
+      candidateTaskCount: 2,
+      candidateEventCount: 1,
       mismatchCategories: ["title_mismatch", "recurrence_mismatch"],
     }],
   });
@@ -63,6 +67,8 @@ test("reconciliation readback rejects free text from diagnostic fields", () => {
     hasTaskId: false,
     hasEventId: false,
     hasSeriesId: false,
+    candidateTaskCount: 0,
+    candidateEventCount: 0,
     mismatchCategories: [],
   });
 });
