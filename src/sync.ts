@@ -5801,8 +5801,11 @@ export class Synchronizer {
     let todoistTimeZone: string;
     try {
       [timeZone, todoistTimeZone] = await Promise.all([calendar.getTimeZone(), todoist.getTimeZone()]);
-    } catch { return decline("provider_timezone_unverified"); }
-    if (timeZone !== todoistTimeZone) return decline("provider_timezone_mismatch");
+    } catch (error) {
+      if (shouldRetryOrQuarantineProviderRead(error)) throw error;
+      return unsupported("provider_timezone_unverified");
+    }
+    if (timeZone !== todoistTimeZone) return unsupported("provider_timezone_mismatch");
 
     let plan;
     try {

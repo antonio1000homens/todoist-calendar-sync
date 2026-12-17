@@ -3535,3 +3535,46 @@ test("mapped recurring task with unavailable Calendar timezone is skipped withou
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"), false);
 });
+
+test("Calendar-owned recurrence edit with mismatched provider zones is nonblocking", async () => {
+  const taskId = "timezone-mismatch-edit-task";
+  const current = instance("timezone-mismatch-edit-current", "2099-01-01", "2099-01-02");
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "timezone-mismatch-edit-master",
+    summary: current.summary, description: "", start: { date: "2099-01-01" }, end: { date: "2099-01-02" },
+    recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId, syncSeriesId: SERIES } } };
+  const link = { ...linkFor(current, taskId), syncedTitle: current.summary, syncedDescription: "",
+    activeInstanceId: current.id, originalStart: current.start.date, activeEffectiveStart: current.start.date };
+  const oldTask = { id: taskId, project_id: profiles[PROFILE].todoistProjectId, content: current.summary,
+    description: "", updated_at: "2026-12-17T20:00:00Z",
+    due: { date: "2099-01-01", string: "every year", is_recurring: true } };
+  link.syncBaseline = providerSyncBaseline(oldTask, current, master);
+  const state = new FakeState(link);
+  state.storeMapping({ ...mappingFromLink(link), projectId: oldTask.project_id,
+    calendarId: profiles[PROFILE].calendarId, syncBaseline: link.syncBaseline });
+  const task = { ...structuredClone(oldTask), updated_at: "2026-12-17T20:01:00Z",
+    due: { ...oldTask.due, string: "every 2 years" } };
+  const tasks = new Map([[taskId, task]]);
+  const clients = fakeClients(state, [current], tasks, undefined, [master]);
+  clients.calendar.getTimeZone = async () => "Europe/London";
+  clients.calendar.upsertEventIfUnchanged = async () => { throw new Error("must not mutate Calendar"); };
+  clients.calendar.createFutureMasterOnce = async () => { throw new Error("must not create Calendar master"); };
+  clients.todoist.getTimeZone = async () => "America/New_York";
+  const mapping = { ...mappingFromLink(link), projectId: oldTask.project_id,
+    calendarId: profiles[PROFILE].calendarId, syncBaseline: link.syncBaseline,
+    activeInstanceId: current.id, originalStart: current.start.date, activeEffectiveStart: current.start.date };
+  const delivery = { id: "timezone-mismatch-edit", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-17T20:02:00Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { update_intent: "item_updated", old_item: oldTask } }) };
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  assert.equal(await sync.applyCalendarOwnedFutureRecurrenceEdit(
+    delivery, task, oldTask, mapping, master, clients.calendar, clients.todoist), true);
+
+  const diagnostic = state.audits.find(entry => entry.action === "todoist_recurrence_unsupported_rule");
+  assert.equal(diagnostic?.detail.reason, "provider_timezone_mismatch", JSON.stringify({ audits: state.audits, mapping }));
+  assert.equal(diagnostic?.detail.nonBlocking, true);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"), false);
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
+});
