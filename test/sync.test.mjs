@@ -260,6 +260,59 @@ test("Todoist incremental sync adopts an unlinked recurring Calendar master with
   assert.equal(fixture.audits.filter(entry => entry.action === "todoist_provider_pair_recovered_by_unique_match").length, 1);
 });
 
+test("Todoist incremental recovery leaves ambiguous unlinked recurring Calendar candidates untouched", async () => {
+  const due = new Date(Date.now() + 40 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+  const task = { id: "ambiguous-weekly-task", project_id: profiles.home.todoistProjectId,
+    content: "Weekly inventory", description: "Count cold storage", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: due, string: "every day", is_recurring: true } };
+  const firstMaster = { id: "ambiguous-series-a", status: "confirmed", summary: task.content,
+    description: task.description, start: { date: "2020-01-01" }, recurrence: ["RRULE:FREQ=DAILY"] };
+  const secondMaster = { ...structuredClone(firstMaster), id: "ambiguous-series-b" };
+  const firstOccurrence = { id: "ambiguous-instance-a", status: "confirmed", recurringEventId: firstMaster.id,
+    summary: task.content, description: task.description, originalStartTime: { date: due }, start: { date: due } };
+  const secondOccurrence = { ...structuredClone(firstOccurrence), id: "ambiguous-instance-b",
+    recurringEventId: secondMaster.id };
+  const fixture = candidateSyncFixture(task, firstMaster);
+  fixture.events.set(secondMaster.id, structuredClone(secondMaster));
+  fixture.events.set(firstOccurrence.id, structuredClone(firstOccurrence));
+  fixture.events.set(secondOccurrence.id, structuredClone(secondOccurrence));
+  fixture.calendar.listInstancesInWindow = async id => id === firstMaster.id
+    ? [structuredClone(firstOccurrence)] : [structuredClone(secondOccurrence)];
+
+  await fixture.sync.process({ id: "refuse-ambiguous-recurring-candidate", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task }) });
+
+  assert.equal(fixture.effects.correlationWrites, 0);
+  assert.equal(fixture.effects.commentWrites, 0);
+  assert.equal(fixture.comments.length, 0);
+  assert.equal(fixture.events.size, 4, "both existing series and their occurrences must remain untouched");
+  assert.equal(fixture.events.get(firstMaster.id).extendedProperties, undefined);
+  assert.equal(fixture.events.get(secondMaster.id).extendedProperties, undefined);
+  assert.ok(fixture.audits.some(entry => entry.action === "todoist_provider_pair_ambiguous"));
+});
+
+test("Todoist recurring discovery fails closed when Calendar inventory is incomplete", async () => {
+  const due = new Date(Date.now() + 40 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+  const task = { id: "incomplete-inventory-task", project_id: profiles.home.todoistProjectId,
+    content: "Weekly inventory", description: "Count cold storage", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: due, string: "every day", is_recurring: true } };
+  const event = { id: "inventory-placeholder", status: "confirmed", summary: task.content,
+    description: task.description, start: { date: due } };
+  const fixture = candidateSyncFixture(task, event);
+  fixture.calendar.listDelta = async () => { throw new Error("Calendar inventory timed out"); };
+
+  await assert.rejects(fixture.sync.process({ id: "reject-incomplete-recurring-inventory", kind: "todoist",
+    profile: "home", mode: "aws", receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task }) }), /Calendar inventory timed out/);
+
+  assert.equal(fixture.effects.correlationWrites, 0);
+  assert.equal(fixture.effects.commentWrites, 0);
+  assert.equal(fixture.comments.length, 0);
+  assert.equal(fixture.events.size, 1, "incomplete search must not create a Calendar counterpart");
+  assert.equal(fixture.events.get(event.id).extendedProperties, undefined);
+});
+
 test("Todoist incremental recovery refuses a candidate linked only by another task's project comment", async () => {
   const task = { id: "current-task", project_id: profiles.home.todoistProjectId, content: "Existing appointment",
     description: "details", due: { date: "2099-01-11" }, updated_at: "2098-12-01T12:00:00Z" };
