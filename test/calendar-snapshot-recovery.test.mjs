@@ -702,7 +702,7 @@ test("snapshot recovery projects a finite historical weekly series without reset
   assert.equal(master.start.date, "2026-10-30");
 });
 
-test("snapshot recovery raises one actionable conflict for a moved active finite occurrence without creating a task", async () => {
+test("snapshot recovery reports a moved active finite occurrence as nonblocking unsupported without creating a task", async () => {
   const master = { id: "moved-finite-master", iCalUID: "moved-finite-series",
     status: "confirmed", summary: "Weekly review", description: "",
     start: { date: "2026-10-30" }, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=8"], etag: '"master-v1"' };
@@ -729,14 +729,19 @@ test("snapshot recovery raises one actionable conflict for a moved active finite
   Date.now = () => Date.parse("2026-11-27T12:00:00Z");
   try {
     const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
-    assert.equal(summary.conflicts, 1);
+    assert.equal(summary.conflicts, 0);
+    assert.equal(summary.skipped, 1);
     assert.equal(summary.imported, 0);
   } finally { Date.now = originalNow; }
   assert.equal(creates, 0);
   assert.equal(tasks.length, 0);
-  const alert = state.audits.find((item) => item.action === "calendar_recurrence_todoist_moved_occurrence_requires_review");
-  assert.equal(alert.detail.eventId, "moved-finite-4");
-  assert.equal(alert.detail.masterEventId, master.id);
+  const diagnostic = state.audits.find((item) => item.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic.detail.eventId, "moved-finite-4");
+  assert.equal(diagnostic.detail.masterEventId, master.id);
+  assert.equal(diagnostic.detail.reason, "active_moved_occurrence_cannot_anchor_finite_todoist_projection");
+  assert.equal(diagnostic.detail.outcome, "source_left_unchanged");
+  assert.equal(diagnostic.detail.nonBlocking, true);
+  assert.equal(diagnostic.detail.todoistProjectionCreated, false);
 });
 
 test("all-day recurrence timezone mismatch fails closed before Todoist or mapping writes", async () => {
