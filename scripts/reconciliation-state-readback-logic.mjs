@@ -1,0 +1,44 @@
+/** Project diagnostic rows to stable categories without provider identifiers. */
+export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
+  const safeReasons = new Set([
+    "competing_recurring_task",
+    "todoist_recurrence_changed_since_verified_baseline",
+    "calendar_recurrence_authority_ambiguous",
+    "todoist_recurrence_changed_before_guarded_repair",
+    "durable_mapping_missing_or_changed",
+  ]);
+  const safeCaseStatuses = new Set([
+    "detector_disabled", "not_applicable", "not_actionable", "policy_off", "observe_only", "not_created",
+    "open", "resolved", "dismissed", "stale", "cancelled", "expired", "case_not_found", "detector_unavailable",
+  ]);
+  const safeMismatchCategories = new Set([
+    "title_mismatch", "description_mismatch", "recurrence_anchor_mismatch", "recurrence_mismatch",
+    "start_mismatch", "canonical_state_mismatch", "task_due_not_recurring", "master_owner_missing",
+    "legacy_task_due_not_recurring", "legacy_master_owner_missing", "legacy_recurrence_mismatch",
+  ]);
+  const records = items.map(item => {
+    const action = typeof item.action === "string"
+      && /^(?:calendar_snapshot|todoist_snapshot_reconcile)_[a-z0-9_]{1,100}$/.test(item.action)
+      ? item.action : "unknown";
+    const reason = typeof item.reason === "string"
+      && (item.reason === action || safeReasons.has(item.reason)) ? item.reason : "unknown";
+    const detail = item.detail && typeof item.detail === "object" ? item.detail : {};
+    const mismatchCategories = Array.isArray(detail.mismatchCategories)
+      ? [...new Set(detail.mismatchCategories.filter(value => typeof value === "string"
+        && safeMismatchCategories.has(value)))].slice(0, 20)
+      : [];
+    return {
+      action,
+      outcome: ["conflict", "blocked", "deferred"].includes(item.outcome) ? item.outcome : "unknown",
+      reason,
+      caseStatus: safeCaseStatuses.has(item.caseStatus) ? item.caseStatus : "unknown",
+      recurrenceOwner: ["calendar", "todoist", "unknown"].includes(item.recurrenceOwner)
+        ? item.recurrenceOwner : "unknown",
+      hasTaskId: typeof item.taskId === "string",
+      hasEventId: typeof item.eventId === "string",
+      hasSeriesId: typeof item.seriesId === "string",
+      mismatchCategories,
+    };
+  });
+  return { status: "readback_completed", count: records.length, records, hasMore };
+}
