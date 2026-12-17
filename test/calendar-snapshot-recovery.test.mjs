@@ -1078,6 +1078,7 @@ test("mapped recurring task without canonical Calendar state reports a safe iden
   const finding = state.audits.find(({ action }) => action === "calendar_snapshot_recurring_identity_conflict");
   assert.equal(finding?.detail?.reason, "mapped_task_lacks_canonical_calendar_state");
   assert.deepEqual(finding?.detail?.candidateTaskIds, [task.id]);
+  assert.deepEqual(finding?.detail?.mismatchCategories, ["title_mismatch"]);
 });
 
 test("ambiguous series recovery keeps the exact native master identity without mutating the second series", async () => {

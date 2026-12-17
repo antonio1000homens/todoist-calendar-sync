@@ -27,7 +27,7 @@ import { hasLegacyRawMetadata, mirroredMetadataMatches, providerRecurrenceChange
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
-import { calendarEventHasElapsed, calendarOwnedMetadataResolution, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
+import { calendarEventHasElapsed, calendarOwnedMetadataResolution, canonicalStateMismatchCategories, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist } from "./todoist-recurrence.js";
 import type { CalendarEvent, Mapping, Profile, ReconciliationContinuation, TodoistTask } from "./types.js";
 
@@ -958,6 +958,7 @@ export async function reconcileUnmappedCalendar(
         await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
           seriesId, masterEventId: master.id, eventId: active.id,
           candidateTaskIds: [...new Set([currentTask.id, ...competing])].sort(),
+          mismatchCategories: canonicalStateMismatchCategories(active, currentTask),
           reason: competing.length ? "mapped_task_has_competing_recurring_candidate"
             : "mapped_task_lacks_canonical_calendar_state",
         });
