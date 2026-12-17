@@ -1226,31 +1226,33 @@ export class SnapshotReconciler {
   /** Retire only the provider correlation after an exact completed task's finite series has no live future occurrence. */
   private async retireExpiredFiniteSeriesMapping(profile: Profile, mapping: Mapping, listedTask: TodoistTask | undefined,
     clients: ClientPair): Promise<boolean | string | undefined> {
-    if (!listedTask || listedTask.is_completed !== true || listedTask.is_deleted
-      || listedTask.due?.is_recurring === true || typeof listedTask.completed_at !== "string"
-      || !mapping.seriesId || !mapping.masterEventId
-      || !mapping.projectCommentId || !mapping.mappingRevision || !mapping.updatedAt
-      || !Number.isFinite(Date.parse(mapping.updatedAt)) || mapping.profile !== profile
+    const defer = (reason: string): string => `finite_series_${reason}`;
+    if (!listedTask) return defer("completed_snapshot_missing");
+    if (listedTask.is_completed !== true || listedTask.is_deleted || typeof listedTask.completed_at !== "string") return undefined;
+    if (!mapping.seriesId || !mapping.masterEventId || !mapping.projectCommentId || !mapping.mappingRevision
+      || !mapping.updatedAt || !Number.isFinite(Date.parse(mapping.updatedAt)) || mapping.profile !== profile
       || mapping.projectId !== profiles[profile].todoistProjectId
       || mapping.calendarId && mapping.calendarId !== profiles[profile].calendarId
-      || mapping.recurrenceOwner === "todoist" || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion
-      || typeof clients.calendar.listEventInstances !== "function"
-      || typeof clients.calendar.getTimeZone !== "function"
+      || mapping.recurrenceOwner === "todoist" || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion)
+      return mapping.eventId === mapping.masterEventId ? defer("mapping_scope_or_authority_unverified") : undefined;
+    if (typeof clients.calendar.listEventInstances !== "function" || typeof clients.calendar.getTimeZone !== "function"
       || typeof clients.calendar.listLinkedEventsByTodoistTaskId !== "function"
-      || typeof clients.calendar.updateSharedEventPropertiesIfUnchanged !== "function") return undefined;
+      || typeof clients.calendar.updateSharedEventPropertiesIfUnchanged !== "function")
+      return undefined;
     const completedAt = listedTask.completed_at;
     if (!Number.isFinite(Date.parse(completedAt)) || Date.now() - Date.parse(completedAt) < COMPLETED_TASK_GRACE_MS) return undefined;
     const projectId = profiles[profile].todoistProjectId;
     const calendarId = profiles[profile].calendarId;
-    const defer = (reason: string): string => `finite_series_${reason}`;
     const state = this.state as unknown as ReconciliationStore;
     const exactMappingEntry = (entry: ReturnType<typeof buildProjectMappingIndex>["parsed"][number]) => {
       const value = entry.payload;
+      const stableSeriesOnly = mapping.eventId === mapping.masterEventId
+        && !value.originalStart && !value.activeInstanceId && !value.activeEffectiveStart;
       return entry.comment.id === mapping.projectCommentId && entry.comment.project_id === projectId
         && !entry.comment.task_id && !entry.comment.is_deleted && value.profile === profile
         && value.projectId === projectId && value.taskId === mapping.taskId && value.eventId === mapping.eventId
         && value.seriesId === mapping.seriesId && value.masterEventId === mapping.masterEventId
-        && (!mapping.originalStart || value.originalStart === mapping.originalStart)
+        && (stableSeriesOnly || !mapping.originalStart || value.originalStart === mapping.originalStart)
         && value.updatedAt === mapping.updatedAt
         && value.mappingRevision === mapping.mappingRevision
         && (!value.calendarId || value.calendarId === calendarId)
@@ -1316,23 +1318,39 @@ export class SnapshotReconciler {
       }
       if (!exactTask || exactTask.id !== mapping.taskId || exactTask.project_id !== projectId
         || exactTask.is_completed !== true || exactTask.is_deleted || exactTask.completed_at !== completedAt
-        || exactTask.due?.is_recurring === true || !master || !mappedEvent || !project
+        || !master || !mappedEvent || !project
         || master.id !== mapping.masterEventId || master.status !== "confirmed" || master.recurringEventId
         || master.iCalUID !== mapping.seriesId || !master.etag
-        || mappedEvent.id !== mapping.eventId || mappedEvent.status !== "confirmed"
-        || mappedEvent.id === master.id || mappedEvent.recurringEventId !== master.id || !mappedEvent.etag
-        || !mappedEvent.originalStartTime
-        || (mapping.originalStart && (mappedEvent.originalStartTime.dateTime || mappedEvent.originalStartTime.date) !== mapping.originalStart)
         || !finiteSeriesHasNoFutureLiveInstances(master, instances, Date.now(), timeZone)
         || !linkedEvents) return undefined;
-      const originalStart = mappedEvent.originalStartTime.dateTime || mappedEvent.originalStartTime.date;
-      if (!originalStart || project.entry.payload.originalStart !== originalStart
-        || project.entry.payload.activeInstanceId && project.entry.payload.activeInstanceId !== mapping.eventId
-        || project.entry.payload.activeEffectiveStart && mappedEvent.start?.dateTime !== project.entry.payload.activeEffectiveStart
-          && mappedEvent.start?.date !== project.entry.payload.activeEffectiveStart) return undefined;
-      const relatedInstances = instances.filter(instance => instance.id === mapping.eventId);
-      if (relatedInstances.length !== 1 || relatedInstances[0].etag !== mappedEvent.etag
-        || (relatedInstances[0].originalStartTime?.dateTime || relatedInstances[0].originalStartTime?.date) !== mapping.originalStart)
+      const stableSeriesOnlyMapping = mapping.eventId === master.id
+        && !project.entry.payload.originalStart && !project.entry.payload.activeInstanceId
+        && !project.entry.payload.activeEffectiveStart;
+      const terminalOccurrences = instances.filter(instance => instance.status === "confirmed"
+        && instance.recurringEventId === master.id && startsMatch(instance, exactTask));
+      const terminalOccurrence = stableSeriesOnlyMapping
+        ? terminalOccurrences.length === 1 ? terminalOccurrences[0] : undefined
+        : mappedEvent;
+      if (mappedEvent.id !== mapping.eventId || mappedEvent.status !== "confirmed" || !mappedEvent.etag
+        || (stableSeriesOnlyMapping
+          ? mappedEvent.id !== master.id
+          : mappedEvent.id === master.id || mappedEvent.recurringEventId !== master.id
+            || !mappedEvent.originalStartTime
+            || (mapping.originalStart && (mappedEvent.originalStartTime.dateTime || mappedEvent.originalStartTime.date) !== mapping.originalStart)))
+        return undefined;
+      const originalStart = terminalOccurrence?.originalStartTime?.dateTime || terminalOccurrence?.originalStartTime?.date;
+      if (!terminalOccurrence || !originalStart || stableSeriesOnlyMapping && !startsMatch(terminalOccurrence, exactTask)
+        || (stableSeriesOnlyMapping
+          ? Boolean(project.entry.payload.originalStart || project.entry.payload.activeInstanceId
+            || project.entry.payload.activeEffectiveStart)
+          : project.entry.payload.originalStart !== originalStart
+            || project.entry.payload.activeInstanceId && project.entry.payload.activeInstanceId !== mapping.eventId
+            || project.entry.payload.activeEffectiveStart && terminalOccurrence.start?.dateTime !== project.entry.payload.activeEffectiveStart
+              && terminalOccurrence.start?.date !== project.entry.payload.activeEffectiveStart))
+        return undefined;
+      const relatedInstances = instances.filter(instance => instance.id === terminalOccurrence.id);
+      if (relatedInstances.length !== 1 || relatedInstances[0].etag !== terminalOccurrence.etag
+        || (relatedInstances[0].originalStartTime?.dateTime || relatedInstances[0].originalStartTime?.date) !== originalStart)
         return undefined;
       for (const event of [master, ...instances]) {
         const shared = event.extendedProperties?.shared || {};
@@ -1342,7 +1360,7 @@ export class SnapshotReconciler {
           || shared.syncCalendarId && shared.syncCalendarId !== calendarId
           || shared.syncMasterEventId && shared.syncMasterEventId !== master.id
           || shared.syncSeriesId && shared.syncSeriesId !== mapping.seriesId
-          || shared.syncEventId && ![master.id, mapping.eventId].includes(shared.syncEventId)
+          || shared.syncEventId && ![master.id, mapping.eventId, terminalOccurrence.id].includes(shared.syncEventId)
           || shared.syncHistoryTaskId || shared.syncHistoryMasterId || shared.syncHistorySuccessorId
           || shared.syncHistoryOnly === "true") return undefined;
         if (shared.syncSource && !["todoist", "calendar"].includes(shared.syncSource)
@@ -1352,6 +1370,7 @@ export class SnapshotReconciler {
           || shared.todoistPhaseBVersion && shared.todoistPhaseBVersion !== "1"
           || shared.syncCalendarNative && !["1", "true"].includes(shared.syncCalendarNative)
           || shared.syncActiveInstanceId && shared.syncActiveInstanceId !== mapping.eventId
+            && shared.syncActiveInstanceId !== terminalOccurrence.id
           || shared.syncOriginalStart && shared.syncOriginalStart !== originalStart
           || shared.syncActiveEffectiveStart && project.entry.payload.activeEffectiveStart
             && shared.syncActiveEffectiveStart !== project.entry.payload.activeEffectiveStart
@@ -1382,7 +1401,7 @@ export class SnapshotReconciler {
         recurrence: event.id === master.id ? event.recurrence || null : null,
         shared: event.extendedProperties?.shared || {},
       }));
-      return { task: exactTask, master, mappedEvent, instances, linkedEvents, project,
+      return { task: exactTask, master, mappedEvent, terminalOccurrence, instances, linkedEvents, project,
         mapping: { ...mapping, recurrenceId: master.id, originalStart,
           ...(project.entry.payload.activeInstanceId ? { activeInstanceId: project.entry.payload.activeInstanceId } : {}),
           ...(project.entry.payload.activeEffectiveStart ? { activeEffectiveStart: project.entry.payload.activeEffectiveStart } : {}),
@@ -1443,8 +1462,10 @@ export class SnapshotReconciler {
             || key === "syncCalendarId" && value !== calendarId
             || key === "syncMasterEventId" && value !== mapping.masterEventId
             || key === "syncSeriesId" && value !== mapping.seriesId
-            || key === "syncEventId" && ![mapping.eventId, mapping.masterEventId].includes(value)
+            || key === "syncEventId" && ![mapping.eventId, mapping.masterEventId,
+              beforeCommit.terminalOccurrence.id].includes(value)
             || key === "syncActiveInstanceId" && value !== mapping.eventId
+              && value !== beforeCommit.terminalOccurrence.id
             || key === "syncOriginalStart" && value !== mapping.originalStart
             || key === "syncSource" && !["todoist", "calendar"].includes(value)
             || key === "syncRecurrenceOwner" && !["todoist", "calendar"].includes(value)
@@ -2607,7 +2628,7 @@ export class SnapshotReconciler {
     if (completedOutcome) return completedOutcome;
     const completedSeriesOutcome = await this.retireCompletedSeriesCandidate(profile, mapping, clients);
     if (completedSeriesOutcome) return completedSeriesOutcome;
-    if (listedTask?.is_completed === true && mapping.seriesId && mapping.masterEventId && mapping.originalStart) {
+    if (listedTask?.is_completed === true && mapping.seriesId && mapping.masterEventId) {
       const finiteSeriesRetirement = await this.retireExpiredFiniteSeriesMapping(profile, mapping, listedTask, clients);
       if (finiteSeriesRetirement === true) return "completed_retired";
       if (typeof finiteSeriesRetirement === "string") {

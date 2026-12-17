@@ -25,6 +25,7 @@ import { protectUnmappedCompletedHistory } from "./completed-history-policy.js";
 import { hasLegacyRawMetadata, mirroredMetadataBaseline, mirroredMetadataHash, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline, sameTodoistOccurrenceCadence, todoistMatchesCalendarCadence } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
+import { finiteSeriesHasNoFutureLiveInstances } from "./terminal-series-retirement.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFingerprint } from "./cancelled-mapping-recovery-policy.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { admitNewTodoistPhaseBNative, verifyInitialPhaseBCalendarWrite } from "./todoist-phase-b-native-admission.js";
@@ -5036,6 +5037,27 @@ export class Synchronizer {
         return "blocked";
       }
       if (task.is_deleted || task.is_completed || task.completed_at) {
+        const terminalTask = task;
+        if (terminalTask && !terminalTask.is_deleted && (terminalTask.is_completed || terminalTask.completed_at)
+          && existing?.taskId === terminalTask.id && existing.masterEventId === master.id
+          && existing.profile === delivery.profile
+          && existing.projectId === profiles[delivery.profile].todoistProjectId
+          && (!existing.calendarId || existing.calendarId === profiles[delivery.profile].calendarId)
+          && typeof calendar.listInstances === "function") {
+          const terminalInstances = await calendar.listInstances(master.id);
+          const terminalTimeZone = calendarTimeZone || await this.verifiedCalendarRecurrenceTimeZone(
+            delivery.profile, calendar, todoist, master, { seriesId, masterEventId: master.id, taskId: terminalTask.id });
+          const dueOccurrences = terminalInstances.filter(item => item.status === "confirmed"
+            && item.recurringEventId === master.id && startsMatch(item, terminalTask));
+          if (terminalTimeZone && dueOccurrences.length === 1
+            && finiteSeriesHasNoFutureLiveInstances(master, terminalInstances, Date.now(), terminalTimeZone)) {
+            await this.state.audit(delivery.profile, "calendar_recurrence_terminal_completed_series_retained", {
+              seriesId, masterEventId: master.id, taskId: terminalTask.id,
+              reason: "exact_completed_due_occurrence_and_finite_series_have_no_future_instance",
+            });
+            return "excluded";
+          }
+        }
         await this.state.audit(delivery.profile, "calendar_recurrence_mapped_task_terminal", {
           seriesId, masterEventId: master.id, taskId: task.id,
           completed: Boolean(task.is_completed || task.completed_at), deleted: Boolean(task.is_deleted),

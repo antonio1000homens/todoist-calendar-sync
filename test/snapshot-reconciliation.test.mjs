@@ -503,6 +503,73 @@ test("a fresh exact completed standalone pair retires its mapping after seven fu
   assert.deepEqual(clients.metrics.todoistDeletes, []);
 });
 
+test("a stable series-only mapping for a completed last occurrence retires after seven days", async () => {
+  const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
+  const taskId = "terminal-recurring-task";
+  const masterId = "terminal-recurring-master";
+  const seriesId = "terminal-recurring-series";
+  const mappingValue = { profile: "home", projectId: HOME, calendarId: profiles.home.calendarId,
+    taskId, eventId: masterId, masterEventId: masterId, seriesId,
+    projectCommentId: "terminal-series-comment", mappingRevision: 4,
+    updatedAt: "2026-12-01T00:00:00.000Z" };
+  const taskValue = task({ id: taskId, is_completed: true, is_deleted: false, completed_at: completedAt,
+    due: { date: "2020-01-03", string: "every day", is_recurring: true } });
+  const master = { id: masterId, iCalUID: seriesId, etag: "terminal-master-etag", status: "confirmed",
+    start: { date: "2020-01-01" }, end: { date: "2020-01-02" }, recurrence: ["RRULE:FREQ=DAILY;COUNT=3"],
+    extendedProperties: { shared: { taskId, syncTaskId: taskId, syncProfile: "home",
+      syncCalendarId: profiles.home.calendarId, syncEventId: masterId,
+      syncMasterEventId: masterId, syncSeriesId: seriesId, syncSchemaVersion: "2" } } };
+  const instances = ["2020-01-01", "2020-01-02", "2020-01-03"].map((date, index) => ({
+    id: `${masterId}_${date.replaceAll("-", "")}`, etag: `terminal-occurrence-${index}`,
+    status: "confirmed", recurringEventId: masterId, originalStartTime: { date },
+    start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86400000).toISOString().slice(0, 10) },
+  }));
+  const comment = { id: mappingValue.projectCommentId, project_id: HOME,
+    content: serializeMappingComment(mappingValue, HOME) };
+  const state = new FakeState(mappingValue);
+  state.mutationAllowed = async () => true;
+  state.beginMappingRetirement = async () => "terminal-series-lease";
+  state.endMappingRetirement = async (_taskId, token) => assert.equal(token, "terminal-series-lease");
+  const calendarEvents = new Map([[masterId, structuredClone(master)]]);
+  const clients = fakeClients({ listedTasks: [taskValue], taskById: new Map([[taskId, structuredClone(taskValue)]]),
+    calendarEvents, projectComment: comment });
+  const factory = clients.factory;
+  clients.factory = async profile => {
+    const pair = await factory(profile);
+    pair.calendar.getTimeZone = async () => "Europe/London";
+    pair.calendar.listEventInstances = async id => {
+      assert.equal(id, masterId);
+      return structuredClone(instances);
+    };
+    pair.calendar.listLinkedEventsByTodoistTaskId = async id => id === taskId
+      ? [...calendarEvents.values()].filter(item => item.extendedProperties?.shared?.taskId === id)
+        .map(item => structuredClone(item)) : [];
+    pair.calendar.updateSharedEventPropertiesIfUnchanged = async (id, etag, changes) => {
+      const current = calendarEvents.get(id);
+      assert.equal(current.etag, etag);
+      const shared = { ...(current.extendedProperties?.shared || {}) };
+      for (const [key, value] of Object.entries(changes)) {
+        if (value === null) delete shared[key]; else shared[key] = value;
+      }
+      const updated = { ...current, etag: `${etag}-cleared`, extendedProperties: { ...current.extendedProperties, shared } };
+      calendarEvents.set(id, updated);
+      return structuredClone(updated);
+    };
+    return pair;
+  };
+
+  const result = await makeReconciler({ state, store: new FakeStore(mappingValue), clients }).reconcile("home");
+
+  assert.equal(result.counts.completed_retired, 1, JSON.stringify({ counts: result.counts, audits: state.audits }));
+  assert.deepEqual(clients.metrics.commentDeletes, [mappingValue.projectCommentId]);
+  assert.deepEqual(clients.metrics.calendarDeletes, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
+  assert.equal(calendarEvents.get(masterId).recurrence[0], "RRULE:FREQ=DAILY;COUNT=3");
+  assert.equal(calendarEvents.get(masterId).extendedProperties.shared.taskId, undefined);
+  assert.equal(state.occurrenceRetirement.mapping.eventId, masterId);
+  assert.equal(state.occurrenceRetirement.mapping.originalStart, "2020-01-03");
+});
+
 test("retirement reservation loss prevents project-comment deletion", async () => {
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1", mappingRevision: 3 };
