@@ -39,6 +39,8 @@ export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
     "durable_mapping_missing_or_changed",
     "shared_task_id_ambiguous_candidate_match",
     "shared_task_id_disagrees_with_candidate",
+    "mapped_task_has_competing_recurring_candidate",
+    "mapped_task_lacks_canonical_calendar_state",
   ]);
   const safeCaseStatuses = new Set([
     "detector_disabled", "not_applicable", "not_actionable", "policy_off", "observe_only", "not_created",

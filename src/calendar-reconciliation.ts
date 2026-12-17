@@ -958,6 +958,8 @@ export async function reconcileUnmappedCalendar(
         await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
           seriesId, masterEventId: master.id, eventId: active.id,
           candidateTaskIds: [...new Set([currentTask.id, ...competing])].sort(),
+          reason: competing.length ? "mapped_task_has_competing_recurring_candidate"
+            : "mapped_task_lacks_canonical_calendar_state",
         });
         return;
       }
