@@ -34,6 +34,29 @@ import type { CalendarEvent, Mapping, Profile, ReconciliationContinuation, Todoi
 const MAX_PROVIDER_MUTATIONS = 10;
 const DEFAULT_CALENDAR_RECOVERY_CANDIDATE_LIMIT = 20;
 
+function calendarOnlyCanonicalEdit(
+  categories: string[], baseline: Mapping["syncBaseline"], observed: ReturnType<typeof providerSyncBaseline>,
+): boolean {
+  if (!categories.length || !baseline || baseline.version !== 2) return false;
+  const calendarChanged = (calendarKey: keyof typeof observed.calendar, todoistKey: keyof typeof observed.todoist) =>
+    observed.calendar[calendarKey] !== baseline.calendar[calendarKey]
+      && observed.todoist[todoistKey] === baseline.todoist[todoistKey];
+  return categories.every(category => {
+    if (category === "title_mismatch") return calendarChanged("summary", "content");
+    if (category === "description_mismatch") return calendarChanged("description", "description");
+    if (category === "start_mismatch" || category === "recurrence_anchor_mismatch") {
+      return calendarChanged("start", "due");
+    }
+    if (category === "recurrence_mismatch") return calendarChanged("recurrence", "recurrence");
+    return false;
+  });
+}
+
+function sameBaselineEvidence(left: ReturnType<typeof providerSyncBaseline>, right: ReturnType<typeof providerSyncBaseline>): boolean {
+  return JSON.stringify({ todoist: left.todoist, calendar: left.calendar })
+    === JSON.stringify({ todoist: right.todoist, calendar: right.calendar });
+}
+
 function boundedRecurrenceWindow(anchor: string | undefined, nowMs: number): { start: string; end: string } | undefined {
   const anchorMs = anchor ? Date.parse(anchor) : Number.NaN;
   const pivot = Number.isFinite(anchorMs) ? anchorMs : nowMs;
@@ -953,19 +976,42 @@ export async function reconcileUnmappedCalendar(
       }
       const competing = recurringTaskIdentityCandidates(active, await pair.todoist.listTasks())
         .filter((id) => id !== currentTask.id);
-      if (!hasCanonicalState(active, currentTask) || competing.length) {
+      const mismatchCategories = canonicalStateMismatchCategories(active, currentTask);
+      const observed = providerSyncBaseline(currentTask, active, master);
+      const calendarEditProven = calendarOnlyCanonicalEdit(
+        mismatchCategories, existingMapping.syncBaseline, observed,
+      );
+      if (competing.length || mismatchCategories.length && !calendarEditProven) {
         summary.conflicts += 1;
         await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
           seriesId, masterEventId: master.id, eventId: active.id,
           candidateTaskIds: [...new Set([currentTask.id, ...competing])].sort(),
-          mismatchCategories: canonicalStateMismatchCategories(active, currentTask),
+          mismatchCategories,
           reason: competing.length ? "mapped_task_has_competing_recurring_candidate"
             : "mapped_task_lacks_canonical_calendar_state",
         });
         return;
       }
       if (await controlsBlockRecovery([master.id, active.id], currentTask.id)) return;
-      if (!await canMutate(master.id)) return;
+      if (!await canMutate(master.id, currentTask.id)) return;
+      if (calendarEditProven) {
+        const [liveTask, liveMaster, liveActive] = await Promise.all([
+          pair.todoist.getTask(currentTask.id), pair.calendar.getEvent(master.id), pair.calendar.getEvent(active.id),
+        ]);
+        if (liveTask.updated_at !== currentTask.updated_at
+          || liveMaster.id !== master.id || liveMaster.etag !== master.etag
+          || liveActive.id !== active.id || liveActive.etag !== active.etag
+          || liveActive.recurringEventId !== master.id
+          || !sameBaselineEvidence(observed, providerSyncBaseline(liveTask, liveActive, liveMaster))) {
+          summary.conflicts += 1;
+          await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
+            seriesId, masterEventId: master.id, eventId: active.id,
+            candidateTaskIds: [currentTask.id], mismatchCategories,
+            reason: "provider_edit_changed_before_calendar_owned_repair",
+          });
+          return;
+        }
+      }
       const migrated = await pair.todoist.upsertTask(calendarOwnedRecurringTaskPayload(active, recurrence, seriesTimeZone), currentTask.id);
       await state.recordMutation(profile);
       if (!calendarOwnedRecurringTaskReadback(migrated, active, recurrence, seriesTimeZone).matches) {
@@ -983,12 +1029,15 @@ export async function reconcileUnmappedCalendar(
         ...existingMapping, eventId: master.id, seriesId, masterEventId: master.id,
         syncedTitle: normalizedText(active.summary),
         syncedDescription: normalizedDescription(active.description),
+        syncBaseline: providerSyncBaseline(migrated, active, master),
         updatedAt: new Date().toISOString(),
       };
       await mappingSync.persistProviderMapping(migratedMapping, pair.todoist);
       summary.rebound += 1;
-      await state.audit(profile, "calendar_snapshot_migrated_native_recurring_task", {
+      await state.audit(profile, calendarEditProven
+        ? "calendar_snapshot_mapped_calendar_edit_converged" : "calendar_snapshot_migrated_native_recurring_task", {
         seriesId, masterEventId: master.id, eventId: active.id, taskId: currentTask.id,
+        ...(calendarEditProven ? { mismatchCategories } : {}),
       });
       return;
     }
