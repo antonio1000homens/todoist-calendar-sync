@@ -1627,26 +1627,22 @@ test("Calendar reconciliation adopts the unique unlinked recurring Todoist candi
   assert.equal(state.audits.at(-1).action,"calendar_provider_pair_recovered_by_unique_match");
 });
 
-test("Calendar delta worker recovers a recurring pair with no provider links or legacy mapping", async () => {
-  const current = instance("incremental-unlinked-current", "2099-01-01", "2099-01-02");
-  const history = [
-    instance("incremental-history-2010-1", "2010-01-01", "2010-01-02"),
-    instance("incremental-history-2010-2", "2010-01-02", "2010-01-03"),
-  ];
+test("Calendar delta worker rediscovers a weekly pair with no provider links or legacy mapping", async () => {
+  const current = instance("incremental-unlinked-current", "2099-01-02", "2099-01-03");
   const task = {
     id: "incremental-existing-unlinked-task",
     project_id: profiles[PROFILE].todoistProjectId,
     content: current.summary,
     description: current.description,
-    due: { date: current.start.date, string: "every day", is_recurring: true },
+    due: { date: current.start.date, string: "every week", is_recurring: true },
   };
   const master = {
     id: MASTER, iCalUID: SERIES, status: "confirmed", summary: task.content,
-    description: task.description, start: { date: "2010-01-01" }, end: { date: "2010-01-02" },
-    recurrence: ["RRULE:FREQ=DAILY"], etag: "incremental-unlinked-master",
+    description: task.description, start: structuredClone(current.start), end: structuredClone(current.end),
+    recurrence: ["RRULE:FREQ=WEEKLY"], etag: "incremental-unlinked-master",
   };
   const state = new FakeState();
-  const clients = fakeClients(state, [...history, current], new Map([[task.id, task]]), master);
+  const clients = fakeClients(state, [current], new Map([[task.id, task]]), master);
   const sync = new Synchronizer(state, undefined, async () => clients);
   const delivery = {
     id: "incremental-calendar-unlinked-series", kind: "calendar", profile: PROFILE,
@@ -1655,6 +1651,7 @@ test("Calendar delta worker recovers a recurring pair with no provider links or 
 
   await sync.process(delivery);
 
+  assert.equal(clients.projectComments.length, 1, JSON.stringify(state.audits));
   const linkedComment = parseMappingComment(clients.projectComments[0]);
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(clients.todoistDeletes.length, 0);

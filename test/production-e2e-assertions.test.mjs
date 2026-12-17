@@ -28,6 +28,25 @@ test("reconciliation failures use safe stable codes rather than raw error messag
   assert.equal(reconciliationFailureCode(new Error("arbitrary error with identifiers")), undefined);
 });
 
+test("unlinked recurring discovery exposes only its fixed allowlisted boolean checks", () => {
+  const checks = [
+    "master_recurring=true", "master_task_link=false", "master_sync_task_link=false",
+    "task_identity_preserved=true", "task_project_preserved=true", "task_title_matches_master=true",
+    "task_description_matches_master=true", "task_due_recurring=true", "task_due_preserved=true",
+    "mapping_task_identity=true", "mapping_master_identity=true", "mapping_series_identity=true",
+    "legacy_mapping_absent=true",
+  ];
+  const failure = new Error(`calendar_unlinked_series_discovery_failed:${checks.join(",")}`);
+  assert.equal(reconciliationFailureCode(failure),
+    `calendar_unlinked_series_discovery_failed:${checks.join(",")}`);
+  assert.equal(reconciliationFailureCode(new Error(
+    `calendar_unlinked_series_discovery_failed:${checks.slice(0, -1).join(",")},legacy_mapping_absent=task-123`,
+  )), undefined);
+  assert.equal(reconciliationFailureCode(new Error(
+    `calendar_unlinked_series_discovery_failed:${checks.join(",")},provider_id=secret`,
+  )), undefined);
+});
+
 test("unadmitted reconciliation requests recover immediately, while active runs observe the lease", () => {
   const now = Date.parse("2026-12-14T14:00:00Z");
   assert.equal(reconciliationCanBeRecovered(undefined, now), true);
