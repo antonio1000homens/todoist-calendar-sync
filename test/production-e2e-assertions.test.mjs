@@ -20,6 +20,8 @@ test("reconciliation failures use safe stable codes rather than raw error messag
     "reconciliation_queue_admission_failed");
   assert.equal(reconciliationFailureCode(new Error("Provider edit reconciliation was not independently queued")),
     "reconciliation_not_independently_queued");
+  assert.equal(reconciliationFailureCode(new Error("Provider edit reconciliation needs review")),
+    "reconciliation_terminal_needs_review");
   assert.equal(reconciliationFailureCode(Object.assign(new Error("sensitive provider payload"), {
     name: "AccessDeniedException", $metadata: { httpStatusCode: 403 },
   })), "provider_http_status_403");

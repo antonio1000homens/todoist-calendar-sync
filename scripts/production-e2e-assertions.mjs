@@ -77,6 +77,7 @@ export function reconciliationFailureCode(error) {
   const codes = new Map([
     ["Provider edit reconciliation queue admission failed", "queue_admission_failed"],
     ["Provider edit reconciliation was not independently queued", "not_independently_queued"],
+    ["Provider edit reconciliation needs review", "terminal_needs_review"],
     ["Provider edit reconciliation queue admission returned no result", "queue_admission_unknown"],
     ["Reconciliation was not queued", "not_queued"],
     ["Reconciliation queue admission failed", "queue_admission_failed"],
