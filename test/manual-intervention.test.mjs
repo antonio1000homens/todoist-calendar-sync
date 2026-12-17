@@ -678,138 +678,31 @@ test('unmapped conflicts no longer expose a manual retry action', async () => {
   assert.equal(notifier.updated.length, 0, 'the originating incident card stays open during reconciliation');
 });
 
-test('recurring Calendar identity ambiguity opens a review case without repair action', async () => {
+test('recurrence identity and readback diagnostics never open manual decisions', async () => {
   process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
   const decisions = new FakeDecisionStore();
   const notifier = new FakeNotifier();
-  const service = new ManualInterventionService(
-    decisions, notifier,
-    async () => ({
-      todoist: {
-        async getTask(id) {
-          return { id, content: 'Renewal task', due: { date: '2027-06-11', is_recurring: true } };
-        },
-      },
-      calendar: {
-        async getEvent(id) {
-          return {
-            id,
-            status: 'confirmed',
-            summary: 'Renewal series',
-            start: { date: '2027-06-11' },
-            recurrence: ['RRULE:FREQ=YEARLY'],
-          };
-        },
-      },
-    }),
-    new FakePolicyStore(),
-  );
-  const result = await service.observeAudit(
-    { ...todoistDeleteDelivery(), kind: 'reconcile', id: 'reconcile-calendar-only' },
-    'antonio',
+  const service = new ManualInterventionService(decisions, notifier, async () => {
+    throw new Error('recurrence diagnostics must not enrich or repair provider state');
+  }, new FakePolicyStore());
+  const actions = [
+    'calendar_snapshot_recurring_identity_conflict',
+    'calendar_recurrence_rule_edit_identity_unverified',
+    'calendar_recurrence_rule_edit_readback_mismatch',
+    'calendar_recurrence_todoist_readback_mismatch',
     'calendar_provider_pair_ambiguous',
-    { eventId: 'series-event', seriesId: 'series-1', candidateTaskIds: ['task-a', 'task-b'] },
-  );
-
-  assert.equal(result.caseStatus, 'open');
-  assert.equal(notifier.posted.length, 1);
-  assert.deepEqual(notifier.posted[0].permittedActions.map(action => action.id), ['repair_from_calendar', 'leave_unchanged']);
-  assert.equal(notifier.posted[0].context.repairEligible, false);
-});
-
-for (const mappingShape of ['master', 'occurrence', 'concurrent-edit']) {
-  test(`repair_from_calendar verifies ${mappingShape} without stale rollback`, async () => {
-    process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
-    const profile = 'antonio';
-    const projectId = profiles[profile].todoistProjectId;
-    const calendarId = profiles[profile].calendarId;
-    const task = { id: 'manual-honda', content: 'Honda MOT Bike Expiry', description: 'keep this',
-      project_id: projectId, updated_at: 'todoist-v1', labels: ['vehicle'],
-      due: { date: '2026-11-26', string: 'every year', is_recurring: true } };
-    const master = { id: 'manual-honda-master', iCalUID: 'manual-honda-series', status: 'confirmed',
-      etag: 'calendar-v1', summary: 'Honda MOT Bike Expiry renamed', description: 'keep this',
-      start: { date: '2027-06-06' }, end: { date: '2027-06-07' },
-      recurrence: ['RRULE:FREQ=YEARLY'], extendedProperties: { shared: {
-        taskId: task.id, syncTaskId: task.id, syncProfile: profile, syncCalendarId: calendarId,
-        syncMasterEventId: 'manual-honda-master',
-      } } };
-    const active = { id: 'manual-honda-master_20270606', status: 'confirmed',
-      summary: master.summary, description: master.description, recurringEventId: master.id,
-      originalStartTime: { date: '2027-06-06' }, start: { date: '2027-06-06' }, end: { date: '2027-06-07' } };
-    const nextActive = { ...active, id: 'manual-honda-master_20280606',
-      originalStartTime: { date: '2028-06-06' }, start: { date: '2028-06-06' }, end: { date: '2028-06-07' } };
-    const mapping = { profile, projectId, calendarId, taskId: task.id,
-      eventId: mappingShape === 'master' ? master.id : active.id, seriesId: master.iCalUID,
-      masterEventId: master.id, activeInstanceId: active.id, originalStart: '2027-06-06',
-      activeEffectiveStart: '2027-06-06', mappingRevision: 1,
-      syncedTitle: task.content, syncedDescription: task.description, updatedAt: '2026-11-27T10:00:00.000Z' };
-    const comment = { id: 'manual-honda-map', project_id: projectId,
-      content: serializeMappingComment(mapping, projectId) };
-    const tasks = new Map([[task.id, structuredClone(task)]]);
-    const comments = [comment];
-    let repairWrites = 0;
-    const clients = {
-      todoist: {
-        async listProjectComments() { return comments; },
-        async getTask(id) { return structuredClone(tasks.get(id)); },
-        async getTimeZone() { return 'Europe/London'; },
-        async upsertTask(payload, id) {
-          repairWrites++;
-          const next = { ...tasks.get(id), ...payload, id, project_id: projectId, labels: ['vehicle'], updated_at: 'todoist-v2' };
-          tasks.set(id, mappingShape === 'concurrent-edit' ? { ...next, content: 'Concurrent user edit', updated_at: 'todoist-v3' } : next);
-          return structuredClone(next);
-        },
-        async upsertProjectComment(_projectId, content, id) {
-          comment.id = id || comment.id;
-          comment.content = content;
-          return comment;
-        },
-        async updateComment(id, content) { comment.content = content; return comment; },
-      },
-      calendar: {
-        async getEvent(id) { return structuredClone(id === master.id ? master : active); },
-        async getTimeZone() { return 'Europe/London'; },
-        async listInstancesInWindow() { return [structuredClone(active), structuredClone(nextActive)]; },
-        async listExplicitSeriesExceptions() { return []; },
-      },
-    };
-    const decision = decisionFor('calendar_recurrence_conflict', {
-      decisionId: `antonio-calendar-repair-${mappingShape}`, taskId: task.id,
-      eventId: master.id, masterEventId: master.id, activeInstanceId: active.id,
-      seriesId: master.iCalUID, context: { repairEligible: true },
+    'calendar_owned_metadata_conflict',
+  ];
+  for (const action of actions) {
+    const result = await service.observeAudit(todoistDeleteDelivery(), 'antonio', action, {
+      taskId: 'task-recurring', eventId: 'calendar-master', masterEventId: 'calendar-master',
+      seriesId: 'series', candidateTaskIds: ['task-recurring', 'other-task'],
     });
-    const decisions = new FakeDecisionStore();
-    decisions.decisions.set(decision.decisionId, decision);
-    const notifier = new FakeNotifier();
-    const service = new ManualInterventionService(decisions, notifier, async () => clients, new FakePolicyStore());
-    const state = { async syncBlocked() { return false; }, async mutationAllowed() { return true; }, async audit() {}, async recordMutation() {},
-      async getMappingByTask(profileId, taskId) { return profileId === profile && taskId === task.id ? mapping : undefined; },
-      async putMapping(next) { Object.assign(mapping, next); } };
-
-    await service.processManualDelivery({ id: `manual-repair-${mappingShape}`, kind: 'manual', profile,
-      mode: 'aws', receivedAt: '2026-11-27T10:01:00.000Z', headers: {}, body: '',
-      manual: { decisionId: decision.decisionId, action: 'repair_from_calendar', slackUserId: 'U123' } }, state);
-
-
-    const repaired = tasks.get(task.id);
-    assert.equal(repairWrites, 1);
-    if (mappingShape === 'concurrent-edit') {
-      assert.equal(repaired.content, 'Concurrent user edit');
-      assert.equal(decisions.decisions.get(decision.decisionId).status, 'stale');
-      assert.equal(mapping.mappingRevision, 1);
-      assert.match(notifier.updated.at(-1).text, /repair write was attempted/);
-      return;
-    }
-    assert.equal(repaired.content, master.summary);
-    assert.deepEqual(repaired.due, { date: '2027-06-06', string: 'every year starting 6 Jun 2027', lang: 'en', is_recurring: true });
-    assert.equal(repaired.description, task.description);
-    assert.deepEqual(repaired.labels, ['vehicle']);
-    const committedMapping = JSON.parse(comment.content.split('\n').slice(1).join('\n'));
-    assert.equal(committedMapping.mappingRevision, 2);
-    assert.equal(committedMapping.syncBaseline.version, 2);
-    assert.equal(decisions.decisions.get(decision.decisionId).status, 'resolved');
-  });
-}
+    assert.equal(result.caseStatus, 'not_actionable', action);
+  }
+  assert.equal(decisions.decisions.size, 0);
+  assert.equal(notifier.posted.length, 0);
+});
 
 test('unsupported recurrence diagnostics never open an intervention decision', async () => {
   process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
@@ -954,7 +847,7 @@ test('manual provider writes recheck a barrier established after initial decisio
 
 
 test("pending Slack alerts offer a separate non-policy Dismiss alert button", () => {
-  for (const type of ["calendar_recurrence_conflict", "operational_dlq", "operational_reconciliation_stuck"]) {
+  for (const type of ["operational_dlq", "operational_reconciliation_stuck"]) {
     const decision = decisionFor(type);
     const blocks = decisionBlocks(decision);
     assert.doesNotMatch(JSON.stringify(blocks), /gcp_sync_decision_open_review|calendar-sync\.alf-broadcast\.co\.uk\/review/);
