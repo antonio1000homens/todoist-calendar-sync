@@ -65,16 +65,18 @@ async function readAuditDiagnostics(profileOnly = false) {
           if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
           nextToken = result.nextToken;
         }
-        return { source: group.source, status: "readback_completed", events,
+        return { source: group.source, status: "readback_completed", eventCount: events.length, events,
           truncated: Boolean(nextToken) };
       } catch {
-        return { source: group.source, status: "read_unavailable", events: [], truncated: false };
+        return { source: group.source, status: "read_unavailable", eventCount: 0, events: [], truncated: false };
       }
     }));
     const events = results.flatMap(result => summarizeAuditLogEvents(result.events, profile, taskId, masterEventId, profileOnly)
       .map(event => ({ ...event, source: result.source })));
     return { status: "readback_completed", events,
-      sources: Object.fromEntries(results.map(result => [result.source, result.status])),
+      sources: Object.fromEntries(results.map(result => [result.source, {
+        status: result.status, eventCount: result.eventCount,
+      }])),
       truncated: results.some(result => result.truncated) };
   } catch {
     return { status: "read_unavailable", events: [] };
