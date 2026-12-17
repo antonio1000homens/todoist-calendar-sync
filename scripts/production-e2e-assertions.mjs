@@ -34,6 +34,21 @@ export function calendarResourceAbsent(event) {
   return !event || event.status === "cancelled";
 }
 
+/** Acceptance predicate for deleting the mapped current recurring occurrence.
+ * The task must advance without fabricating completion or changing its series. */
+export function currentOccurrenceDeletionConverged({ task, master, mapping, deletedOccurrence, tasks,
+  taskId, projectId, masterEventId, expectedDue, expectedRecurrence, fixtureTitle }) {
+  const shared = master?.extendedProperties?.shared || {};
+  return Boolean(task?.id === taskId && task.project_id === projectId && task.due?.is_recurring
+    && !task.is_completed && !task.completed_at
+    && sameProviderInstant(task.due?.datetime || task.due?.date, expectedDue)
+    && master?.id === masterEventId && JSON.stringify(master.recurrence) === JSON.stringify(expectedRecurrence)
+    && shared.taskId === taskId && shared.syncTaskId === taskId
+    && mapping?.taskId === taskId && mapping.masterEventId === masterEventId && mapping.seriesId === taskId
+    && calendarResourceAbsent(deletedOccurrence)
+    && Array.isArray(tasks) && tasks.filter(item => !item.is_deleted && item.content === fixtureTitle).length === 1);
+}
+
 /** Recover a disposable recurring master for cleanup from a bounded occurrence
  * window when provider correlation was never written. Require the unique token
  * title and description on both the expanded occurrence and its live master. */
