@@ -33,10 +33,30 @@ export function workerLogFilterPatterns(profile) {
 export function sanitizeWorkerError(error) {
   if (!error || typeof error !== "object") return {};
   const cause = error.cause && typeof error.cause === "object" ? error.cause : {};
-  const safeCauseMessages = new Set([
-    "Todoist cancellation successor update did not verify",
-    "Todoist did not retain the verified Calendar exception successor due",
+  const safeCauseMessages = new Map([
+    ["Todoist cancellation successor update did not verify", "todoist_cancellation_successor_update_did_not_verify"],
+    ["Todoist did not retain the verified Calendar exception successor due", "todoist_calendar_exception_successor_due_not_retained"],
+    ["Calendar master changed before recurring metadata reconciliation", "calendar_master_changed_before_metadata_reconciliation"],
+    ["Recurring metadata changed before its provider baseline was verified", "recurring_metadata_baseline_verification_failed"],
+    ["Exact Todoist series correlation repair is not safely writable", "exact_todoist_series_correlation_not_safely_writable"],
+    ["Exact Todoist series correlation repair did not verify", "exact_todoist_series_correlation_verification_failed"],
   ]);
+  const safeCausePrefixes = [
+    ["Calendar occurrence reschedule needs retry for task ", "calendar_occurrence_reschedule_needs_retry"],
+    ["Todoist recurrence readback needs retry for ", "todoist_recurrence_readback_needs_retry"],
+    ["Calendar master readback is temporarily missing for Todoist task ", "calendar_master_readback_temporarily_missing"],
+    ["Calendar has not exposed the active instance for Todoist task ", "calendar_active_instance_not_exposed"],
+    ["Calendar and Todoist mapping readback needs retry for task ", "provider_mapping_readback_needs_retry"],
+    ["Calendar-owned future recurrence edit needs retry for task ", "calendar_owned_future_recurrence_edit_needs_retry"],
+    ["Calendar master creation needs retry for Todoist task ", "calendar_master_creation_needs_retry"],
+    ["Calendar native write needs retry for Todoist task ", "calendar_native_write_needs_retry"],
+    ["Calendar creation needs retry for Todoist task ", "calendar_creation_needs_retry"],
+    ["Calendar update needs retry for Todoist task ", "calendar_update_needs_retry"],
+    ["Calendar mutation state recording needs retry for Todoist task ", "calendar_mutation_state_recording_needs_retry"],
+  ];
+  const causeReason = safeCauseMessages.get(cause.message)
+    || safeCausePrefixes.find(([prefix]) => typeof cause.message === "string" && cause.message.startsWith(prefix))?.[1]
+    || null;
   return {
     errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name)
       ? error.name : null,
@@ -57,7 +77,7 @@ export function sanitizeWorkerError(error) {
       ? cause.code : null,
     causeStatus: Number.isInteger(cause.status) && cause.status >= 400 && cause.status < 600
       ? cause.status : null,
-    causeReason: safeCauseMessages.has(cause.message) ? cause.message : null,
+    causeReason,
   };
 }
 
