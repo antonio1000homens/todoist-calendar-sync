@@ -22,6 +22,7 @@ import {
   todoistRecurrenceToRrule,
 } from "./todoist-recurrence.js";
 import { protectUnmappedCompletedHistory } from "./completed-history-policy.js";
+import { deleteMappedCalendarOccurrence } from "./calendar-occurrence-deletion.js";
 import { hasLegacyRawMetadata, mirroredMetadataBaseline, mirroredMetadataHash, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline, sameTodoistOccurrenceCadence, todoistMatchesCalendarCadence } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
@@ -1103,6 +1104,7 @@ export class Synchronizer {
       }
       throw new Error("Todoist project comment correlation API unavailable");
     }
+    let mappingOccurrence: CalendarEvent | undefined;
     if (typeof commentClient.getTask === "function" && typeof clients.calendar.getEvent === "function") {
       const [baselineTask, event, master] = await Promise.all([
         commentClient.getTask(next.taskId),
@@ -1116,6 +1118,7 @@ export class Synchronizer {
       } else if (next.activeInstanceId && next.activeInstanceId !== next.eventId) {
         active = await clients.calendar.getEvent(next.activeInstanceId).catch(() => undefined);
       }
+      mappingOccurrence = active;
       if (observedOccurrence && (!active || active.id !== observedOccurrence.id || active.etag !== observedOccurrence.etag
         || active.status !== "confirmed" || active.recurringEventId !== next.masterEventId
         || !sameOccurrenceStart(recurrenceOriginalStart(active), recurrenceOriginalStart(observedOccurrence)))) {
@@ -1172,11 +1175,13 @@ export class Synchronizer {
     if (correlationEventId && typeof clients.calendar.ensureTaskCorrelation === "function") {
       const event = await clients.calendar.ensureTaskCorrelation(correlationEventId, next.taskId, expectedTaskId, next, guard?.masterEtag);
       const start = event.start?.dateTime || event.start?.date;
+      const syncedDue = (mappingOccurrence ? eventEffectiveStart(mappingOccurrence) : undefined) || next.activeEffectiveStart
+        || eventEffectiveStart(event) || start;
       next = {
         ...next,
         ...(event.summary !== undefined ? { syncedTitle: normalizedText(event.summary) } : {}),
         ...(event.description !== undefined ? { syncedDescription: normalizedDescription(event.description) } : {}),
-        ...((next.activeEffectiveStart || start) ? { syncedDue: next.activeEffectiveStart || start } : {}),
+        ...(syncedDue ? { syncedDue } : {}),
       };
     }
     next = await upsertProjectMappingComment(commentClient, next, projectId!, undefined, projectIndex, observed || guard?.previous || mapping);
@@ -1790,10 +1795,9 @@ export class Synchronizer {
   }
 
   private async recurrenceControlOutcome(
-    profile: Profile, ids: { taskId?: string; eventId?: string },
+    _profile: Profile, _ids: { taskId?: string; eventId?: string },
   ): Promise<RecurrenceReconciliationOutcome> {
-    const state = this.state as StateRepository & { explicitlyExcluded?: StateRepository["explicitlyExcluded"] };
-    return await state.explicitlyExcluded?.(profile, ids) ? "excluded" : "blocked";
+    return "blocked";
   }
 
   async providerMappingByEvent(profile: Profile, eventId: string, todoist?: Todoist): Promise<Mapping | undefined> {
@@ -1928,9 +1932,6 @@ export class Synchronizer {
       profile, calendarId: profiles[profile].calendarId, eventId, taskId,
       ...(seriesId ? { seriesId } : {}),
       ...(masterEventId ? { masterEventId } : {}),
-      ...(shared.syncActiveInstanceId ? { activeInstanceId: shared.syncActiveInstanceId } : {}),
-      ...(shared.syncOriginalStart ? { originalStart: shared.syncOriginalStart } : {}),
-      ...(shared.syncActiveEffectiveStart ? { activeEffectiveStart: shared.syncActiveEffectiveStart } : {}),
       ...(shared.syncTodoistPhaseBVersion === "1" ? { todoistPhaseBVersion: 1 as const } : {}),
       ...(event.summary !== undefined ? { syncedTitle: normalizedText(event.summary) } : {}),
       ...(event.description !== undefined ? { syncedDescription: normalizedDescription(event.description) } : {}),
@@ -3361,14 +3362,12 @@ export class Synchronizer {
           // Exact standalone links and unlinked ordinary one-offs stay on the
           // ordinary path; they are not recurrence failures.
           if (!task.due?.is_recurring) continue;
-          const controlOutcome = await this.recurrenceControlOutcome(profile, { taskId: task.id });
           const expectedRule = todoistRecurrenceToRrule(task);
-          if (controlOutcome === "excluded" || !expectedRule) {
-            const outcome = controlOutcome === "excluded" ? "excluded" : "unsupported";
+          if (!expectedRule) {
             await this.state.audit(profile, "todoist_recurrence_provider_correlation_missing", {
-              taskId: task.id, outcome, ...(expectedRule ? {} : { reason: "unsupported_todoist_rule" }),
+              taskId: task.id, outcome: "unsupported", reason: "unsupported_todoist_rule",
             });
-            recordOutcome(outcome);
+            recordOutcome("unsupported");
             continue;
           }
           // An exact provider-ID lookup found no linked master. Re-enter the
@@ -5121,9 +5120,11 @@ export class Synchronizer {
         if (Number((error as { status?: number }).status) !== 404) throw error;
       }
     }
-    const projectTasks = await todoist.listTasks(profiles[delivery.profile].todoistProjectId);
+    const needsRecurringCandidateDiscovery = !task && !existing && !sharedTaskIds.length && calendarRecurrence;
+    const projectTasks = needsRecurringCandidateDiscovery
+      ? await todoist.listTasks(profiles[delivery.profile].todoistProjectId) : [];
     let discoveredTaskCandidate = false;
-    if (!task && !existing && !sharedTaskIds.length && calendarRecurrence) {
+    if (needsRecurringCandidateDiscovery) {
       const compatible = await discoverCompatibleTodoistRecurringCandidatesForCalendar(master,
         calendarRecurrence, calendarTimeZone, projectTasks, delivery.profile, calendar);
       if (compatible.length > 1) {
@@ -6556,6 +6557,32 @@ export class Synchronizer {
       return this.state.audit(delivery.profile, "todoist_mutation_suppressed", { taskId: task.id, event: payload.event_name, mode: delivery.mode });
     }
     if (deleted) {
+      // A Calendar-origin Todoist one-off may be linked to one exact instance
+      // of a native series. Deleting that task removes its occurrence only;
+      // deleting the master here would also erase unrelated and future series
+      // state. Series-level mappings use eventId === masterEventId and retain
+      // the whole-series deletion behavior below.
+      if (lifecycle.reason === "deleted" && mapping && isCalendarNativeSeries(mapping)
+        && mapping.masterEventId && task && !task.due?.is_recurring) {
+        if (!task || task.id !== mapping.taskId) throw new Error("Occurrence deletion task identity is unavailable");
+        const deletedTaskId = task.id;
+        const { master, occurrence, alreadyCancelled } = await deleteMappedCalendarOccurrence({
+          calendar, mapping, taskId: deletedTaskId,
+          due: taskDateTime(task) || task.due?.date,
+        });
+        await this.purgeDeletedPair({ profile: delivery.profile, taskId: task.id,
+          eventIds: [occurrence.id, master.id],
+          seriesIds: [mapping.seriesId, master.id].filter((id): id is string => Boolean(id)) });
+        await deleteExactTaskProjectMappingComments(todoist, projectComments, {
+          profile: delivery.profile, projectId: profiles[delivery.profile].todoistProjectId, taskId: deletedTaskId,
+          eventIds: [occurrence.id, master.id],
+        });
+        if (!alreadyCancelled) await this.state.recordMutation?.(delivery.profile);
+        return this.state.audit(delivery.profile, "todoist_deleted_calendar_occurrence", {
+          taskId: task.id, eventId: occurrence.id, masterEventId: master.id,
+          alreadyCancelled,
+        });
+      }
       if (!mapping) {
         const history = await this.listCompletedProjections(delivery.profile, task.id);
         // Todoist plan pruning arrives as an ordinary item:deleted webhook.

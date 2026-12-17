@@ -12,7 +12,8 @@ import { StateRepository } from "./repository.js";
 import { reviewCaseEvidenceIds } from "./deleted-review-identities.js";
 import { isMutationBudgetExhausted } from "./mutation-budget.js";
 import { CalendarDurationConflictError, ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails, type ReconciliationFailureContext } from "./reconciliation-diagnostics.js";
-import { normalizedText } from "./security.js";
+import { normalizedText, sha256 } from "./security.js";
+import { deleteMappedCalendarOccurrence } from "./calendar-occurrence-deletion.js";
 import { compatibleCalendarCandidateOwnerConflicts, discoverCompatibleCalendarCandidates, hasCanonicalState, startsMatch, Synchronizer, toCalendarEvent, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist, todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask } from "./cancelled-mapping-recovery-policy.js";
@@ -35,6 +36,8 @@ interface TodoistCanonicalState {
   } | null;
   recurrence: string | null;
 }
+
+const NON_RECURRING_TODOIST_RECURRENCE_BASELINE = sha256("null");
 
 // The reconciled Calendar projection deliberately excludes end/duration:
 // Todoist has no equivalent, so end-only edits cannot count as Calendar-side
@@ -951,6 +954,34 @@ export class SnapshotReconciler {
     await this.state.audit(profile, "todoist_snapshot_reconcile_verified_deletion_retired", {
       taskId: mapping.taskId, eventId: mapping.eventId, seriesId: mapping.seriesId,
       reason: "todoist_task_absent_calendar_projection_cancelled_or_missing",
+    });
+    return "deleted_retired";
+  }
+
+  /** A deleted one-off task can point at one occurrence of a Calendar-native
+   * series. Use its exact series baseline and last-synced due to retire only
+   * that child mapping during ordinary snapshot reconciliation. */
+  private async retireDeletedCalendarOccurrence(
+    profile: Profile, mapping: Mapping, _listedTask: TodoistTask | undefined, clients: ClientPair,
+  ): Promise<ReconcileOutcome | undefined> {
+    if (!mapping.seriesId || !mapping.masterEventId || mapping.seriesId === mapping.taskId
+      || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion
+      || mapping.syncBaseline?.version !== 2
+      || mapping.syncBaseline.todoist.recurrence !== NON_RECURRING_TODOIST_RECURRENCE_BASELINE) return undefined;
+    if (await this.currentTask(clients.todoist, mapping.taskId)) return undefined;
+    if (!await this.exactTask404(clients.todoist, mapping.taskId)) return "blocked";
+    if (!await this.state.mutationAllowed(profile)
+      || await this.state.syncBlocked(profile, { taskId: mapping.taskId, eventId: mapping.eventId })) return "blocked";
+
+    const { master, occurrence, alreadyCancelled } = await deleteMappedCalendarOccurrence({
+      calendar: clients.calendar, mapping, taskId: mapping.taskId, due: mapping.syncedDue,
+    });
+    await this.purgeVerifiedDeletion(profile, mapping, false);
+    await deleteMappingComments(clients.todoist, mapping);
+    await this.deleteReconciliationBaseline(profile, mapping.taskId);
+    if (!alreadyCancelled) await this.state.recordMutation(profile);
+    await this.state.audit(profile, "todoist_snapshot_reconcile_deleted_calendar_occurrence_retired", {
+      taskId: mapping.taskId, eventId: occurrence.id, masterEventId: master.id, alreadyCancelled,
     });
     return "deleted_retired";
   }
@@ -2453,8 +2484,6 @@ export class SnapshotReconciler {
     }
     if (!Number.isFinite(Date.parse(date)) || Date.parse(date+"T23:59:59Z")>=Date.now())
       return block("occurrence_not_historical");
-    if (await this.state.explicitlyExcluded?.(profile,{taskId:first.taskId,eventId:aliasId})
-      || await this.state.explicitlyExcluded?.(profile,{eventId:masterId})) return "excluded";
     if (!await this.state.mutationAllowed(profile)) return block("mutation_suppressed");
     let commentBlockReason="provider_project_comments_unverified";
     const readComments=async()=>{
@@ -2561,7 +2590,6 @@ export class SnapshotReconciler {
     listedTask: TodoistTask | undefined,
     clients: ClientPair,
   ): Promise<ReconcileOutcome> {
-    if (await this.state.explicitlyExcluded?.(profile, { taskId: mapping.taskId, eventId: mapping.eventId })) return "excluded";
     // Check for an active reopen before the short completion grace can return
     // early. GET /tasks/{id} is active-only and returns checked=false,
     // completed_at=null after reopening; use the retained timestamp to mark
@@ -2589,6 +2617,8 @@ export class SnapshotReconciler {
         return "blocked";
       }
     }
+    const deletedCalendarOccurrence = await this.retireDeletedCalendarOccurrence(profile, mapping, listedTask, clients);
+    if (deletedCalendarOccurrence) return deletedCalendarOccurrence;
     if ((mapping.recurrenceId || mapping.masterEventId && mapping.seriesId && mapping.originalStart)
       && mapping.recurrenceOwner !== "todoist" && !mapping.calendarNativeRecurring) {
       const activeOccurrenceTask = await this.currentTask(clients.todoist, mapping.taskId);
@@ -2956,7 +2986,6 @@ export class SnapshotReconciler {
     clients: ClientPair,
     calendarInventory?: CalendarEvent[],
   ): Promise<ReconcileOutcome> {
-    if (await this.state.explicitlyExcluded?.(profile, { taskId: listedTask.id })) return "excluded";
     // listTasks is a paginated snapshot, not proof the source still exists.
     // Re-read the exact Todoist ID before repairing an unmapped projection so
     // a concurrent deletion cannot be replayed into a new Calendar event.

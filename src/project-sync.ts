@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import {defaultProviderClientFactory} from "./mutation-budget.js";
 import { acquireErasureProtocolLease, ErasureEpochChangedError, getErasureEpoch } from "./erasure-protocol.js";
 import { googleCredentials, profileForTodoistProject, profiles, todoistToken } from "./config.js";
-import { attachProjectCommentReference, deleteMappingComments } from "./mapping-comments.js";
+import { deleteMappingComments } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
 import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
@@ -17,7 +17,7 @@ import {
   selectTodoistCurrentInstance,
   todoistRecurrenceToRrule,
 } from "./todoist-recurrence.js";
-import type { CalendarEvent, Delivery, Mapping, Profile, RecurrenceLink, TodoistTask, TodoistWebhookPayload } from "./types.js";
+import type { CalendarEvent, Delivery, Mapping, Profile, TodoistTask, TodoistWebhookPayload } from "./types.js";
 
 export type TodoistProjectAction = "skip" | "create_projection" | "delete_projection" | "upsert_projection" | "move_projection";
 
@@ -93,26 +93,6 @@ function matchingRecurringInstance(instances: CalendarEvent[], task: TodoistTask
   const matches = active.filter((instance) => normalizedOccurrenceStart(eventStart(instance)) === desired
     || normalizedOccurrenceStart(eventEffectiveStart(instance)) === desired);
   return matches.length === 1 ? matches[0] : undefined;
-}
-
-function taskComment(event: CalendarEvent): string {
-  return `todoist-calendar-sync\ncalendarEventId=${event.id}\ncalendarUrl=${event.htmlLink || ""}`;
-}
-
-function recurrenceLink(mapping: Mapping, owner: RecurrenceLink["owner"] = "todoist"): RecurrenceLink {
-  if (!mapping.seriesId) throw new Error("Recurring mapping is missing its logical series ID");
-  return {
-    profile: mapping.profile,
-    owner,
-    seriesId: mapping.seriesId,
-    masterEventId: mapping.masterEventId,
-    taskId: mapping.taskId,
-    eventId: mapping.eventId,
-    activeInstanceId: mapping.activeInstanceId,
-    originalStart: mapping.originalStart,
-    activeEffectiveStart: mapping.activeEffectiveStart,
-    updatedAt: mapping.updatedAt,
-  };
 }
 
 function calendarSeriesProjection(master: CalendarEvent, task: TodoistTask): CalendarEvent {
@@ -884,11 +864,13 @@ export class ProjectAwareSynchronizer {
         throw new Error("Approved Calendar event changed before mapping; no mapping written");
       }
     }
-    const existingComment = await clients.todoist.findComment(task.id, stored.id);
     const todoistRrule = Boolean(requestedRrule);
     let active: CalendarEvent | undefined;
     if (todoistRrule) active = selectTodoistCurrentInstance(await clients.calendar.listInstances(stored.id), task);
     const projectId = task.project_id || profiles[destinationProfile].todoistProjectId;
+    if (todoistRrule && !active) {
+      throw new Error(`Calendar recurrence ${stored.id} has no visible current instance for Todoist task ${task.id}`);
+    }
     const draftMapping: Mapping = {
       profile: destinationProfile,
       projectId,
@@ -897,15 +879,11 @@ export class ProjectAwareSynchronizer {
       recurrenceId: stored.recurringEventId,
       seriesId: todoistRecurring ? task.id : undefined,
       masterEventId: todoistRrule ? stored.id : undefined,
-      activeInstanceId: todoistRrule ? active?.id : undefined,
-      originalStart: todoistRrule ? (active ? recurrenceOriginalStart(active) : recurrenceOriginalStart(stored)) : undefined,
-      activeEffectiveStart: todoistRrule ? (active ? eventEffectiveStart(active) : undefined) : undefined,
       updatedAt: new Date().toISOString(),
     };
-    const comment = await clients.todoist.upsertComment(task.id, taskComment(stored), existingComment?.id, draftMapping);
-    const referenceMapping = existingComment?.id ? { ...draftMapping, commentId: existingComment.id } : draftMapping;
-    const nextMapping = attachProjectCommentReference(referenceMapping, projectId, comment.id);
-    await this.delegate.persistProviderMapping(nextMapping, clients.todoist);
+    const nextMapping = await this.delegate.persistProviderMapping(
+      draftMapping, clients.todoist, undefined, undefined, active,
+    );
     await this.state.recordMutation(destinationProfile);
     await this.state.audit(destinationProfile, "todoist_project_projection_created", {
       taskId: task.id,
@@ -960,8 +938,7 @@ export class ProjectAwareSynchronizer {
     task: TodoistTask,
     destinationProfile: Profile,
     sourceMaster: CalendarEvent,
-    sourceMapping: Mapping,
-  ): Promise<Mapping> {
+  ): Promise<{ mapping: Mapping; active: CalendarEvent }> {
     const destinationClients = await this.clients(destinationProfile);
     if (await this.state.syncBlocked(destinationProfile, { taskId: task.id })) throw new Error("Destination item is protected by an active repair or exclusion");
     const existing = await destinationClients.calendar.findByTodoistTaskId(task.id);
@@ -981,20 +958,17 @@ export class ProjectAwareSynchronizer {
     if (!destinationMaster) destinationMaster = await destinationClients.calendar.upsertEvent(calendarSeriesProjection(sourceMaster, task));
 
     const instances = await destinationClients.calendar.listInstances(destinationMaster.id);
-    const active = matchingRecurringInstance(instances, task, sourceMapping.originalStart);
+    const active = matchingRecurringInstance(instances, task);
     if (!active) throw new Error(`Moved Calendar recurrence ${destinationMaster.id} has no instance matching Todoist task ${task.id}`);
-    return {
+    return { mapping: {
       profile: destinationProfile,
       projectId: task.project_id,
-      eventId: active.id,
+      eventId: destinationMaster.id,
       taskId: task.id,
       seriesId: destinationMaster.iCalUID || destinationMaster.id,
       masterEventId: destinationMaster.id,
-      activeInstanceId: active.id,
-      originalStart: recurrenceOriginalStart(active),
-      activeEffectiveStart: eventEffectiveStart(active),
       updatedAt: new Date().toISOString(),
-    };
+    }, active };
   }
 
   private async applyCalendarOwnedProjectMove(
@@ -1019,7 +993,7 @@ export class ProjectAwareSynchronizer {
       });
     }
 
-    let preparedDestination: Mapping | undefined;
+    let preparedDestination: { mapping: Mapping; active: CalendarEvent } | undefined;
     if (willCreateDestination && destinationProfile) {
       const sourceClients = await this.clients(sourceProfile);
       let sourceMaster: CalendarEvent;
@@ -1038,7 +1012,7 @@ export class ProjectAwareSynchronizer {
         );
         return;
       }
-      preparedDestination = await this.prepareCalendarOwnedDestinationSeries(task, destinationProfile, sourceMaster, mapping);
+      preparedDestination = await this.prepareCalendarOwnedDestinationSeries(task, destinationProfile, sourceMaster);
     }
 
     await this.removeSourceProjection(
@@ -1060,15 +1034,11 @@ export class ProjectAwareSynchronizer {
     if (!preparedDestination) return;
 
     const destinationClients = await this.clients(destinationProfile);
-    const existingComment = await destinationClients.todoist.findComment(task.id, preparedDestination.eventId);
-    const activeEvent = await destinationClients.calendar.getEvent(preparedDestination.eventId).catch(() => undefined);
-    const commentEvent: CalendarEvent = activeEvent || { id: preparedDestination.eventId };
-    const projectId = preparedDestination.projectId || task.project_id || profiles[destinationProfile].todoistProjectId;
-    const draftMapping: Mapping = { ...preparedDestination, projectId };
-    const comment = await destinationClients.todoist.upsertComment(task.id, taskComment(commentEvent), existingComment?.id, draftMapping);
-    const referenceMapping = existingComment?.id ? { ...draftMapping, commentId: existingComment.id } : draftMapping;
-    const nextMapping = attachProjectCommentReference(referenceMapping, projectId, comment.id);
-    await this.delegate.persistProviderMapping(nextMapping, destinationClients.todoist);
+    const projectId = preparedDestination.mapping.projectId || task.project_id || profiles[destinationProfile].todoistProjectId;
+    const draftMapping: Mapping = { ...preparedDestination.mapping, projectId };
+    const nextMapping = await this.delegate.persistProviderMapping(
+      draftMapping, destinationClients.todoist, undefined, undefined, preparedDestination.active,
+    );
     await this.state.recordMutation(destinationProfile);
     await this.state.audit(destinationProfile, "todoist_calendar_owned_project_projection_moved", {
       taskId: task.id,

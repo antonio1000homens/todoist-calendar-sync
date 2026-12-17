@@ -157,18 +157,18 @@ export async function attemptCancelledAnnualRecovery(
     || recoverySourceFingerprint(current)!==recoverySourceFingerprint(task)
     || current.is_completed || current.is_deleted || current.completed_at) return deny("SOURCE_READBACK_CHANGED");
   const read=async (pk:string,sk="STATE") => (await db.send(new GetCommand({TableName:table,Key:key(pk,sk),ConsistentRead:true}))).Item as Record<string,unknown>|undefined;
-  const [baseline,reset,otherReceipt]=await Promise.all([
+  const [baseline,reset]=await Promise.all([
     read("BASELINE#"+profile+"#TASK#"+task.id,"RECONCILE"),
-    read("ANNUAL_RECOVERY#"+profile+"#"+task.id),read("REJECTED_PAIR#"+profile+"#"+task.id+"#"+mapping.eventId),
+    read("ANNUAL_RECOVERY#"+profile+"#"+task.id),
   ]);
-  if (reset || otherReceipt) return deny("MAPPING_INDEX_MISMATCH");
+  if (reset) return deny("MAPPING_INDEX_MISMATCH");
   const mappedControl=await read("SYNC_CONTROL#"+profile+":calendar:"+mapping.eventId);
-  if (mappedControl?.activeRepair || mappedControl?.excluded) return deny("REPAIR_CONTROL_MISMATCH");
+  if (mappedControl?.activeRepair) return deny("REPAIR_CONTROL_MISMATCH");
   const controls=await Promise.all(refs.map(async ref=>{
     const row=await read("SYNC_CONTROL#"+typed(ref));
     return {ref,row};
   }));
-  if (controls.some(({row})=>!row || row.activeRepair!==operation.id || row.excluded===true)) return deny("REPAIR_CONTROL_MISMATCH");
+  if (controls.some(({row})=>!row || row.activeRepair!==operation.id)) return deny("REPAIR_CONTROL_MISMATCH");
   // A queued refresh token is included in the conditional release; it stays
   // pending after reset instead of being silently acknowledged/lost.
   const now=(deps.now||(()=>new Date()))().toISOString();
@@ -188,8 +188,8 @@ export async function attemptCancelledAnnualRecovery(
       ExpressionAttributeValues:{":yes":true,":failed":"failed",":now":now,":next":"No-write repair superseded by guarded evidence-based projection reset; do not resume",":at":operation.updatedAt,":attempt":operation.attempt,":steps":operation.steps,":preview":operation.preview,":creations":operation.creations||{},
         ":expectedProviders":operation.expectedProviders||{},":claimSnapshots":operation.claimSnapshots||[]}}},
     ...controls.map(({ref,row})=>{
-      const conditions=["activeRepair = :op","(attribute_not_exists(excluded) OR excluded = :false)"];
-      const values:Record<string,unknown>={":op":operation.id,":now":now,":false":false};
+      const conditions=["activeRepair = :op"];
+      const values:Record<string,unknown>={":op":operation.id,":now":now};
       for(const field of ["pendingRefreshAt","fencedAt","providerUpdatedAt"] as const){
         if (row?.[field]===undefined) conditions.push("attribute_not_exists("+field+")");
         else {conditions.push(field+" = :"+field);values[":"+field]=row[field];}
@@ -199,10 +199,7 @@ export async function attemptCancelledAnnualRecovery(
         ConditionExpression:conditions.join(" AND "),ExpressionAttributeValues:values}};
     }),
     {ConditionCheck:{TableName:table,Key:key("SYNC_CONTROL#"+profile+":calendar:"+mapping.eventId),
-      ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-      ExpressionAttributeValues:{":no":false}}},
-    {ConditionCheck:{TableName:table,Key:key("REJECTED_PAIR#"+profile+"#"+task.id+"#"+mapping.eventId),
-      ConditionExpression:"attribute_not_exists(pk)"}},
+      ConditionExpression:"attribute_not_exists(activeRepair)"}},
     {Delete:{TableName:table,Key:key("BASELINE#"+profile+"#TASK#"+task.id,"RECONCILE"),
       ConditionExpression:baseline ? "updatedAt = :at" : "attribute_not_exists(pk)",
       ...(baseline?{ExpressionAttributeValues:{":at":baseline.updatedAt}}:{})}},

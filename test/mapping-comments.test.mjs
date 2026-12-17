@@ -62,6 +62,23 @@ test("v1 project mapping comment round-trips recurrence metadata", () => {
   assert.equal(parsed.payload.mappingRevision, 3);
 });
 
+test("legacy active-occurrence fields are parsed for compatibility but never rehydrated as current mapping state", () => {
+  const payload = JSON.parse(serializeMappingComment(mapping(), "project-home").split("\n")[1]);
+  Object.assign(payload, {
+    activeInstanceId: "master-1_20260908T090000Z",
+    originalStart: "2026-09-08T09:00:00Z",
+    activeEffectiveStart: "2026-09-08T09:30:00Z",
+    calendarProgressVersion: 1,
+    completedThroughOriginalStart: "2026-09-01T09:00:00Z",
+  });
+  const parsed = parseMappingComment({ id: "legacy-progress", content: `${MAPPING_COMMENT_MARKER}\n${JSON.stringify(payload)}` });
+  assert.ok(parsed && !("error" in parsed));
+  const recovered = mappingFromProjectMappingComment(parsed);
+  for (const field of ["activeInstanceId", "originalStart", "activeEffectiveStart",
+    "calendarProgressVersion", "completedThroughOriginalStart"]) assert.equal(recovered[field], undefined, field);
+  assert.equal(recovered.eventId, "master-1");
+});
+
 test("provider-native v2 mapping preserves calendar identity and the last-synced field baseline", () => {
   const comment={id:"v2",content:serializeMappingComment(mapping({calendarId:"calendar-home",
     todoistPhaseBVersion:1,calendarProgressVersion:1,
@@ -655,7 +672,7 @@ test("migration rejects competing claims across all event identity fields and st
   assert.equal(stale.writes,0);
 });
 
-test("legacy occurrence mapping recovery observes its revision, migrates to the master, and retries idempotently", async () => {
+test("legacy occurrence mapping recovery migrates to master-only correlation and retries idempotently", async () => {
   const f = legacyMigrationFixture({ eventId: "annual-next-instance", masterEventId: undefined,
     seriesId: undefined, activeInstanceId: undefined, activeEffectiveStart: undefined,
     originalStart: "2026-12-31", mappingRevision: 15 });
@@ -672,7 +689,7 @@ test("legacy occurrence mapping recovery observes its revision, migrates to the 
     "the recovered mapping targets the master, never the occurrence");
   assert.equal(firstRead.payload.seriesId, "annual-series");
   assert.equal(firstRead.payload.masterEventId, "annual-master");
-  assert.equal(firstRead.payload.originalStart, "2026-12-31");
+  assert.equal(firstRead.payload.originalStart, undefined, "new series mappings do not persist occurrence progress");
   assert.equal(firstRead.payload.mappingRevision, 16);
   assert.equal(f.records.size, 1, "recovery rewrites the existing comment without creating a duplicate");
   f.onWrite(undefined);

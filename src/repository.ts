@@ -392,20 +392,9 @@ export class StateRepository {
     return new SyncControls().blockedForReconciliation(profile, ids, this.repairOperationId);
   }
 
-  /** Reconciliation ignores historical review decisions and review cases.
-   * Explicit exclusions and short-lived repair locks still protect identities. */
+  /** Only short-lived repair locks defer ordinary reconciliation. */
   async reconciliationBlocked(profile: Profile, ids: {taskId?: string; eventId?: string}): Promise<boolean> {
     return this.syncBlocked(profile, ids);
-  }
-
-  async explicitlyExcluded(profile: Profile, ids: {taskId?: string; eventId?: string}): Promise<boolean> {
-    const controls = new SyncControls();
-    for (const [side, id] of [["todoist", ids.taskId], ["calendar", ids.eventId]] as const) {
-      if (!id) continue;
-      const control = await controls.control({ profile, side, id });
-      if (control?.excluded === true) return true;
-    }
-    return false;
   }
 
   /** A verified two-calendar native split must fence both profiles before
@@ -419,12 +408,11 @@ export class StateRepository {
 
   /** Consistent read of the four immutable stage-owned controls. Recovery
    * must not infer ownership merely from syncBlocked(), which is also true
-   * for unrelated repairs and explicit exclusions. */
+   * for unrelated repairs. */
   async phaseBNativeMoveControlsMatch(stage: PhaseBNativeMoveStage): Promise<boolean> {
     const controls = await Promise.all(phaseBNativeMoveControlKeys(stage).map(Key =>
       client.send(new GetCommand({TableName:this.ensureTable(),Key,ConsistentRead:true}))));
-    return controls.every(result => result.Item?.activeRepair === stage.operationId
-      && result.Item?.excluded !== true);
+    return controls.every(result => result.Item?.activeRepair === stage.operationId);
   }
 
   async beginPhaseBNativeMove(input: Pick<PhaseBNativeMoveHandoff,
@@ -2260,8 +2248,7 @@ export class StateRepository {
             .map(id => `SYNC_CONTROL#${mapping.profile}:calendar:${id}`),
         ].map(controlKey => ({ ConditionCheck: {
           TableName: table, Key: key(controlKey),
-          ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-          ExpressionAttributeValues: { ":no": false },
+          ConditionExpression: "attribute_not_exists(activeRepair)",
         } })),
         ...[...new Set([mapping.eventId, mapping.masterEventId, mapping.activeInstanceId].filter((id): id is string => Boolean(id)))]
           .map(eventId => ({ ConditionCheck: { TableName: table, Key: key(`COMPLETED_EVENT#${mapping.profile}#${eventId}`),
@@ -2656,8 +2643,7 @@ export class StateRepository {
         ConditionExpression:"attribute_not_exists(pk) OR leaseUntilMs < :now",ExpressionAttributeValues:{":now":nowMs}}},
       ...allProfiles.flatMap(p=>[`todoist:${taskId}`,`calendar:${eventId}`].map(id=>({ConditionCheck:{
         TableName:table,Key:key(`SYNC_CONTROL#${p}:${id}`),
-        ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-        ExpressionAttributeValues:{":no":false}}}))),
+        ConditionExpression:"attribute_not_exists(activeRepair)"}}))),
     ];
     // A cancelled standalone event can leave exact historical proof and
     // baseline rows even after every mapping index has gone. Retire these
@@ -2833,8 +2819,7 @@ export class StateRepository {
       ...[`SYNC_CONTROL#${mapping.profile}:todoist:${mapping.taskId}`,
         `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`].map(pk => ({ ConditionCheck: {
         TableName: table, Key: key(pk),
-        ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-        ExpressionAttributeValues: { ":no": false },
+        ConditionExpression: "attribute_not_exists(activeRepair)",
       } })),
       ...allProfiles.filter(profile => profile !== mapping.profile).flatMap(profile => [
         key(`TASK#${profile}#${mapping.taskId}`, "MAP"), key(`EVENT#${profile}#${mapping.eventId}`, "MAP"),
@@ -3231,8 +3216,7 @@ export class StateRepository {
       { ConditionCheck: { TableName: table, Key: key(`ERASURE#${mapping.profile}`, "FENCE"),
         ConditionExpression: "attribute_not_exists(pk)" } },
       ...controlKeys.map(pk => ({ ConditionCheck: { TableName: table, Key: key(pk),
-        ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-        ExpressionAttributeValues: { ":no": false } } })),
+        ConditionExpression: "attribute_not_exists(activeRepair)",} })),
       ...absentCrossProfile.map(Key => ({ ConditionCheck: { TableName: table, Key,
         ConditionExpression: "attribute_not_exists(pk)" } })),
       // Keep the fence through provider comment removal for fresh retirement.
@@ -3330,8 +3314,7 @@ export class StateRepository {
         `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.eventId}`,
         `SYNC_CONTROL#${mapping.profile}:calendar:${mapping.masterEventId}`])]
         .map(pk=>({ConditionCheck:{TableName:table,Key:key(pk),
-          ConditionExpression:"attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-          ExpressionAttributeValues:{":no":false}}})),
+          ConditionExpression:"attribute_not_exists(activeRepair)"}})),
       ...allProfiles.filter(p=>p!==mapping.profile).flatMap(p=>[
         key(`TASK#${p}#${mapping.taskId}`,"MAP"),key(`EVENT#${p}#${mapping.eventId}`,"MAP"),
         key(`RECURRENCE#${p}#${mapping.seriesId}`)])
@@ -3457,8 +3440,7 @@ export class StateRepository {
       { ConditionCheck: { TableName: table, Key: key(`ERASURE#${mapping.profile}`, "FENCE"),
         ConditionExpression: "attribute_not_exists(pk)" } },
       ...controls.map(pk => ({ ConditionCheck: { TableName: table, Key: key(pk),
-        ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-        ExpressionAttributeValues: { ":no": false } } })),
+        ConditionExpression: "attribute_not_exists(activeRepair)",} })),
       ...otherClaims.map(Key => ({ ConditionCheck: { TableName: table, Key,
         ConditionExpression: "attribute_not_exists(pk)" } })),
       // Orphan age only authorizes cleanup while no exact completion proof
@@ -3644,8 +3626,7 @@ export class StateRepository {
       ...controlIds.map(controlId => `calendar:${controlId}`)])];
     for (const control of controlKeys) tx.push({ ConditionCheck: {
       TableName: table, Key: key(`SYNC_CONTROL#${mapping.profile}:${control}`),
-      ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-      ExpressionAttributeValues: { ":no": false },
+      ConditionExpression: "attribute_not_exists(activeRepair)",
     } });
     const otherProfiles = (["home", "antonio", "work"] as Profile[]).filter(profile => profile !== mapping.profile);
     const crossProfileEventIds = new Set([...controlIds, ...eventIds]);

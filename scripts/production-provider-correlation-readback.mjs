@@ -4,7 +4,7 @@ import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
 import { SyncControls } from "../dist/review-store.js";
-import { summarizeAuditLogEvents, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProfileAuditMessageShapes, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
 
 const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
@@ -57,7 +57,7 @@ async function readAuditDiagnostics(profileOnly = false) {
         for (let page = 0; page < 10; page += 1) {
           const result = await client.send(new FilterLogEventsCommand({
             logGroupName: group.name, startTime, ...(endTime === undefined ? {} : { endTime }),
-            filterPattern: profileOnly ? `{ $.profile = "${profile}" }`
+            filterPattern: profileOnly ? `{ $.profile = "${profile}" || $.delivery.profile = "${profile}" }`
               : `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
             limit: 10000, nextToken,
           }));
@@ -65,16 +65,21 @@ async function readAuditDiagnostics(profileOnly = false) {
           if (!result.nextToken || result.nextToken === nextToken) { nextToken = undefined; break; }
           nextToken = result.nextToken;
         }
-        return { source: group.source, status: "readback_completed", events,
+        return { source: group.source, status: "readback_completed", eventCount: events.length, events,
           truncated: Boolean(nextToken) };
       } catch {
-        return { source: group.source, status: "read_unavailable", events: [], truncated: false };
+        return { source: group.source, status: "read_unavailable", eventCount: 0, events: [], truncated: false };
       }
     }));
     const events = results.flatMap(result => summarizeAuditLogEvents(result.events, profile, taskId, masterEventId, profileOnly)
       .map(event => ({ ...event, source: result.source })));
     return { status: "readback_completed", events,
-      sources: Object.fromEntries(results.map(result => [result.source, result.status])),
+      ...(profileOnly ? { eventCounts: results.flatMap(result => summarizeProfileAuditEventCounts(result.events, profile)
+        .map(event => ({ ...event, source: result.source }))) } : {}),
+      sources: Object.fromEntries(results.map(result => [result.source, {
+        status: result.status, eventCount: result.eventCount,
+        ...(profileOnly ? { messageShape: summarizeProfileAuditMessageShapes(result.events, profile) } : {}),
+      }])),
       truncated: results.some(result => result.truncated) };
   } catch {
     return { status: "read_unavailable", events: [] };

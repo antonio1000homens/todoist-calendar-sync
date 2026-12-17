@@ -7,7 +7,7 @@ process.env.STATE_TABLE_NAME ||= "test-state";
 const operation = () => ({ id:"repair",status:"running",steps:{},preview:{intent:{caseId:"case",profile:"home",action:"create"}} });
 const releases = () => [
   {ref:{profile:"home",side:"calendar",id:"missing"}},
-  {ref:{profile:"home",side:"todoist",id:"task"},providerUpdatedAt:"2026-10-21T15:00:00Z",clearExclusion:true},
+  {ref:{profile:"home",side:"todoist",id:"task"},providerUpdatedAt:"2026-10-21T15:00:00Z"},
 ];
 
 test("successful repair result, case resolution, and every barrier release share one transaction", async t => {
@@ -22,7 +22,8 @@ test("successful repair result, case resolution, and every barrier release share
   assert.deepEqual(items.slice(0,2).map(item=>item.Update.Key.pk),["SYNC_CONTROL#home:calendar:missing","SYNC_CONTROL#home:todoist:task"]);
   assert.ok(items.slice(0,2).every(item=>item.Update.ConditionExpression === "activeRepair = :id"));
   assert.equal(items[0].Update.ExpressionAttributeValues[":now"],items[1].Update.ExpressionAttributeValues[":now"]);
-  assert.match(items[1].Update.UpdateExpression,/excluded = :false/);
+  assert.equal(items[1].Update.UpdateExpression,"SET fencedAt = :now, providerUpdatedAt = :version REMOVE activeRepair");
+  assert.equal(items[1].Update.ExpressionAttributeValues[":false"],undefined);
   assert.equal(items[2].Put.Item.status,"succeeded");
   assert.equal(items[2].Put.Item.lookupSk,"REPAIR#NOTIFY#repair");
   assert.equal(items[3].Update.ExpressionAttributeValues[":status"],"resolved");

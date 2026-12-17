@@ -1,5 +1,14 @@
 import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
 
+function parseLogRecord(message) {
+  if (typeof message !== "string") return undefined;
+  try { return JSON.parse(message); } catch { /* Runtime prefixes can precede the structured JSON payload. */ }
+  const start = message.indexOf("{");
+  const end = message.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try { return JSON.parse(message.slice(start, end + 1)); } catch { return undefined; }
+}
+
 export function summarizeProviderCorrelation({
   profile, projectId, calendarId, task, master, mappings, activeOccurrence, seriesInstances = [],
 }) {
@@ -181,27 +190,92 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
     "todoist_snapshot_reconcile_completed_retirement_deferred",
     "todoist_snapshot_reconcile_completion_evidence_deferred",
     "todoist_snapshot_reconcile_completed_mapping_retired",
+    "todoist_recurring_occurrence_reschedule_deferred",
+    "todoist_recurring_occurrence_reschedule_unsupported",
+    "todoist_recurring_occurrence_reschedule_suppressed",
+    "todoist_recurring_occurrence_rescheduled",
+    "delivery_started",
+    "delivery_completed",
+    "delivery_transient_retry_scheduled",
+    "delivery_failed_for_dlq",
   ]);
   const selected = [];
   for (const event of events) {
-    let record;
-    try { record = JSON.parse(event.message || ""); } catch { continue; }
-    if (!allowed.has(record.event) || record.profile !== profile
+    const record = parseLogRecord(event.message);
+    if (!record || typeof record !== "object") continue;
+    const eventProfile = record.profile || record.delivery?.profile;
+    if (!allowed.has(record.event) || eventProfile !== profile
       || !profileOnly && record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
-    selected.push({
+    const summary = {
       timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
       event: record.event,
-      taskId: typeof record.taskId === "string" ? record.taskId : null,
-      masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
+      ...(!profileOnly ? {
+        taskId: typeof record.taskId === "string" ? record.taskId : null,
+        masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
+      } : {}),
       reason: typeof record.reason === "string" ? record.reason : null,
       checks: record.checks && typeof record.checks === "object" ? Object.fromEntries(
         Object.entries(record.checks).filter(([name, value]) => ["completed", "deleted", "recurring",
           "validCompletionAge", "projectMatches", "mappingProfileMatches", "calendarConfirmed",
           "calendarIdentityMatches", "calendarIdentityCompatible", "retainedEvidencePresent"].includes(name)
           && typeof value === "boolean")) : undefined,
-    });
+    };
+    if (profileOnly && ["delivery_started", "delivery_completed", "delivery_transient_retry_scheduled", "delivery_failed_for_dlq"]
+      .includes(record.event)) {
+      const delivery = record.delivery && typeof record.delivery === "object" ? record.delivery : {};
+      const eventName = delivery.todoist?.eventName;
+      Object.assign(summary, {
+        deliveryKind: ["calendar", "todoist", "reconcile"].includes(delivery.kind) ? delivery.kind : null,
+        todoistEvent: typeof eventName === "string" && /^[a-z:_-]{1,80}$/.test(eventName) ? eventName : null,
+        disposition: typeof record.dlqPolicy?.disposition === "string"
+          && /^[a-z_]{1,80}$/.test(record.dlqPolicy.disposition) ? record.dlqPolicy.disposition : null,
+        dlqAction: ["durable_handoff_acknowledge_source", "native_sqs_redrive", "retain_source_until_handoff_or_redrive"]
+          .includes(record.dlqPolicy?.action) ? record.dlqPolicy.action : null,
+        receiveCount: Number.isInteger(record.receiveCount) ? record.receiveCount
+          : Number.isInteger(record.sqs?.receiveCount) ? record.sqs.receiveCount : null,
+        providerStatus: Number.isInteger(record.error?.status) && record.error.status >= 400 && record.error.status <= 599
+          ? record.error.status : null,
+      });
+    }
+    selected.push(summary);
   }
   return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-30);
+}
+
+export function summarizeProfileAuditEventCounts(events, profile) {
+  const counts = new Map();
+  for (const event of events) {
+    const record = parseLogRecord(event.message);
+    if (!record || typeof record !== "object") continue;
+    if ((record.profile || record.delivery?.profile) !== profile
+      || typeof record.event !== "string" || !/^[a-z][a-z0-9_]{0,99}$/.test(record.event)) continue;
+    counts.set(record.event, (counts.get(record.event) || 0) + 1);
+  }
+  return [...counts].sort(([left], [right]) => left.localeCompare(right))
+    .map(([event, count]) => ({ event, count }));
+}
+
+export function summarizeProfileAuditMessageShapes(events, profile) {
+  const result = { total: events.length, stringMessage: 0, missingMessage: 0, startsObject: 0, startsQuoted: 0,
+    containsObjectPayload: 0,
+    json: 0, hasEventName: 0, topProfile: 0, nestedDeliveryProfile: 0, matchingProfileEvent: 0 };
+  for (const event of events) {
+    if (typeof event.message !== "string") { result.missingMessage += 1; continue; }
+    result.stringMessage += 1;
+    const message = event.message.trimStart();
+    if (message.startsWith("{")) result.startsObject += 1;
+    if (message.startsWith('"')) result.startsQuoted += 1;
+    if (message.includes("{")) result.containsObjectPayload += 1;
+    const record = parseLogRecord(message);
+    if (!record || typeof record !== "object") continue;
+    result.json += 1;
+    if (typeof record.event === "string") result.hasEventName += 1;
+    if (record.profile === profile) result.topProfile += 1;
+    if (record.delivery?.profile === profile) result.nestedDeliveryProfile += 1;
+    if ((record.profile === profile || record.delivery?.profile === profile) && typeof record.event === "string")
+      result.matchingProfileEvent += 1;
+  }
+  return result;
 }
 
 export function summarizeSplitRepairLogEvents(events, profile, taskId) {

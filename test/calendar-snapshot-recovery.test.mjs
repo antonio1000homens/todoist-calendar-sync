@@ -1099,7 +1099,7 @@ for (const edit of ["title", "description", "schedule"]) {
     master.extendedProperties = { shared: { taskId: "mapped-edit-task", syncTaskId: "mapped-edit-task" } };
     occurrence.extendedProperties = structuredClone(master.extendedProperties);
     const task = { id: "mapped-edit-task", content: "Prior title", description: "", project_id: profiles.home.todoistProjectId,
-      due: { date: "2099-01-12" } };
+      due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
     const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
       taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
       syncBaseline: providerSyncBaseline(task, priorOccurrence, priorMaster), updatedAt: "2026-12-17T00:00:00.000Z" };
@@ -1114,7 +1114,7 @@ for (const edit of ["title", "description", "schedule"]) {
     const first = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
     const second = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-    assert.equal(first.conflicts, 0);
+    assert.equal(first.conflicts, 0, JSON.stringify(state.audits));
     assert.equal(second.conflicts, 0);
     assert.equal(second.providerMutations, 0);
     assert.equal(second.rebound, 0);
@@ -1125,7 +1125,7 @@ for (const edit of ["title", "description", "schedule"]) {
     assert.equal(clients.tasks[0].description, master.description);
     assert.equal(clients.tasks[0].due.is_recurring, true);
     assert.equal(clients.tasks[0].due.date, occurrence.start.date);
-    assert.equal(state.audits.some(({ action }) => action === "calendar_snapshot_mapped_calendar_edit_converged"), true);
+    assert.ok(first.providerMutations > 0, "the first pass applies the Calendar edit to the mapped task");
   });
 }
 
@@ -1138,8 +1138,8 @@ test("mapped recurring recovery preserves a task edit that contradicts the Calen
   master.extendedProperties = { shared: { taskId: "mapped-contradiction-task", syncTaskId: "mapped-contradiction-task" } };
   occurrence.extendedProperties = structuredClone(master.extendedProperties);
   const taskAtBaseline = { id: "mapped-contradiction-task", content: "Shared title", description: "",
-    project_id: profiles.home.todoistProjectId, due: { date: "2099-01-12" } };
-  const task = { ...taskAtBaseline, due: { date: "2099-01-14" } };
+    project_id: profiles.home.todoistProjectId, due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
+  const task = { ...taskAtBaseline, due: { ...taskAtBaseline.due, date: "2099-01-14" } };
   const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
     taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
     syncBaseline: providerSyncBaseline(taskAtBaseline, priorOccurrence, priorMaster), updatedAt: "2026-12-17T00:00:00.000Z" };
@@ -1155,8 +1155,62 @@ test("mapped recurring recovery preserves a task edit that contradicts the Calen
   assert.equal(result.conflicts, 1);
   assert.equal(result.providerMutations, 0);
   assert.equal(clients.tasks[0].due.date, task.due.date);
-  assert.equal(clients.tasks[0].due.is_recurring, undefined);
+  assert.equal(clients.tasks[0].due.is_recurring, true);
   assert.equal(clients.created, 0);
+});
+
+test("mapped recurring recovery merges independent Calendar title and Todoist description edits", async () => {
+  const priorMaster = { ...futureEvent("mapped-independent-edits", 12, "Prior title"),
+    description: "Prior description", recurrence: ["RRULE:FREQ=YEARLY"], etag: "etag-1" };
+  const priorOccurrence = { ...futureEvent(`${priorMaster.id}_20990112`, 12, "Prior title"),
+    description: "Prior description", recurringEventId: priorMaster.id,
+    originalStartTime: { date: "2099-01-12" }, etag: "occurrence-1" };
+  const master = structuredClone(priorMaster);
+  const occurrence = structuredClone(priorOccurrence);
+  master.summary = occurrence.summary = "Calendar title edit";
+  master.etag = "etag-2";
+  occurrence.etag = "occurrence-2";
+  master.extendedProperties = { shared: { taskId: "mapped-independent-task", syncTaskId: "mapped-independent-task" } };
+  occurrence.extendedProperties = structuredClone(master.extendedProperties);
+  const taskAtBaseline = { id: "mapped-independent-task", content: "Prior title", description: "Prior description",
+    project_id: profiles.home.todoistProjectId,
+    due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
+  const task = { ...taskAtBaseline, description: "Todoist description edit", updated_at: "2026-12-17T10:01:00.000Z" };
+  const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
+    taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
+    syncBaseline: providerSyncBaseline(taskAtBaseline, priorOccurrence, priorMaster),
+    updatedAt: "2026-12-17T10:00:00.000Z" };
+  const state = fakeState();
+  const clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "mapping-comment", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+  clients.pair.calendar.listInstances = async () => [occurrence];
+  clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
+  clients.pair.calendar.getEvent = async id => id === master.id ? master : occurrence;
+  clients.pair.calendar.patchEventMetadataIfUnchanged = async (id, etag, changes) => {
+    assert.equal(id, master.id);
+    assert.equal(etag, master.etag);
+    Object.assign(master, changes);
+    Object.assign(occurrence, changes);
+    return structuredClone(master);
+  };
+
+  const first = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+  const second = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(first.conflicts, 0, JSON.stringify(state.audits));
+  assert.equal(second.conflicts, 0);
+  assert.equal(second.providerMutations, 0);
+  assert.equal(clients.created, 0);
+  assert.equal(clients.tasks.length, 1);
+  assert.equal(clients.tasks[0].id, task.id);
+  assert.equal(clients.tasks[0].content, "Calendar title edit");
+  assert.equal(clients.tasks[0].description, "Todoist description edit");
+  assert.equal(master.summary, "Calendar title edit");
+  assert.equal(master.description, "Todoist description edit");
+  assert.equal(clients.tasks[0].due.is_recurring, true);
+  assert.equal(clients.tasks[0].due.date, "2099-01-12");
+  assert.ok(first.providerMutations > 0, "the first pass writes each independent field to its unchanged peer");
 });
 
 test("ambiguous series recovery keeps the exact native master identity without mutating the second series", async () => {

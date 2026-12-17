@@ -45,8 +45,8 @@ async function admitReviewIdentities(refs: Iterable<EntityRef>, clientFactory: P
     ...(ref.side === "todoist" ? { taskId: ref.id } : { eventIds: [ref.id] }) });
 
   // Legacy deletion comments are not synchronization authority. Every
-  // delivery re-reads the exact current provider objects; explicit user
-  // exclusions and transient repair locks remain enforced by SyncControls.
+  // delivery re-reads the exact current provider objects; only transient
+  // repair locks can defer ordinary processing.
   void clientFactory;
 }
 function nestedReviewIdentities(value: unknown, defaultProfile: Profile,
@@ -1204,8 +1204,7 @@ export class ReviewStore {
     for (const ref of refs) for(const candidateProfile of cleanupProfiles) {
       items.push({ ConditionCheck: { TableName: reviewTable(),
         Key: key(`SYNC_CONTROL#${candidateProfile}:${ref.side}:${ref.id}`),
-        ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-        ExpressionAttributeValues: { ":no": false },
+        ConditionExpression: "attribute_not_exists(activeRepair)",
       } });
     }
     if (items.length > 95 || selected && items.length+receiptItems.length>95)
@@ -1461,8 +1460,8 @@ export class ReviewStore {
       await this.db.send(new TransactWriteCommand({ TransactItems: [
         ...[...new Map(releases.map(item => [entityKey(item.ref), item])).values()].map(item => ({ Update: {
           TableName:reviewTable(), Key:key(`SYNC_CONTROL#${entityKey(item.ref)}`),
-          UpdateExpression:item.preserveControlState ? "REMOVE activeRepair" : `SET fencedAt = :now, providerUpdatedAt = :version${item.clearExclusion ? ", excluded = :false" : ""} REMOVE activeRepair`,
-          ConditionExpression:"activeRepair = :id", ExpressionAttributeValues:item.preserveControlState ? { ":id":operation.id } : { ":id":operation.id, ":now":now, ":version":item.providerUpdatedAt || "", ...(item.clearExclusion ? {":false":false} : {}) },
+          UpdateExpression:item.preserveControlState ? "REMOVE activeRepair" : "SET fencedAt = :now, providerUpdatedAt = :version REMOVE activeRepair",
+          ConditionExpression:"activeRepair = :id", ExpressionAttributeValues:item.preserveControlState ? { ":id":operation.id } : { ":id":operation.id, ":now":now, ":version":item.providerUpdatedAt || "" },
         } })),
         { Put:{ TableName:reviewTable(), Item:{ ...completed, ...key(`REPAIR#${operation.id}`),
           lookupPk:`PROFILE#${operation.preview.intent.profile}`, lookupSk:`REPAIR#NOTIFY#${operation.id}` },
@@ -1544,24 +1543,10 @@ export class SyncControls {
       throw error;
     }
   }
-  async rejected(profile: Profile, taskId: string, eventId: string): Promise<boolean> {
-    return Boolean(await new ReviewStore().get(`REJECTED_PAIR#${profile}#${taskId}#${eventId}`));
-  }
-  async reject(profile: Profile, taskId: string, eventId: string, operationId: string): Promise<void> {
-    await admitReviewIdentity(profile, taskId, eventId);
-    await client.send(new PutCommand({ TableName: reviewTable(), Item: { ...key(`REJECTED_PAIR#${profile}#${taskId}#${eventId}`), operationId, createdAt: new Date().toISOString() } }));
-  }
-  async allow(profile: Profile, taskId: string, eventId: string): Promise<void> {
-    await admitReviewIdentity(profile, taskId, eventId);
-    const { DeleteCommand } = await import("@aws-sdk/lib-dynamodb");
-    await client.send(new DeleteCommand({ TableName: reviewTable(), Key: key(`REJECTED_PAIR#${profile}#${taskId}#${eventId}`) }));
-  }
   async blocked(profile: Profile, ids: { taskId?: string; eventId?: string }, operationId?: string): Promise<boolean> {
     return this.blockedForReconciliation(profile, ids, operationId);
   }
-  /** Automatic reconciliation honors explicit exclusions and in-flight
-   * repair locks, but does not let an old rejected-pair decision or review
-   * case permanently fence provider-native repair. */
+  /** Only short-lived in-flight repair locks can defer ordinary reconciliation. */
   async blockedForReconciliation(profile: Profile, ids: { taskId?: string; eventId?: string }, operationId?: string): Promise<boolean> {
     await admitReviewIdentity(profile, ids.taskId, ids.eventId);
     for (const side of ["todoist", "calendar"] as const) {
@@ -1572,10 +1557,7 @@ export class SyncControls {
       if (control?.activeRepair && control.activeRepair !== operationId) {
         await this.retireInactiveRepair(ref, control.activeRepair);
         const current = await this.control(ref);
-        if (!current?.activeRepair || current.activeRepair === operationId) {
-          if (current?.excluded) return true;
-          continue;
-        }
+        if (!current?.activeRepair || current.activeRepair === operationId) continue;
         try {
           await client.send(new UpdateCommand({ TableName: reviewTable(),
             Key: key(`SYNC_CONTROL#${entityKey(ref)}`),
@@ -1586,14 +1568,10 @@ export class SyncControls {
         } catch (error) {
           if (!conditional(error)) throw error;
           const latest = await this.control(ref);
-          if (!latest?.activeRepair || latest.activeRepair === operationId) {
-            if (latest?.excluded) return true;
-            continue;
-          }
+          if (!latest?.activeRepair || latest.activeRepair === operationId) continue;
         }
         return true;
       }
-      if (control?.excluded && (!operationId || control.activeRepair !== operationId)) return true;
     }
     return false;
   }
@@ -1659,11 +1637,6 @@ export class SyncControls {
         ':notice': `Failed: ${failure.error}`, ':lookup': `REPAIR#NOTIFY#${operationId}` }
     } };
     await client.send(new TransactWriteCommand({ TransactItems: [...items, operationMarker] }));
-  }
-  async exclude(ref: EntityRef, excluded: boolean, operationId: string): Promise<void> {
-    await admitEntityRef(ref);
-    await client.send(new UpdateCommand({ TableName: reviewTable(), Key: key(`SYNC_CONTROL#${entityKey(ref)}`), UpdateExpression: "SET excluded = :excluded",
-      ConditionExpression: "activeRepair = :id", ExpressionAttributeValues: { ":excluded": excluded, ":id": operationId } }));
   }
   // Release both identities in one DynamoDB transaction. A partial release
   // would permit task-only retries while the Calendar master remains blocked.

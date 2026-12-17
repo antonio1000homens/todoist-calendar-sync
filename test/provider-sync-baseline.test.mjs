@@ -83,6 +83,44 @@ test("projection boundaries normalize with Calendar cadence and preserve old v2 
   }, "a prior v2 raw-text hash migrates when current state proves the Calendar cadence");
 });
 
+test("Calendar DTSTART edits do not make an explicit Todoist recurrence boundary look edited", () => {
+  const task = { id: "annual", due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
+  const master = { id: "annual-master", start: { date: "2099-01-12" },
+    recurrence: ["RRULE:FREQ=YEARLY"] };
+  const baseline = providerSyncBaseline(task, master, master);
+  const movedMaster = { ...master, start: { date: "2099-01-13" } };
+  assert.deepEqual(providerRecurrenceChanges(task, movedMaster, baseline, {
+    originalStart: "2099-01-13", activeEffectiveStart: "2099-01-13",
+  }), { todoistChanged: false, calendarChanged: true });
+});
+
+test("explicit interval boundaries preserve phase and equivalent historical boundaries", () => {
+  const cases = [
+    { due: "2026-12-13", boundary: "10 Dec 2026", equivalent: "7 Dec 2026", opposite: "8 Dec 2026",
+      phrase: "every 3 days", rule: "RRULE:FREQ=DAILY;INTERVAL=3" },
+    { due: "2027-01-04", boundary: "21 Dec 2026", equivalent: "7 Dec 2026", opposite: "14 Dec 2026",
+      phrase: "every 2 weeks", rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO" },
+    { due: "2027-04-07", boundary: "7 Feb 2027", equivalent: "7 Dec 2026", opposite: "7 Jan 2027",
+      phrase: "every 2 months", rule: "RRULE:FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=7" },
+    { due: "2030-12-07", boundary: "7 Dec 2028", equivalent: "7 Dec 2026", opposite: "7 Dec 2027",
+      phrase: "every 2 years", rule: "RRULE:FREQ=YEARLY;INTERVAL=2;BYMONTH=12;BYMONTHDAY=7" },
+  ];
+  for (const item of cases) {
+    const task = { id: "interval", due: { date: item.due, string: `${item.phrase} starting ${item.boundary}`, is_recurring: true } };
+    const master = { id: "interval-master", start: { date: "2026-12-07" }, recurrence: [item.rule] };
+    const baseline = providerSyncBaseline(task, master, master);
+    // Change Calendar's cadence while retaining its original interval phase.
+    const changedCalendar = { ...master, recurrence: [item.rule.replace(/INTERVAL=\d+/, "INTERVAL=4")] };
+    const changedTask = boundary => ({ ...task, due: { ...task.due, string: `${item.phrase} starting ${boundary}` } });
+    assert.deepEqual(providerRecurrenceChanges(changedTask(item.equivalent), changedCalendar, baseline), {
+      todoistChanged: false, calendarChanged: true,
+    }, `${item.phrase}: equivalent historical boundary`);
+    assert.deepEqual(providerRecurrenceChanges(changedTask(item.opposite), changedCalendar, baseline), {
+      todoistChanged: true, calendarChanged: true,
+    }, `${item.phrase}: opposite interval phase`);
+  }
+});
+
 test("the recurrence baseline uses originalStartTime while the effective due remains independently editable", () => {
   const master = { id: "weekly", start: { dateTime: "2026-09-07T09:00:00+01:00", timeZone: "Europe/London" },
     recurrence: ["RRULE:FREQ=WEEKLY"] };

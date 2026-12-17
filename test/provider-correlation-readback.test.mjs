@@ -1,6 +1,83 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProfileAuditMessageShapes, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
+
+test("profile-only audit readback includes sanitized recurring occurrence outcomes without provider IDs", () => {
+  const events = [
+    { timestamp: 1_000, message: JSON.stringify({ event: "todoist_recurring_occurrence_reschedule_deferred",
+      profile: "antonio", taskId: "private-task-id", masterEventId: "private-calendar-id",
+      eventId: "private-instance-id", reason: "calendar_occurrence_timing_has_priority" }) },
+    { timestamp: 2_000, message: JSON.stringify({ event: "todoist_recurring_occurrence_rescheduled",
+      profile: "antonio", taskId: "private-task-id", masterEventId: "private-calendar-id" }) },
+    { timestamp: 3_000, message: JSON.stringify({ event: "todoist_recurring_occurrence_rescheduled",
+      profile: "home", taskId: "other-task", masterEventId: "other-master" }) },
+  ];
+
+  const result = summarizeAuditLogEvents(events, "antonio", "", "", true);
+
+  assert.deepEqual(result, [
+    { timestamp: "1970-01-01T00:00:01.000Z", event: "todoist_recurring_occurrence_reschedule_deferred",
+      reason: "calendar_occurrence_timing_has_priority", checks: undefined },
+    { timestamp: "1970-01-01T00:00:02.000Z", event: "todoist_recurring_occurrence_rescheduled",
+      reason: null, checks: undefined },
+  ]);
+  assert.equal(JSON.stringify(result).includes("private-task-id"), false);
+  assert.equal(JSON.stringify(result).includes("private-calendar-id"), false);
+  assert.equal(JSON.stringify(result).includes("private-instance-id"), false);
+});
+
+test("profile-only audit readback shows DLQ disposition without message content or identities", () => {
+  const events = [{ timestamp: 4_000, message: JSON.stringify({
+    event: "delivery_failed_for_dlq", profile: "antonio",
+    delivery: { kind: "todoist", profile: "antonio", todoist: { eventName: "item:updated",
+      taskId: "private-task-id", content: "private task title" } },
+    sqs: { receiveCount: 3, messageId: "private-message-id" },
+    error: { name: "SafeProviderReplayError", status: 503, message: "private provider response" },
+    dlqPolicy: { disposition: "nonretryable_failure", action: "durable_handoff_acknowledge_source" },
+  }) }];
+
+  const result = summarizeAuditLogEvents(events, "antonio", "", "", true);
+
+  assert.deepEqual(result, [{ timestamp: "1970-01-01T00:00:04.000Z", event: "delivery_failed_for_dlq",
+    reason: null, checks: undefined,
+    deliveryKind: "todoist", todoistEvent: "item:updated", disposition: "nonretryable_failure",
+    dlqAction: "durable_handoff_acknowledge_source", receiveCount: 3, providerStatus: 503 }]);
+  const serialized = JSON.stringify(result);
+  for (const privateValue of ["private-task-id", "private-message-id", "private task title", "private provider response"])
+    assert.equal(serialized.includes(privateValue), false);
+});
+
+test("profile audit counts expose only event names for top-level and nested deliveries", () => {
+  const events = [
+    { message: `runtime-prefix ${JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } })}` },
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "other-private-id" } }) },
+    { message: JSON.stringify({ event: "calendar_recurrence_reconciliation_unverified", profile: "antonio",
+      taskId: "private-id", reason: "private_reason" }) },
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "home" } }) },
+  ];
+
+  const result = summarizeProfileAuditEventCounts(events, "antonio");
+
+  assert.deepEqual(result, [
+    { event: "calendar_recurrence_reconciliation_unverified", count: 1 },
+    { event: "delivery_started", count: 2 },
+  ]);
+  assert.equal(JSON.stringify(result).includes("private-id"), false);
+  assert.equal(JSON.stringify(result).includes("private_reason"), false);
+});
+
+test("profile audit message shapes expose only parsing and profile-match counts", () => {
+  const events = [
+    { message: `runtime-prefix ${JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } })}` },
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "home" } }) },
+    { message: "private provider content" },
+  ];
+
+  assert.deepEqual(summarizeProfileAuditMessageShapes(events, "antonio"), {
+    total: 3, stringMessage: 3, missingMessage: 0, startsObject: 1, startsQuoted: 0, containsObjectPayload: 2,
+    json: 2, hasEventName: 2, topProfile: 0, nestedDeliveryProfile: 1, matchingProfileEvent: 1,
+  });
+});
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
   const task = { id: "task-1234", project_id: "project-1234", content: "private task title",
