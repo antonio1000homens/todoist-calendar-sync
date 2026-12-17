@@ -1,4 +1,4 @@
-import { mirroredMetadataBaseline, mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
+import { mirroredMetadataBaseline, mirroredMetadataHash, providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { reconcileUnmappedCalendar, recurringTaskIdentityCandidates } from "../dist/calendar-reconciliation.js";
@@ -1079,6 +1079,84 @@ test("mapped recurring task without canonical Calendar state reports a safe iden
   assert.equal(finding?.detail?.reason, "mapped_task_lacks_canonical_calendar_state");
   assert.deepEqual(finding?.detail?.candidateTaskIds, [task.id]);
   assert.deepEqual(finding?.detail?.mismatchCategories, ["title_mismatch"]);
+});
+
+for (const edit of ["title", "description", "schedule"]) {
+  test(`exact mapped recurring pair converges a baseline-proven Calendar ${edit} edit without duplication`, async () => {
+    const priorMaster = { ...futureEvent(`mapped-${edit}`, 12, "Prior title"), recurrence: ["RRULE:FREQ=YEARLY"], etag: "etag-1" };
+    const priorOccurrence = { ...futureEvent(`${priorMaster.id}_20990112`, 12, "Prior title"), recurringEventId: priorMaster.id,
+      originalStartTime: { date: "2099-01-12" }, etag: "occurrence-1" };
+    const master = structuredClone(priorMaster);
+    const occurrence = structuredClone(priorOccurrence);
+    if (edit === "title") master.summary = occurrence.summary = "Calendar title edit";
+    if (edit === "description") master.description = occurrence.description = "Calendar description edit";
+    if (edit === "schedule") {
+      master.start = { date: "2099-01-13" }; master.end = { date: "2099-01-14" };
+      occurrence.start = { date: "2099-01-13" }; occurrence.end = { date: "2099-01-14" };
+      occurrence.originalStartTime = { date: "2099-01-13" };
+    }
+    master.etag = "etag-2"; occurrence.etag = "occurrence-2";
+    master.extendedProperties = { shared: { taskId: "mapped-edit-task", syncTaskId: "mapped-edit-task" } };
+    occurrence.extendedProperties = structuredClone(master.extendedProperties);
+    const task = { id: "mapped-edit-task", content: "Prior title", description: "", project_id: profiles.home.todoistProjectId,
+      due: { date: "2099-01-12" } };
+    const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
+      taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
+      syncBaseline: providerSyncBaseline(task, priorOccurrence, priorMaster), updatedAt: "2026-12-17T00:00:00.000Z" };
+    const state = fakeState();
+    const clients = fakeClients([master], [task]);
+    clients.projectComments.push({ id: "mapping-comment", project_id: mapping.projectId,
+      content: serializeMappingComment(mapping, mapping.projectId) });
+    clients.pair.calendar.listInstances = async () => [occurrence];
+    clients.pair.calendar.listExplicitSeriesExceptions = async () => [];
+    clients.pair.calendar.getEvent = async id => id === master.id ? master : occurrence;
+
+    const first = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+    const second = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+    assert.equal(first.conflicts, 0);
+    assert.equal(second.conflicts, 0);
+    assert.equal(second.providerMutations, 0);
+    assert.equal(second.rebound, 0);
+    assert.equal(clients.created, 0);
+    assert.equal(clients.tasks.length, 1);
+    assert.equal(clients.tasks[0].id, task.id);
+    assert.equal(clients.tasks[0].content, master.summary);
+    assert.equal(clients.tasks[0].description, master.description);
+    assert.equal(clients.tasks[0].due.is_recurring, true);
+    assert.equal(clients.tasks[0].due.date, occurrence.start.date);
+    assert.equal(state.audits.some(({ action }) => action === "calendar_snapshot_mapped_calendar_edit_converged"), true);
+  });
+}
+
+test("mapped recurring recovery preserves a task edit that contradicts the Calendar baseline", async () => {
+  const priorMaster = { ...futureEvent("mapped-contradiction", 12, "Shared title"), recurrence: ["RRULE:FREQ=YEARLY"], etag: "etag-1" };
+  const priorOccurrence = { ...futureEvent("mapped-contradiction_20990112", 12, "Shared title"), recurringEventId: priorMaster.id,
+    originalStartTime: { date: "2099-01-12" }, etag: "occurrence-1" };
+  const master = { ...priorMaster };
+  const occurrence = { ...priorOccurrence };
+  master.extendedProperties = { shared: { taskId: "mapped-contradiction-task", syncTaskId: "mapped-contradiction-task" } };
+  occurrence.extendedProperties = structuredClone(master.extendedProperties);
+  const taskAtBaseline = { id: "mapped-contradiction-task", content: "Shared title", description: "",
+    project_id: profiles.home.todoistProjectId, due: { date: "2099-01-12" } };
+  const task = { ...taskAtBaseline, due: { date: "2099-01-14" } };
+  const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
+    taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
+    syncBaseline: providerSyncBaseline(taskAtBaseline, priorOccurrence, priorMaster), updatedAt: "2026-12-17T00:00:00.000Z" };
+  const state = fakeState();
+  const clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "mapping-comment", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+  clients.pair.calendar.listInstances = async () => [occurrence];
+  clients.pair.calendar.getEvent = async id => id === master.id ? master : occurrence;
+
+  const result = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(result.conflicts, 1);
+  assert.equal(result.providerMutations, 0);
+  assert.equal(clients.tasks[0].due.date, task.due.date);
+  assert.equal(clients.tasks[0].due.is_recurring, undefined);
+  assert.equal(clients.created, 0);
 });
 
 test("ambiguous series recovery keeps the exact native master identity without mutating the second series", async () => {
