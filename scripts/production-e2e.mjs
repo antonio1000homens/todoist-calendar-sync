@@ -991,7 +991,7 @@ async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
       }
       throw error;
     }
-    const baselineBeforeNoop = expected.mapping.syncBaseline?.updatedAt;
+    const baselineBeforeNoop = expected.mappingSnapshot.mapping.syncBaseline?.updatedAt;
     fixtureStage = "ordinary_reconciliation_second_pass";
     await reconcileAndCaptureFailure(`${requester}-second-pass`);
     fixtureStage = "second_pass_convergence";
