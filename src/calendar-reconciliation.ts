@@ -27,12 +27,18 @@ import { hasLegacyRawMetadata, mirroredMetadataMatches, providerRecurrenceChange
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
+import { isTransientProviderFailure } from "./sqs-failure-policy.js";
 import { calendarEventHasElapsed, calendarOwnedMetadataResolution, canonicalStateMismatchCategories, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist } from "./todoist-recurrence.js";
 import type { CalendarEvent, Mapping, Profile, ReconciliationContinuation, TodoistTask } from "./types.js";
 
 const MAX_PROVIDER_MUTATIONS = 10;
 const DEFAULT_CALENDAR_RECOVERY_CANDIDATE_LIMIT = 20;
+
+function shouldRetryOrQuarantineProviderRead(error: unknown): boolean {
+  const status = Number((error as { status?: unknown } | null)?.status);
+  return isTransientProviderFailure(error) || Number.isInteger(status) && status >= 400 && status < 600;
+}
 
 function calendarOnlyCanonicalEdit(
   categories: string[], baseline: Mapping["syncBaseline"], observed: ReturnType<typeof providerSyncBaseline>,
@@ -695,17 +701,17 @@ export async function reconcileUnmappedCalendar(
       : await pair.calendar.listInstancesInWindow!(master.id, window.start, window.end);
     const hasAllDayInstances = instances.some((instance) => instance.end?.date && !instance.end.dateTime);
     let seriesTimeZone = master.start?.timeZone || calendarTimeZone;
-    let calendarTimeZoneError: string | undefined;
     if (boundedFiniteWeekly || nativeRecurrence || hasAllDayInstances) {
       try { seriesTimeZone = await resolveCalendarTimeZone(master, pair.calendar.getTimeZone?.bind(pair.calendar)); }
       catch (error) {
+        if (shouldRetryOrQuarantineProviderRead(error)) throw error;
         seriesTimeZone = undefined;
-        calendarTimeZoneError = error instanceof Error ? error.message : String(error);
       }
       if (!seriesTimeZone) {
-        summary.conflicts += 1;
-        await state.audit(profile, "calendar_recurrence_calendar_timezone_unverified", {
-          seriesId, masterEventId: master.id, error: calendarTimeZoneError || "Calendar timezone is unavailable",
+        summary.skipped += 1;
+        await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
+          seriesId, masterEventId: master.id, reason: "calendar_timezone_unverified",
+          outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
         });
         return;
       }
@@ -764,9 +770,12 @@ export async function reconcileUnmappedCalendar(
       let todoistTimeZone: string;
       try { todoistTimeZone = await pair.todoist.getTimeZone(); }
       catch (error) {
-        summary.conflicts += 1;
-        await state.audit(profile, "calendar_recurrence_todoist_timezone_unverified", {
-          seriesId, masterEventId: master.id, calendarTimeZone: seriesTimeZone, error: error instanceof Error ? error.message : String(error),
+        if (shouldRetryOrQuarantineProviderRead(error)) throw error;
+        summary.skipped += 1;
+        await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
+          seriesId, masterEventId: master.id, calendarTimeZone: seriesTimeZone,
+          reason: "todoist_timezone_unverified", outcome: "source_left_unchanged",
+          nonBlocking: true, todoistProjectionCreated: false,
         });
         return;
       }

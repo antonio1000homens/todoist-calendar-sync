@@ -549,6 +549,30 @@ test("snapshot recovery reports a timed recurrence timezone mismatch as nonblock
   assert.equal(diagnostic.detail.todoistProjectionCreated, false);
 });
 
+test("snapshot recovery retries a transient Todoist timezone read failure before creating a projection", async () => {
+  const master = { id: "timezone-retry-master", iCalUID: "timezone-retry-series", status: "confirmed",
+    summary: "Task", description: "", start: { dateTime: "2026-11-04T14:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;COUNT=4"] };
+  const occurrences = [4, 11, 18, 25].map(day => ({ id: `timezone-retry-${day}`, status: "confirmed",
+    recurringEventId: master.id, iCalUID: master.iCalUID,
+    originalStartTime: { dateTime: `2026-11-${String(day).padStart(2, "0")}T14:00:00Z`, timeZone: "Europe/London" },
+    start: { dateTime: `2026-11-${String(day).padStart(2, "0")}T14:00:00Z`, timeZone: "Europe/London" } }));
+  const state = fakeState();
+  let writes = 0;
+  const retryable = Object.assign(new Error("Todoist timezone lookup throttled"), {
+    status: 429, body: '{"error_tag":"LIMITS_REACHED"}',
+  });
+  const clients = {
+    calendar: { async listDelta() { return { items: [master] }; }, async listInstances() { return occurrences; } },
+    todoist: { async listProjectComments() { return []; }, async listTasks() { return []; },
+      async getTimeZone() { throw retryable; }, async upsertTask() { writes += 1; },
+      async findComment() { return undefined; }, async upsertComment() { writes += 1; } },
+  };
+  await assert.rejects(reconcileUnmappedCalendar("home", state, async () => clients), error => error.cause === retryable);
+  assert.equal(writes, 0);
+  assert.equal(state.mappings.length, 0);
+});
+
 test("snapshot recovery imports an all-day finite recurrence using the verified Calendar resource timezone", async () => {
   const master = {
     id: "all-day-master", iCalUID: "all-day-series", status: "confirmed", summary: "All-day task", description: "",

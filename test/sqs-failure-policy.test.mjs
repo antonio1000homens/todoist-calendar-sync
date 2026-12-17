@@ -73,6 +73,11 @@ test("provider throttling and temporary outages retry only before a provider wri
   assert.equal(isTransientProviderFailure(response(400)), false);
   assert.equal(isTransientProviderFailure(namedError("ProviderError", {status:429,$retryable:{throttling:true}})), false);
   assert.equal(isTransientProviderFailure(namedError("Error", {status:503,body:"not a provider response"})), false);
+  const networkFailure = namedError("TypeError", { cause:namedError("Error", {code:"ECONNRESET"}) });
+  assert.equal(isTransientProviderFailure(networkFailure), true);
+  assert.deepEqual(failedDeliveryDisposition(networkFailure, {kind:"reconcile"}, false, 1), {
+    kind:"retry_fifo", reason:"transient_provider", receiveCount:1,
+  });
 });
 
 test("a durable Todoist account cooldown re-defers every delivery kind beyond the normal retry ceiling", () => {
