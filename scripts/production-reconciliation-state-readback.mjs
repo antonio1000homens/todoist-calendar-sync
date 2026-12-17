@@ -2,34 +2,20 @@ import { writeFile } from "node:fs/promises";
 import { CloudWatchLogsClient, FilterLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import { GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { StateRepository } from "../dist/repository.js";
-import { isReconciliationFindingEvent, sanitizeReconciliationDiagnostics } from "./reconciliation-state-readback-logic.mjs";
+import {
+  isReconciliationFindingEvent,
+  reconciliationFindingEvents,
+  sanitizeReconciliationDiagnostics,
+  workerLifecycleEvents,
+  workerLogFilterPatterns,
+} from "./reconciliation-state-readback-logic.mjs";
 
 const profiles = new Set(["antonio", "home", "work"]);
 const profile = process.env.RECONCILIATION_STATE_PROFILE || "";
 const resultFile = process.env.RECONCILIATION_STATE_RESULT_FILE || "reconciliation-state-readback.json";
 const sqs = new SQSClient({});
 const logEvents = new CloudWatchLogsClient({});
-const workerEventAllowlist = new Set([
-  "reconciliation_started",
-  "reconciliation_stale_or_completed_skipped",
-  "reconciliation_completed",
-  "delivery_started",
-  "delivery_completed",
-  "delivery_completed_with_queued_continuation",
-  "delivery_completed_with_deferred_continuation",
-  "delivery_transient_retry_scheduled",
-  "delivery_failed_for_dlq",
-  "delivery_dlq_handoff_failed_source_retained",
-  "calendar_snapshot_recurring_identity_conflict",
-  "calendar_snapshot_recurring_ambiguous",
-  "calendar_snapshot_unmapped_ambiguous",
-  "todoist_snapshot_reconcile_unmapped_ambiguous",
-  "todoist_snapshot_reconcile_unmapped_conflict",
-  "todoist_snapshot_reconcile_completed_owner_conflict",
-  "todoist_snapshot_reconcile_mapping_owner_conflict",
-  "todoist_snapshot_reconcile_calendar_duration_conflict",
-  "todoist_snapshot_reconcile_missing_task_conflict",
-]);
+const workerEventAllowlist = new Set([...workerLifecycleEvents, ...reconciliationFindingEvents]);
 
 function ageMs(value, now) {
   if (typeof value !== "string") return null;
@@ -108,27 +94,30 @@ async function readWorkerEvents(state) {
   ];
   try {
     const startTime = Date.now() - 2 * 60 * 60 * 1000;
-    const allowedEvents = [...workerEventAllowlist].map(event => `$.event = "${event}"`).join(" || ");
-    const pattern = `{ ($.delivery.profile = "${profile}" || $.profile = "${profile}") && (${allowedEvents}) }`;
+    const patterns = workerLogFilterPatterns(profile);
     const results = await Promise.all(groups.map(async group => {
       const events = [];
-      let nextToken;
-      for (let page = 0; page < 10; page += 1) {
-        const response = await logEvents.send(new FilterLogEventsCommand({
-          logGroupName: group.name,
-          startTime,
-          filterPattern: pattern,
-          limit: 1000,
-          nextToken,
-        }));
-        events.push(...(response.events || []));
-        if (!response.nextToken || response.nextToken === nextToken) {
-          nextToken = undefined;
-          break;
+      let truncated = false;
+      for (const pattern of patterns) {
+        let nextToken;
+        for (let page = 0; page < 10; page += 1) {
+          const response = await logEvents.send(new FilterLogEventsCommand({
+            logGroupName: group.name,
+            startTime,
+            filterPattern: pattern,
+            limit: 1000,
+            nextToken,
+          }));
+          events.push(...(response.events || []));
+          if (!response.nextToken || response.nextToken === nextToken) {
+            nextToken = undefined;
+            break;
+          }
+          nextToken = response.nextToken;
         }
-        nextToken = response.nextToken;
+        truncated ||= Boolean(nextToken);
       }
-      return { source: group.source, events, truncated: Boolean(nextToken) };
+      return { source: group.source, events, truncated };
     }));
     const safeEvents = [];
     const reconciliationFindings = [];

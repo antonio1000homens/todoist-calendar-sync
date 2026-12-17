@@ -1,3 +1,34 @@
+export const workerLifecycleEvents = [
+  "reconciliation_started",
+  "reconciliation_stale_or_completed_skipped",
+  "reconciliation_completed",
+  "delivery_started",
+  "delivery_completed",
+  "delivery_completed_with_queued_continuation",
+  "delivery_completed_with_deferred_continuation",
+  "delivery_transient_retry_scheduled",
+  "delivery_failed_for_dlq",
+  "delivery_dlq_handoff_failed_source_retained",
+];
+
+export const reconciliationFindingEvents = [
+  "calendar_snapshot_recurring_identity_conflict",
+  "calendar_snapshot_recurring_ambiguous",
+  "calendar_snapshot_unmapped_ambiguous",
+  "todoist_snapshot_reconcile_unmapped_ambiguous",
+  "todoist_snapshot_reconcile_unmapped_conflict",
+  "todoist_snapshot_reconcile_completed_owner_conflict",
+  "todoist_snapshot_reconcile_mapping_owner_conflict",
+  "todoist_snapshot_reconcile_calendar_duration_conflict",
+  "todoist_snapshot_reconcile_missing_task_conflict",
+];
+
+export function workerLogFilterPatterns(profile) {
+  const groupPattern = `($.delivery.profile = "${profile}" || $.profile = "${profile}")`;
+  return [workerLifecycleEvents, reconciliationFindingEvents].map(events =>
+    `{ ${groupPattern} && (${events.map(event => `$.event = "${event}"`).join(" || ")}) }`);
+}
+
 /** Project diagnostic rows to stable categories without provider identifiers. */
 export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
   const safeReasons = new Set([
@@ -44,15 +75,5 @@ export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
 }
 
 export function isReconciliationFindingEvent(event) {
-  return new Set([
-    "calendar_snapshot_recurring_identity_conflict",
-    "calendar_snapshot_recurring_ambiguous",
-    "calendar_snapshot_unmapped_ambiguous",
-    "todoist_snapshot_reconcile_unmapped_ambiguous",
-    "todoist_snapshot_reconcile_unmapped_conflict",
-    "todoist_snapshot_reconcile_completed_owner_conflict",
-    "todoist_snapshot_reconcile_mapping_owner_conflict",
-    "todoist_snapshot_reconcile_calendar_duration_conflict",
-    "todoist_snapshot_reconcile_missing_task_conflict",
-  ]).has(event);
+  return reconciliationFindingEvents.includes(event);
 }

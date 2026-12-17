@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isReconciliationFindingEvent, sanitizeReconciliationDiagnostics } from "../scripts/reconciliation-state-readback-logic.mjs";
+import { isReconciliationFindingEvent, sanitizeReconciliationDiagnostics, workerLogFilterPatterns } from "../scripts/reconciliation-state-readback-logic.mjs";
 
 test("readback allowlists reconciliation conflict events without querying protected state partitions", () => {
   assert.equal(isReconciliationFindingEvent("calendar_snapshot_recurring_identity_conflict"), true);
   assert.equal(isReconciliationFindingEvent("todoist_snapshot_reconcile_unmapped_ambiguous"), true);
   assert.equal(isReconciliationFindingEvent("calendar_snapshot_imported_task"), false);
   assert.equal(isReconciliationFindingEvent("arbitrary_event"), false);
+});
+
+test("CloudWatch readback splits allowlisted event filters below the filter-pattern size limit", () => {
+  const patterns = workerLogFilterPatterns("antonio");
+  assert.equal(patterns.length, 2);
+  assert.ok(patterns.every(pattern => pattern.length <= 1024));
 });
 
 test("reconciliation readback retains safe conflict categories and drops provider identifiers", () => {
