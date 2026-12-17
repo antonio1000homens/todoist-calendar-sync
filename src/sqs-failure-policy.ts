@@ -111,8 +111,17 @@ export function isTransientProviderFailure(error: unknown): boolean {
 
 /** Re-throw provider read failures so the delivery policy can retry or quarantine them. */
 export function shouldRetryOrQuarantineProviderRead(error: unknown): boolean {
-  const status = Number((error as { status?: unknown } | null)?.status);
-  return isTransientProviderFailure(error) || Number.isInteger(status) && status >= 400 && status < 600;
+  if (isTransientProviderFailure(error)) return true;
+  const visited = new Set<object>();
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth++) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const status = Number(fields(current).status);
+    if (Number.isInteger(status) && status >= 400 && status < 600) return true;
+    current = fields(current).cause;
+  }
+  return false;
 }
 
 export function failedDeliveryDisposition(

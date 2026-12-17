@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   MAX_SYNC_RECEIVES, DLQ_RETENTION_SECONDS, failedDeliveryDisposition,
-  isTransientDynamoDbFailure, isTransientProviderFailure, quarantineFailedRecord,
+  isTransientDynamoDbFailure, isTransientProviderFailure, shouldRetryOrQuarantineProviderRead, quarantineFailedRecord,
   shortenTransientRetryVisibility, syncFailureQueueClient,
   transientRetryVisibilitySeconds,
 } from "../dist/sqs-failure-policy.js";
@@ -75,6 +75,11 @@ test("provider throttling and temporary outages retry only before a provider wri
   assert.equal(isTransientProviderFailure(namedError("Error", {status:503,body:"not a provider response"})), false);
   const networkFailure = namedError("TypeError", { cause:namedError("Error", {code:"ECONNRESET"}) });
   assert.equal(isTransientProviderFailure(networkFailure), true);
+  const wrappedForbiddenRead = namedError("ReconciliationItemError", {
+    cause:namedError("TodoistProviderError", {status:403}),
+  });
+  assert.equal(shouldRetryOrQuarantineProviderRead(wrappedForbiddenRead), true);
+  assert.equal(isTransientProviderFailure(wrappedForbiddenRead), false);
   assert.deepEqual(failedDeliveryDisposition(networkFailure, {kind:"reconcile"}, false, 1), {
     kind:"retry_fifo", reason:"transient_provider", receiveCount:1,
   });
