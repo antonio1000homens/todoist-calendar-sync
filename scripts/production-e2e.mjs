@@ -60,7 +60,12 @@ function parseArgs(argv) {
   const cleanup = !["false", "0", "no"].includes(String(cleanupRaw).toLowerCase());
   if (!cleanup) throw new Error("Production acceptance must clean up every disposable fixture");
   const correlationRecoveryOnly = values.get("correlation-recovery-only") === "true";
-  return { profiles: [profile], timeoutMs: timeoutSeconds * 1000, cleanup, correlationRecoveryOnly };
+  const unlinkedRecurringDiscoveryOnly = values.get("unlinked-recurring-discovery-only") === "true";
+  if (correlationRecoveryOnly && unlinkedRecurringDiscoveryOnly) {
+    throw new Error("Choose only one targeted production acceptance mode");
+  }
+  return { profiles: [profile], timeoutMs: timeoutSeconds * 1000, cleanup,
+    correlationRecoveryOnly, unlinkedRecurringDiscoveryOnly };
 }
 
 function log(event, detail = {}) {
@@ -515,6 +520,135 @@ async function runCorrelationRecoveryOnly(profile, { timeoutMs, runTag }) {
     if (failure) log("correlation_recovery_diagnostic_finished_failed", { profile, error: safeFailure(failure) });
   }
   return { profile, token, cleanup: true, status: "passed", scope: "correlation_recovery_only" };
+}
+
+async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todoist, fixture, timeoutMs }) {
+  const state = new StateRepository();
+  const discoveryComment = await providerMappingComment(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
+  if (!discoveryComment?.id) throw new Error("Calendar no-legacy discovery fixture has no exact project mapping comment to remove");
+  const discoveryMapping = await providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
+  if (!discoveryMapping?.seriesId) throw new Error("Calendar no-legacy discovery fixture has no stable series identity to preserve");
+  if (await state.getMappingByTask(profile, fixture.taskId)) {
+    throw new Error("Calendar no-legacy discovery fixture unexpectedly has a legacy mapping row");
+  }
+  await todoist.deleteComment(discoveryComment.id);
+  const eventBeforeNativeDiscovery = await calendar.getEvent(fixture.eventId);
+  const discoveryShared = eventBeforeNativeDiscovery.extendedProperties?.shared || {};
+  const discoveryLinkKeys = Object.keys(discoveryShared)
+    .filter(key => key === "taskId" || key.startsWith("sync"));
+  if (!discoveryLinkKeys.includes("taskId") || !discoveryLinkKeys.includes("syncTaskId")) {
+    throw new Error("Calendar no-legacy discovery fixture lacks the expected shared task identifiers");
+  }
+  const unlinkedMaster = await calendar.updateSharedEventPropertiesIfUnchanged(
+    fixture.eventId, eventBeforeNativeDiscovery.etag,
+    Object.fromEntries(discoveryLinkKeys.map(key => [key, null])),
+  );
+  if (unlinkedMaster.extendedProperties?.shared?.taskId
+    || unlinkedMaster.extendedProperties?.shared?.syncTaskId) {
+    throw new Error("Calendar no-legacy discovery write did not clear the exact provider links");
+  }
+  let nativeDiscoveryState;
+  try {
+    await poll(
+      `${profile} Calendar update rediscovers recurring task without legacy mapping`, timeoutMs,
+      async () => {
+        const [master, currentTask, mapping, stored] = await Promise.all([
+          calendar.getEvent(fixture.eventId), todoist.getTask(fixture.taskId),
+          providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+          state.getMappingByTask(profile, fixture.taskId),
+        ]);
+        return { master, currentTask, mapping, stored };
+      },
+      ({ master, currentTask, mapping, stored }) => {
+        const shared = master.extendedProperties?.shared || {};
+        nativeDiscoveryState = {
+          master_recurring: master.recurrence?.length === 1,
+          master_task_link: shared.taskId === fixture.taskId,
+          master_sync_task_link: shared.syncTaskId === fixture.taskId,
+          task_identity_preserved: currentTask.id === fixture.taskId,
+          task_project_preserved: currentTask.project_id === config.todoistProjectId,
+          task_title_matches_master: currentTask.content === master.summary,
+          task_description_matches_master: (currentTask.description || "") === (master.description || ""),
+          task_due_recurring: Boolean(currentTask.due?.is_recurring),
+          task_due_preserved: sameProviderInstant(
+            currentTask.due?.datetime || currentTask.due?.date, discoveryMapping.syncedDue,
+          ),
+          mapping_task_identity: mapping?.taskId === fixture.taskId,
+          mapping_master_identity: mapping?.masterEventId === fixture.eventId,
+          mapping_series_identity: mapping?.seriesId === discoveryMapping.seriesId,
+          legacy_mapping_absent: !stored,
+        };
+        return Object.values(nativeDiscoveryState).every(Boolean);
+      },
+    );
+  } catch (error) {
+    if (error instanceof AcceptanceTimeoutError && nativeDiscoveryState) {
+      throw new Error(`calendar_unlinked_series_discovery_failed:${Object.entries(nativeDiscoveryState)
+        .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+    }
+    throw error;
+  }
+  log("calendar_recurring_candidate_recovered_without_legacy_mapping", {
+    profile, taskIdPreserved: true, masterIdPreserved: true,
+    providerLinksRestored: true, legacyMappingAbsent: true,
+  });
+}
+
+async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag }) {
+  const config = profiles[profile];
+  const calendar = new GoogleCalendar(await googleCredentials(profile), config.calendarId);
+  const todoist = new Todoist(await todoistToken(profile));
+  const [project, calendarAccess] = await Promise.all([
+    todoist.getProject(config.todoistProjectId), calendar.listCalendarListForErasureAudit(),
+  ]);
+  const writable = calendarAccess.filter(entry => entry.configured && entry.id === config.calendarId
+    && ["owner", "writer", "writerWithoutPrivateAccess"].includes(entry.accessRole));
+  if (project.name.trim().toLowerCase() !== "antonio1000homens" || writable.length !== 1) {
+    throw new Error("Configured antonio acceptance project or calendar is not writable");
+  }
+  const token = `${runTag}-${profile}-${randomUUID().slice(0, 8)}`;
+  const fixture = { title: `[E2E ${token}] unlinked weekly rediscovery` };
+  let failure;
+  try {
+    const task = await todoist.upsertTask({
+      content: fixture.title, description: `Disposable weekly rediscovery fixture ${token}.`,
+      project_id: config.todoistProjectId, due: { string: "every week", is_recurring: true },
+    });
+    fixture.taskId = task.id;
+    if (!fixture.taskId || !task.due?.is_recurring) throw new Error("Todoist did not create a native weekly fixture");
+    const master = await poll(`${profile} unlinked weekly discovery Calendar master`, timeoutMs,
+      () => calendar.findByTodoistTaskId(fixture.taskId), candidate => Boolean(candidate?.recurrence?.length));
+    fixture.eventId = master.id;
+    await poll(`${profile} unlinked weekly discovery provider mapping`, timeoutMs,
+      async () => ({ event: await calendar.getEvent(fixture.eventId),
+        mapping: await providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId) }),
+      ({ event, mapping }) => event.extendedProperties?.shared?.taskId === fixture.taskId
+        && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
+        && Boolean(mapping.seriesId));
+    await runUnlinkedRecurringDiscovery({ profile, config, calendar, todoist, fixture, timeoutMs });
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    if (!fixture.eventId && fixture.taskId) {
+      try { fixture.eventId = (await calendar.findByTodoistTaskId(fixture.taskId))?.id; }
+      catch (cleanupError) { log("unlinked_weekly_discovery_event_lookup_failed", { profile, error: safeFailure(cleanupError) }); }
+    }
+    if (fixture.taskId) await safeDeleteTodoist(todoist, fixture.taskId);
+    if (fixture.eventId) await safeDeleteCalendar(calendar, fixture.eventId);
+    if (fixture.eventId && fixture.taskId) {
+      const comment = await providerMappingComment(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
+      if (comment?.id) await todoist.deleteComment(comment.id);
+    }
+    if (fixture.taskId || fixture.eventId) {
+      await poll(`${profile} unlinked weekly discovery cleanup`, Math.min(timeoutMs, 30_000),
+        () => fixtureStillPresent(calendar, todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+        present => !present);
+      log("unlinked_weekly_discovery_cleanup_verified", { profile, taskRemoved: Boolean(fixture.taskId), eventRemoved: Boolean(fixture.eventId) });
+    }
+    if (failure) log("unlinked_weekly_discovery_finished_failed", { profile, error: safeFailure(failure) });
+  }
+  return { profile, token, cleanup: true, status: "passed", scope: "unlinked_recurring_discovery_only" };
 }
 
 async function fixtureStillPresent(calendar, todoist, projectId, eventId, taskId) {
@@ -1774,76 +1908,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         );
         log("calendar_provider_correlation_retry_verified", { profile, taskIdPreserved: true, masterIdPreserved: true, latestStateWon: true });
 
-        const discoveryComment = await providerMappingComment(
-          todoist, config.todoistProjectId, fixture.eventId, fixture.taskId,
-        );
-        if (!discoveryComment?.id) throw new Error("Calendar no-legacy discovery fixture has no exact project mapping comment to remove");
-        const discoveryMapping = await providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
-        if (!discoveryMapping?.seriesId) throw new Error("Calendar no-legacy discovery fixture has no stable series identity to preserve");
-        if (await state.getMappingByTask(profile, fixture.taskId)) {
-          throw new Error("Calendar no-legacy discovery fixture unexpectedly has a legacy mapping row");
-        }
-        await todoist.deleteComment(discoveryComment.id);
-        const eventBeforeNativeDiscovery = await calendar.getEvent(fixture.eventId);
-        const discoveryShared = eventBeforeNativeDiscovery.extendedProperties?.shared || {};
-        const discoveryLinkKeys = Object.keys(discoveryShared)
-          .filter((key) => key === "taskId" || key.startsWith("sync"));
-        if (!discoveryLinkKeys.includes("taskId") || !discoveryLinkKeys.includes("syncTaskId")) {
-          throw new Error("Calendar no-legacy discovery fixture lacks the expected shared task identifiers");
-        }
-        const unlinkedMaster = await calendar.updateSharedEventPropertiesIfUnchanged(
-          fixture.eventId, eventBeforeNativeDiscovery.etag,
-          Object.fromEntries(discoveryLinkKeys.map((key) => [key, null])),
-        );
-        if (unlinkedMaster.extendedProperties?.shared?.taskId
-          || unlinkedMaster.extendedProperties?.shared?.syncTaskId) {
-          throw new Error("Calendar no-legacy discovery write did not clear the exact provider links");
-        }
-        let nativeDiscoveryState;
-        try {
-          await poll(
-            `${profile} Calendar update rediscovers recurring task without legacy mapping`, timeoutMs,
-            async () => {
-              const [master, currentTask, mapping, stored] = await Promise.all([
-                calendar.getEvent(fixture.eventId), todoist.getTask(fixture.taskId),
-                providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
-                state.getMappingByTask(profile, fixture.taskId),
-              ]);
-              return { master, currentTask, mapping, stored };
-            },
-            ({ master, currentTask, mapping, stored }) => {
-              const shared = master.extendedProperties?.shared || {};
-              nativeDiscoveryState = {
-                master_recurring: master.recurrence?.length === 1,
-                master_task_link: shared.taskId === fixture.taskId,
-                master_sync_task_link: shared.syncTaskId === fixture.taskId,
-                task_identity_preserved: currentTask.id === fixture.taskId,
-                task_project_preserved: currentTask.project_id === config.todoistProjectId,
-                task_title_matches_master: currentTask.content === master.summary,
-                task_description_matches_master: (currentTask.description || "") === (master.description || ""),
-                task_due_recurring: Boolean(currentTask.due?.is_recurring),
-                task_due_preserved: sameProviderInstant(
-                  currentTask.due?.datetime || currentTask.due?.date, discoveryMapping.syncedDue,
-                ),
-                mapping_task_identity: mapping?.taskId === fixture.taskId,
-                mapping_master_identity: mapping?.masterEventId === fixture.eventId,
-                mapping_series_identity: mapping?.seriesId === discoveryMapping.seriesId,
-                legacy_mapping_absent: !stored,
-              };
-              return Object.values(nativeDiscoveryState).every(Boolean);
-            },
-          );
-        } catch (error) {
-          if (error instanceof AcceptanceTimeoutError && nativeDiscoveryState) {
-            throw new Error(`calendar_unlinked_series_discovery_failed:${Object.entries(nativeDiscoveryState)
-              .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
-          }
-          throw error;
-        }
-        log("calendar_recurring_candidate_recovered_without_legacy_mapping", {
-          profile, taskIdPreserved: true, masterIdPreserved: true,
-          providerLinksRestored: true, legacyMappingAbsent: true,
-        });
+        await runUnlinkedRecurringDiscovery({ profile, config, calendar, todoist, fixture, timeoutMs });
 
         const before = await todoist.getTask(fixture.taskId);
         const masterBeforeRuleEdit = await calendar.getEvent(fixture.eventId);
@@ -2350,13 +2415,16 @@ async function main() {
   const results = [];
   const initialDlqDepth = await queueDepth(sqs, process.env.SYNC_DLQ_URL);
   log("run_started", { profiles: options.profiles, cleanup: options.cleanup,
-    correlationRecoveryOnly: options.correlationRecoveryOnly, initialDlqDepth });
+    correlationRecoveryOnly: options.correlationRecoveryOnly,
+    unlinkedRecurringDiscoveryOnly: options.unlinkedRecurringDiscoveryOnly, initialDlqDepth });
 
   try {
     for (const profile of options.profiles) {
       results.push(options.correlationRecoveryOnly
         ? await runCorrelationRecoveryOnly(profile, { ...options, runTag })
-        : await runProfile(profile, { ...options, runTag }));
+        : options.unlinkedRecurringDiscoveryOnly
+          ? await runUnlinkedRecurringDiscoveryOnly(profile, { ...options, runTag })
+          : await runProfile(profile, { ...options, runTag }));
     }
     await sleep(2000);
     const finalDlqDepth = await queueDepth(sqs, process.env.SYNC_DLQ_URL);
