@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { CloudWatchLogsClient, FilterLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import { GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { StateRepository } from "../dist/repository.js";
-import { sanitizeReconciliationDiagnostics } from "./reconciliation-state-readback-logic.mjs";
+import { isReconciliationFindingEvent, sanitizeReconciliationDiagnostics } from "./reconciliation-state-readback-logic.mjs";
 
 const profiles = new Set(["antonio", "home", "work"]);
 const profile = process.env.RECONCILIATION_STATE_PROFILE || "";
@@ -20,6 +20,15 @@ const workerEventAllowlist = new Set([
   "delivery_transient_retry_scheduled",
   "delivery_failed_for_dlq",
   "delivery_dlq_handoff_failed_source_retained",
+  "calendar_snapshot_recurring_identity_conflict",
+  "calendar_snapshot_recurring_ambiguous",
+  "calendar_snapshot_unmapped_ambiguous",
+  "todoist_snapshot_reconcile_unmapped_ambiguous",
+  "todoist_snapshot_reconcile_unmapped_conflict",
+  "todoist_snapshot_reconcile_completed_owner_conflict",
+  "todoist_snapshot_reconcile_mapping_owner_conflict",
+  "todoist_snapshot_reconcile_calendar_duration_conflict",
+  "todoist_snapshot_reconcile_missing_task_conflict",
 ]);
 
 function ageMs(value, now) {
@@ -122,6 +131,7 @@ async function readWorkerEvents(state) {
       return { source: group.source, events, truncated: Boolean(nextToken) };
     }));
     const safeEvents = [];
+    const reconciliationFindings = [];
     const projectionCounts = {};
     for (const result of results) {
       let parseable = 0;
@@ -136,6 +146,22 @@ async function readWorkerEvents(state) {
         allowlisted += 1;
         if ((delivery.profile || record.profile) !== profile) continue;
         profileMatched += 1;
+        if (isReconciliationFindingEvent(record.event)) {
+          const [finding] = sanitizeReconciliationDiagnostics([{
+            action: record.event,
+            outcome: "conflict",
+            reason: record.reason,
+            taskId: record.taskId,
+            eventId: record.eventId,
+            seriesId: record.seriesId,
+            recurrenceOwner: record.recurrenceOwner,
+            detail: { mismatchCategories: record.mismatchCategories },
+          }]).records;
+          reconciliationFindings.push({
+            timestamp: Number.isFinite(entry.timestamp) ? new Date(entry.timestamp).toISOString() : null,
+            ...finding,
+          });
+        }
         const sqsDetails = record.sqs && typeof record.sqs === "object" ? record.sqs : {};
         const error = record.error && typeof record.error === "object" ? record.error : {};
         safeEvents.push({
@@ -165,6 +191,9 @@ async function readWorkerEvents(state) {
     return {
       status: "readback_completed",
       events: safeEvents.sort((left, right) => (left.timestamp || "").localeCompare(right.timestamp || "")).slice(-100),
+      reconciliationFindings: reconciliationFindings.slice(-50),
+      reconciliationFindingCount: reconciliationFindings.length,
+      reconciliationFindingsTruncated: reconciliationFindings.length > 50,
       matchedEventCounts: Object.fromEntries(results.map(result => [result.source, result.events.length])),
       projectionCounts,
       truncated: results.some(result => result.truncated),
@@ -183,29 +212,6 @@ async function readback() {
     throw new Error("Production state table and AWS region are required");
   const state = await new StateRepository().getReconciliationState(profile);
   const workerDiagnostics = await readWorkerEvents(state);
-  let reconciliationDiagnostics = { status: "not_available", count: 0, records: [], hasMore: false };
-  if (state?.generation) {
-    try {
-      const repository = new StateRepository();
-      const records = [];
-      let after;
-      for (let page = 0; page < 4; page += 1) {
-        const result = await repository.listReconciliationDiagnostics(profile, state.generation, 50, after);
-        records.push(...result.items);
-        after = result.next;
-        if (!after) break;
-      }
-      reconciliationDiagnostics = sanitizeReconciliationDiagnostics(records, Boolean(after));
-    } catch (error) {
-      reconciliationDiagnostics = {
-        status: error?.$metadata && typeof error.name === "string"
-          && /^[A-Za-z][A-Za-z0-9]{0,60}$/.test(error.name) ? `aws_${error.name}` : "read_unavailable",
-        count: 0,
-        records: [],
-        hasMore: false,
-      };
-    }
-  }
   const queues = {};
   for (const [name, url] of [["sync", process.env.SYNC_QUEUE_URL], ["dlq", process.env.SYNC_DLQ_URL]]) {
     if (!url) throw new Error("Production queue URLs are required");
@@ -229,7 +235,6 @@ async function readback() {
     profile,
     observedAt: new Date().toISOString(),
     reconciliation: safeState(state, Date.now()),
-    reconciliationDiagnostics,
     queues,
     workerDiagnostics,
   };
