@@ -300,10 +300,12 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "Home-only acceptance must not enqueue Antonio or Work reconciliations");
   assert.match(productionReconciliation, /scope === "work" \? \["work"\]/,
     "Work-only acceptance must not enqueue Antonio or Home reconciliations");
-  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.reconciliation_only != true \}\}/,
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.mapped_recurring_edit_only != true && inputs\.reconciliation_only != true \}\}/,
     "reconciliation-only acceptance must not create disposable provider fixtures");
-  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| \(inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true\)\) \}\}/,
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| \(inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.mapped_recurring_edit_only != true\)\) \}\}/,
     "the reconciliation-only path must run the existing all-profile two-pass acceptance");
+  assert.match(e2eWorkflow, /mapped_recurring_edit_only:[\s\S]*?type: boolean[\s\S]*?Run targeted mapped recurring edit diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --mapped-recurring-edit-only/,
+    "the mapped recurring guard must have an independently dispatchable live acceptance and targeted cleanup");
   assert.match(e2eWorkflow, /unlinked_recurring_discovery_only:[\s\S]*?type: boolean[\s\S]*?Run targeted unlinked weekly rediscovery diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --unlinked-recurring-discovery-only/,
     "weekly no-legacy rediscovery must be independently dispatchable with its disposable fixture cleanup");
   assert.match(e2eWorkflow, /current_occurrence_deletion_only:[\s\S]*?type: boolean[\s\S]*?Run targeted current occurrence deletion diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --current-occurrence-deletion-only/,

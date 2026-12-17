@@ -49,6 +49,11 @@ on:
         required: false
         default: false
         type: boolean
+      mapped_recurring_edit_only:
+        description: Run only the disposable mapped recurring Calendar edit acceptance and targeted cleanup
+        required: false
+        default: false
+        type: boolean
       reconciliation_only:
         description: Run only the existing two-pass reconciliation acceptance for the selected profiles
         required: false
@@ -199,7 +204,7 @@ jobs:
         with:
           role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
           role-session-name: github-actions-todoist-calendar-e2e
-          role-duration-seconds: ${{ (inputs.provider_readback_only == true || inputs.provider_readback_audit_only == true || inputs.adapter_probe_task_ids != '' || ((inputs.correlation_recovery_only == true || inputs.unlinked_recurring_discovery_only == true || inputs.current_occurrence_deletion_only == true) && inputs.reconciliation_only != true)) && 3600 || 14400 }}
+          role-duration-seconds: ${{ (inputs.provider_readback_only == true || inputs.provider_readback_audit_only == true || inputs.adapter_probe_task_ids != '' || ((inputs.correlation_recovery_only == true || inputs.unlinked_recurring_discovery_only == true || inputs.current_occurrence_deletion_only == true || inputs.mapped_recurring_edit_only == true) && inputs.reconciliation_only != true)) && 3600 || 14400 }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Resolve production queue resources
@@ -299,8 +304,16 @@ jobs:
           E2E_CLEANUP: 'true'
         run: node scripts/production-e2e.mjs --current-occurrence-deletion-only
 
+      - name: Run targeted mapped recurring edit diagnostic
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && inputs.mapped_recurring_edit_only == true && inputs.correlation_recovery_only != true && inputs.unlinked_recurring_discovery_only != true && inputs.current_occurrence_deletion_only != true && inputs.reconciliation_only != true }}
+        env:
+          E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
+          E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
+          E2E_CLEANUP: 'true'
+        run: node scripts/production-e2e.mjs --mapped-recurring-edit-only
+
       - name: Run full provider journey
-        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true && inputs.unlinked_recurring_discovery_only != true && inputs.current_occurrence_deletion_only != true && inputs.reconciliation_only != true }}
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && inputs.correlation_recovery_only != true && inputs.unlinked_recurring_discovery_only != true && inputs.current_occurrence_deletion_only != true && inputs.mapped_recurring_edit_only != true && inputs.reconciliation_only != true }}
         env:
           E2E_PROFILE: ${{ inputs.profile || 'antonio' }}
           E2E_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
@@ -308,7 +321,7 @@ jobs:
         run: node scripts/production-e2e.mjs
 
       - name: Verify two consecutive clean reconciliations for every profile
-        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && (inputs.reconciliation_only == true || (inputs.correlation_recovery_only != true && inputs.unlinked_recurring_discovery_only != true && inputs.current_occurrence_deletion_only != true)) }}
+        if: ${{ inputs.provider_readback_only != true && inputs.adapter_probe_task_ids == '' && (inputs.reconciliation_only == true || (inputs.correlation_recovery_only != true && inputs.unlinked_recurring_discovery_only != true && inputs.current_occurrence_deletion_only != true && inputs.mapped_recurring_edit_only != true)) }}
         env:
           RECONCILIATION_ACCEPTANCE_TIMEOUT_MS: '12600000'
           RECONCILIATION_PROFILES: ${{ inputs.reconciliation_scope || 'all' }}
