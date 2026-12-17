@@ -43,6 +43,24 @@ retires terminal, abandoned, or stale controls before allowing reconciliation
 to continue. Treat it as transient concurrency safety. Do not remove the
 checks wholesale when removing persistent conflict/fence dependencies.
 
+## Mapping lookup call sites
+
+The source call-site audit distinguishes test compatibility from production
+correlation:
+
+| Source | DynamoDB mapping use | Production behavior |
+| --- | --- | --- |
+| `src/reconciliation.ts` | `legacyMappingByTask`, `legacyMappingByEvent`, and `providerMappings` can read `StateRepository` mapping indexes. | These fallback branches are behind `isLegacyTestAdapter()`. Real Todoist clients require project-comment reads and do not fall back to DynamoDB. |
+| `src/sync.ts` | `legacyMappingByTask`, `legacyMappingByEvent`, provider ownership inventory, recurrence-link discovery, and `putMapping` support state-backed adapters. | State fallback and `putMapping` are test-adapter-only. Production mapping lookup reads Todoist project comments and Calendar shared properties. |
+| `src/future-split-execution.ts` | Can read task/event mapping indexes when verifying a future-series split. | The DDB branch is limited to unit tests without `providerClients`; deployed callers provide provider clients and inspect project comments across configured profiles. |
+| `src/manual-intervention.ts` | Can read task/event indexes for missing provider APIs. | The fallback is limited to legacy test adapters; production repair correlation uses provider-native links. |
+| `src/repository.ts` | Mapping indexes and recurrence links are created and condition-checked in repository operations; retirement, deletion, and recovery methods still use exact rows as CAS operands or safety barriers. | These writes/reads remain active operational dependencies and require path-by-path replacement or explicit classification as minimal transient safety state. |
+
+This means the ordinary production reconciliation path no longer needs
+DynamoDB mapping lookup as its authority. It does **not** prove that mapping or
+recurrence rows can be deleted: repository retirement/recovery transactions
+and unfinished provider cleanup paths still observe them.
+
 ## Evidence and remaining work
 
 - [PR #785](https://github.com/antonio1000homens/todoist-calendar-sync/pull/785)
