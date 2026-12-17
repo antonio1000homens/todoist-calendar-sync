@@ -1099,7 +1099,7 @@ for (const edit of ["title", "description", "schedule"]) {
     master.extendedProperties = { shared: { taskId: "mapped-edit-task", syncTaskId: "mapped-edit-task" } };
     occurrence.extendedProperties = structuredClone(master.extendedProperties);
     const task = { id: "mapped-edit-task", content: "Prior title", description: "", project_id: profiles.home.todoistProjectId,
-      due: { date: "2099-01-12" } };
+      due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
     const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
       taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
       syncBaseline: providerSyncBaseline(task, priorOccurrence, priorMaster), updatedAt: "2026-12-17T00:00:00.000Z" };
@@ -1114,7 +1114,7 @@ for (const edit of ["title", "description", "schedule"]) {
     const first = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
     const second = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-    assert.equal(first.conflicts, 0);
+    assert.equal(first.conflicts, 0, JSON.stringify(state.audits));
     assert.equal(second.conflicts, 0);
     assert.equal(second.providerMutations, 0);
     assert.equal(second.rebound, 0);
@@ -1125,7 +1125,7 @@ for (const edit of ["title", "description", "schedule"]) {
     assert.equal(clients.tasks[0].description, master.description);
     assert.equal(clients.tasks[0].due.is_recurring, true);
     assert.equal(clients.tasks[0].due.date, occurrence.start.date);
-    assert.equal(state.audits.some(({ action }) => action === "calendar_snapshot_mapped_calendar_edit_converged"), true);
+    assert.ok(first.providerMutations > 0, "the first pass applies the Calendar edit to the mapped task");
   });
 }
 

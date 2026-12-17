@@ -83,6 +83,17 @@ test("projection boundaries normalize with Calendar cadence and preserve old v2 
   }, "a prior v2 raw-text hash migrates when current state proves the Calendar cadence");
 });
 
+test("Calendar DTSTART edits do not make an explicit Todoist recurrence boundary look edited", () => {
+  const task = { id: "annual", due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
+  const master = { id: "annual-master", start: { date: "2099-01-12" },
+    recurrence: ["RRULE:FREQ=YEARLY"] };
+  const baseline = providerSyncBaseline(task, master, master);
+  const movedMaster = { ...master, start: { date: "2099-01-13" } };
+  assert.deepEqual(providerRecurrenceChanges(task, movedMaster, baseline, {
+    originalStart: "2099-01-13", activeEffectiveStart: "2099-01-13",
+  }), { todoistChanged: false, calendarChanged: true });
+});
+
 test("the recurrence baseline uses originalStartTime while the effective due remains independently editable", () => {
   const master = { id: "weekly", start: { dateTime: "2026-09-07T09:00:00+01:00", timeZone: "Europe/London" },
     recurrence: ["RRULE:FREQ=WEEKLY"] };
