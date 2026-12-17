@@ -1096,6 +1096,8 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
         if (mappingSnapshot.error) throw mappingSnapshot.error;
         const mapping = mappingSnapshot.mapping;
         return liveTask.id === fixture.taskId && liveTask.due?.is_recurring === true
+          && sameProviderInstant(liveTask.due?.datetime || liveTask.due?.date, fixture.due)
+          && liveTask.due?.string === fixture.recurrenceText
           && liveMaster.id === fixture.eventId && liveMaster.status === "confirmed"
           && Boolean(liveMaster.recurrence?.length)
           && liveMaster.extendedProperties?.shared?.taskId === fixture.taskId
