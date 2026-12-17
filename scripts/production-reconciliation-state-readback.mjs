@@ -89,7 +89,7 @@ function parseWorkerLogRecord(message) {
   return undefined;
 }
 
-async function readWorkerEvents() {
+async function readWorkerEvents(state) {
   const prefix = process.env.RESOURCE_NAME_PREFIX;
   if (!prefix || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
   const groups = [
@@ -142,6 +142,11 @@ async function readWorkerEvents() {
           source: result.source,
           event: record.event,
           deliveryKind: ["calendar", "todoist", "reconcile", "slack"].includes(delivery.kind) ? delivery.kind : null,
+          generationMatchesCurrent: typeof delivery.reconcile?.generation === "string"
+            && typeof state?.generation === "string" ? delivery.reconcile.generation === state.generation : null,
+          deliveryIdMatchesCurrent: typeof delivery.id === "string"
+            && typeof state?.lastDeliveryId === "string" ? delivery.id === state.lastDeliveryId : null,
+          currentStatePending: state?.pending === true,
           receiveCount: Number.isFinite(sqsDetails.receiveCount) ? sqsDetails.receiveCount : null,
           errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name) ? error.name : null,
           errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code) ? error.code : null,
@@ -170,7 +175,7 @@ async function readback() {
   if (!process.env.STATE_TABLE_NAME || !process.env.AWS_REGION)
     throw new Error("Production state table and AWS region are required");
   const state = await new StateRepository().getReconciliationState(profile);
-  const workerDiagnostics = await readWorkerEvents();
+  const workerDiagnostics = await readWorkerEvents(state);
   const queues = {};
   for (const [name, url] of [["sync", process.env.SYNC_QUEUE_URL], ["dlq", process.env.SYNC_DLQ_URL]]) {
     if (!url) throw new Error("Production queue URLs are required");
