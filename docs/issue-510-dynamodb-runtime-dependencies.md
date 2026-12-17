@@ -1,0 +1,64 @@
+# Issue #510 DynamoDB runtime dependency audit
+
+This is a static source audit to guide the provider-native correlation cutover.
+It does not authorize production state removal. The only production table
+inventory completed so far was a bounded partial read; exact key and profile
+counts are still missing. The [read-only state allowlist in PR #784](https://github.com/antonio1000homens/todoist-calendar-sync/blob/codex/510-readonly-state-inventory/docs/issue-510-dynamodb-cutover-readonly-allowlist.md)
+and [issue #510](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510)
+carry the related evidence.
+
+## Reconciliation baseline rows
+
+Production reconciliation now reads and writes its baseline through the
+Todoist project mapping comment (`Mapping.syncBaseline`). The former
+`DynamoReconciliationStore` had no production callers and has been removed.
+The following source paths still access historical
+`BASELINE#<profile>#TASK#<taskId>/RECONCILE` rows:
+
+| Source | Current use | Cutover requirement |
+| --- | --- | --- |
+| `src/repository.ts` | Verified deletion purge includes the baseline key; standalone, occurrence, orphan, and finite-series retirement read, condition, and/or delete baseline rows; missing-Calendar-comment retirement fences exact historical baseline contents. | Replace any decision input with the exact provider mapping and fresh provider reads. Preserve reservation CAS, completion proof, erasure barriers, cross-profile checks, and seven-day retention. Remove baseline-key transaction operands only after their safety role has a verified replacement. |
+| `src/cancelled-annual-recovery.ts` | Recovery reads the row and conditionally deletes it while replacing a cancelled annual mapping. | Keep the source-version and active-repair checks; remove the baseline read/delete only after confirming the provider mapping baseline fully covers its stale-state protection. |
+| `src/completed-history-cleanup.ts` | Maintenance cleanup refuses retirement if a baseline is invalid/newer than completion, then deletes the observed row. | This is a maintenance path, not ordinary reconciliation. Decide whether to retire the legacy row through the reviewed cutover or remove this obsolete guard; retain exact completion certificate and TTL protections. |
+| `src/review-store.ts` | Verified-deletion review cleanup checks for cross-profile baseline references and conditionally deletes matching-profile rows. | Reconcile this with the exact provider-identity inventory and existing cross-profile mapping checks before dropping the check/delete. |
+
+A source-wide search on 2026-12-17 found no production `Put` or `Update` for
+these baseline keys. This means the rows appear to be legacy state, but does
+not prove the production table contains no newer or unexpected rows. It also
+does not make the guards safe to remove: stale rows may still be consulted by
+the code above.
+
+## Mapping and recurrence rows
+
+Normal synchronization persists mapping correlation in Todoist project
+comments and Calendar extended properties. DynamoDB mapping and recurrence
+rows remain in `src/repository.ts` for recovery, verified deletion, retirement,
+cross-profile exclusion, repair, and concurrency transactions. They are not
+safe to remove as a family until each call path is either converted to fresh
+provider correlation or retained as explicitly minimal operational state.
+
+`syncBlocked()` delegates to `SyncControls.blockedForReconciliation()`. That
+path admits the exact review identity and checks active repair controls; it
+retires terminal, abandoned, or stale controls before allowing reconciliation
+to continue. Treat it as transient concurrency safety. Do not remove the
+checks wholesale when removing persistent conflict/fence dependencies.
+
+## Evidence and remaining work
+
+- [PR #785](https://github.com/antonio1000homens/todoist-calendar-sync/pull/785)
+  removes the unused DynamoDB reconciliation baseline store. Its CI passed on
+  `7aec90384b0b806cc696033f97b92b8cffe48147`.
+- [PR #784](https://github.com/antonio1000homens/todoist-calendar-sync/pull/784)
+  contains the low-rate sanitized inventory runner and key-family candidates.
+  Its production workflow has not run because the current Actions role lacks
+  the proposed table-scoped `dynamodb:Scan` permission; the bootstrap change
+  is pending review/application.
+- No production data was deleted by this work. The bounded prior Scan is not a
+  complete inventory and does not approve exact keys for deletion.
+- Remaining implementation: replace active candidate-family dependencies,
+  verify all runtime entry points, complete a sanitized paginated inventory,
+  and only then coordinate worker-suspended removal of exact reviewed keys.
+- Remaining acceptance gaps include recurrence/partial-write coverage and
+  BAU-owned live conflicts/backlog. Do not repeat production E2E or
+  reconciliation without a specific evidenced failure and explicit owner
+  direction; do not repeat the completed all-profile cutover.
