@@ -783,6 +783,9 @@ async function runCurrentOccurrenceDeletionOnly(profile, { timeoutMs, runTag }) 
 }
 
 async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
+  if (profile !== "antonio") {
+    throw new Error("Mapped recurring edit acceptance is restricted to the antonio profile");
+  }
   const config = profiles[profile];
   const calendar = new GoogleCalendar(await googleCredentials(profile), config.calendarId);
   const todoist = new Todoist(await todoistToken(profile));

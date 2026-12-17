@@ -306,6 +306,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "the reconciliation-only path must run the existing all-profile two-pass acceptance");
   assert.match(e2eWorkflow, /mapped_recurring_edit_only:[\s\S]*?type: boolean[\s\S]*?Run targeted mapped recurring edit diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --mapped-recurring-edit-only/,
     "the mapped recurring guard must have an independently dispatchable live acceptance and targeted cleanup");
+  assert.match(productionE2e, /async function runMappedRecurringEditOnly\(profile,[\s\S]*?if \(profile !== "antonio"\)[\s\S]*?Mapped recurring edit acceptance is restricted to the antonio profile/,
+    "mapped recurring edit acceptance must not create disposable fixtures outside the authorized Antonio profile");
   assert.match(e2eWorkflow, /unlinked_recurring_discovery_only:[\s\S]*?type: boolean[\s\S]*?Run targeted unlinked weekly rediscovery diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --unlinked-recurring-discovery-only/,
     "weekly no-legacy rediscovery must be independently dispatchable with its disposable fixture cleanup");
   assert.match(e2eWorkflow, /current_occurrence_deletion_only:[\s\S]*?type: boolean[\s\S]*?Run targeted current occurrence deletion diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --current-occurrence-deletion-only/,
