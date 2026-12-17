@@ -56,19 +56,17 @@ function normalizedRuleShape(semantic: NonNullable<ReturnType<typeof classifyTod
     semantic.count || null, semantic.until || null];
 }
 
-function semanticTodoistRecurrence(task: TodoistTask, occurrenceStart?: string): unknown {
+function semanticTodoistRecurrence(
+  task: TodoistTask, seriesMaster?: CalendarEvent, occurrenceStart?: string, boundaryIndependent = false,
+): unknown {
   if (!task.due?.is_recurring) return null;
   const due = task.due.datetime || task.due.date;
   const boundary = parseTodoistStartBoundary(task.due.string || "");
-  // An explicit Todoist start boundary is part of the recurrence rule. Use
-  // it as the parser anchor so a Calendar DTSTART edit cannot make an
-  // unchanged Todoist rule look different just because the occurrence's
-  // originalStartTime moved with the series. Preserve the due's local time
-  // when classifying timed rules.
   const boundaryDate = boundary.startDate || (boundary.startMonthDay && due
     ? `${due.slice(0, 4)}-${boundary.startMonthDay}` : undefined);
   const dueTime = due?.includes("T") ? due.slice(due.indexOf("T")) : "";
-  const start = boundaryDate ? `${boundaryDate}${dueTime}` : occurrenceStart || due;
+  const start = boundaryIndependent && boundaryDate
+    ? `${boundaryDate}${dueTime}` : occurrenceStart || due;
   if (!start) return normalizedText(task.due.string) || null;
   if (boundary.invalid) return { invalidProjectionBoundary: normalizedText(task.due.string) };
   const parsed = classifyTodoistRule(todoistRuleExpression(task.due.string || "", boundary), {
@@ -76,6 +74,15 @@ function semanticTodoistRecurrence(task: TodoistTask, occurrenceStart?: string):
   }).semantic;
   if (!parsed) return normalizedText(task.due.string) || null;
   const anchor = recurrenceCivilAnchor(start, task.due.timezone);
+  if (boundary.hasBoundary && !boundaryIndependent) {
+    const masterStart = seriesMaster?.start?.dateTime || seriesMaster?.start?.date;
+    const calendar = masterStart && seriesMaster?.recurrence?.length === 1
+      ? classifyCalendarRule(seriesMaster.recurrence[0], {
+        start: masterStart, timeZone: seriesMaster.start?.timeZone || task.due.timezone,
+      }).semantic : undefined;
+    if (!anchor || !calendar || !recurrenceStartBoundaryMatches(boundary, calendar, anchor.date))
+      return { invalidProjectionBoundary: normalizedText(task.due.string) };
+  }
   return { rule: normalizedRuleShape(parsed),
     dateOnly: Boolean(anchor && !anchor.time), localTime: parsed.localTime || null,
     timeZone: parsed.timeZone || null };
@@ -126,8 +133,8 @@ export function sameTodoistOccurrenceCadence(
 ): boolean {
   return Boolean(previous.due?.is_recurring && current.due?.is_recurring && previous.due.string
     && (previous.due.timezone || null) === (current.due.timezone || null)
-    && hash(semanticTodoistRecurrence(previous, originalStart))
-      === hash(semanticTodoistRecurrence(current, originalStart)));
+    && hash(semanticTodoistRecurrence(previous, master, originalStart))
+      === hash(semanticTodoistRecurrence(current, master, originalStart)));
 }
 
 /** Hash only the minimal state needed to recognize provider edits and echoes. */
@@ -151,7 +158,7 @@ export function providerSyncBaseline(
   // exact master supplies an immutable occurrence anchor.
   const originalStart = event.recurringEventId === seriesMaster.id
     ? event.originalStartTime?.dateTime || event.originalStartTime?.date : undefined;
-  const recurrence = semanticTodoistRecurrence(task, originalStart);
+  const recurrence = semanticTodoistRecurrence(task, seriesMaster, originalStart);
   const calendarRecurrence = semanticCalendarRecurrence(seriesMaster);
   return {
     version: 2,
@@ -182,12 +189,20 @@ export function providerRecurrenceChanges(
   if (!baseline?.todoist.recurrence || !baseline.calendar.recurrence) return undefined;
   const todoistRule = baseline.version === 1
     ? task.due?.is_recurring ? normalizedText(task.due.string) || null : null
-    : semanticTodoistRecurrence(task, occurrence?.originalStart);
+    : semanticTodoistRecurrence(task, master, occurrence?.originalStart);
   const calendarRule = baseline.version === 1
     ? master.recurrence?.length ? [...master.recurrence] : null
     : semanticCalendarRecurrence(master);
   const calendarChanged = hash(calendarRule) !== baseline.calendar.recurrence;
   let todoistChanged = hash(todoistRule) !== baseline.todoist.recurrence;
+  // A changed Calendar DTSTART can invalidate a projected Todoist boundary
+  // even though Todoist did not change. Only discount that mismatch when the
+  // due and the boundary-independent recurrence shape still match the stored
+  // baseline; all Todoist edits and uncertain baselines remain visible.
+  if (todoistChanged && calendarChanged && baseline.version === 2
+    && baseline.todoist.due === providerSyncBaseline(task, master).todoist.due
+    && hash(semanticTodoistRecurrence(task, master, occurrence?.originalStart, true))
+      === baseline.todoist.recurrence) todoistChanged = false;
   // Older v2 baselines sometimes hashed a raw start phrase because the
   // semantic parser did not yet understand provider projection boundaries.
   // If Calendar itself is unchanged and the current task proves that exact
@@ -196,6 +211,6 @@ export function providerRecurrenceChanges(
     && (todoistMatchesCalendarCadence(task, master, occurrence?.originalStart)
       // Existing v2 comments hashed the effective due at the time of sync.
       || Boolean(occurrence?.activeEffectiveStart && baseline.todoist.recurrence
-        === hash(semanticTodoistRecurrence(task, occurrence.activeEffectiveStart))))) todoistChanged = false;
+        === hash(semanticTodoistRecurrence(task, master, occurrence.activeEffectiveStart))))) todoistChanged = false;
   return { todoistChanged, calendarChanged };
 }
