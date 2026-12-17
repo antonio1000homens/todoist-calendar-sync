@@ -596,6 +596,7 @@ test("Calendar series rule edit updates the exact native Todoist task in place",
   state.storeMapping({ ...mappingFromLink(link), projectId: profiles[PROFILE].todoistProjectId,
     calendarId: profiles[PROFILE].calendarId });
   const clients = fakeClients(state, [current, next], tasks, undefined, [master]);
+  clients.todoist.listTasks = async () => { throw new Error("exact provider mapping must not trigger candidate inventory"); };
   const sync = new Synchronizer(state, undefined, async () => clients);
   assert.ok((await sync.providerMappingByTask(PROFILE, task.id, clients.todoist))?.syncBaseline);
 

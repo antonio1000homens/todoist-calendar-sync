@@ -5118,9 +5118,11 @@ export class Synchronizer {
         if (Number((error as { status?: number }).status) !== 404) throw error;
       }
     }
-    const projectTasks = await todoist.listTasks(profiles[delivery.profile].todoistProjectId);
+    const needsRecurringCandidateDiscovery = !task && !existing && !sharedTaskIds.length && calendarRecurrence;
+    const projectTasks = needsRecurringCandidateDiscovery
+      ? await todoist.listTasks(profiles[delivery.profile].todoistProjectId) : [];
     let discoveredTaskCandidate = false;
-    if (!task && !existing && !sharedTaskIds.length && calendarRecurrence) {
+    if (needsRecurringCandidateDiscovery) {
       const compatible = await discoverCompatibleTodoistRecurringCandidatesForCalendar(master,
         calendarRecurrence, calendarTimeZone, projectTasks, delivery.profile, calendar);
       if (compatible.length > 1) {
