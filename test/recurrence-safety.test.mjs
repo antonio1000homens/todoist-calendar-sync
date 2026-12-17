@@ -2144,8 +2144,12 @@ for (const initialStatus of ["confirmed", "cancelled"]) {
     const state = new FakeState(link);
     const purges = [];
     state.purgeDeletedPair = async input => { purges.push(input); return true; };
-    const tasks = new Map();
-    const clients = fakeClients(state, [occurrence], tasks, undefined, [master]);
+    const separateTask = { id: `separate-task-${initialStatus}`, content: "Unrelated active task",
+      project_id: profiles[PROFILE].todoistProjectId, due: { date: "2027-01-09" } };
+    const separateEvent = { id: `separate-event-${initialStatus}`, status: "confirmed",
+      summary: separateTask.content, start: { date: "2027-01-09" }, etag: "separate-event-etag" };
+    const tasks = new Map([[separateTask.id, separateTask]]);
+    const clients = fakeClients(state, [occurrence], tasks, undefined, [master, separateEvent]);
     const sync = new Synchronizer(state, undefined, async () => clients);
 
     await sync.process({
@@ -2161,6 +2165,9 @@ for (const initialStatus of ["confirmed", "cancelled"]) {
     assert.equal(clients.events.get(MASTER).status, "confirmed");
     assert.deepEqual(clients.events.get(MASTER).recurrence, master.recurrence);
     assert.equal(tasks.has(taskId), false, "a deleted Todoist task is never recreated");
+    assert.deepEqual(tasks.get(separateTask.id), separateTask);
+    assert.deepEqual(clients.events.get(separateEvent.id), separateEvent,
+      "the independent active task/event pair is left unchanged");
     assert.deepEqual(purges, [{ profile: PROFILE, taskId, eventIds: [occurrence.id, MASTER], seriesIds: [SERIES, MASTER] }]);
     assert.equal(clients.projectComments.filter(comment => comment.is_deleted !== true).length, 0);
     assert.equal(state.audits.at(-1).action, "todoist_deleted_calendar_occurrence");
