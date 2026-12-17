@@ -22,6 +22,7 @@ import {
   todoistRecurrenceToRrule,
 } from "./todoist-recurrence.js";
 import { protectUnmappedCompletedHistory } from "./completed-history-policy.js";
+import { deleteMappedCalendarOccurrence } from "./calendar-occurrence-deletion.js";
 import { hasLegacyRawMetadata, mirroredMetadataBaseline, mirroredMetadataHash, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline, sameTodoistOccurrenceCadence, todoistMatchesCalendarCadence } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
@@ -6562,59 +6563,13 @@ export class Synchronizer {
       // state. Series-level mappings use eventId === masterEventId and retain
       // the whole-series deletion behavior below.
       if (lifecycle.reason === "deleted" && mapping && isCalendarNativeSeries(mapping)
-        && mapping.masterEventId && !task?.due?.is_recurring) {
+        && mapping.masterEventId && task && !task.due?.is_recurring) {
         if (!task || task.id !== mapping.taskId) throw new Error("Occurrence deletion task identity is unavailable");
         const deletedTaskId = task.id;
-        const master = await calendar.getEvent(mapping.masterEventId);
-        const seriesIdentityMatches = master.id === mapping.masterEventId
-          && (mapping.seriesId === master.iCalUID || mapping.seriesId === master.id);
-        const dueAnchor = taskDateTime(task) || task.due?.date || mapping.syncedDue;
-        if (!seriesIdentityMatches || master.status !== "confirmed" || master.recurringEventId
-          || !master.recurrence?.length || !dueAnchor) {
-          throw new Error("Exact Calendar series identity for occurrence deletion could not be verified");
-        }
-        let occurrenceId = mapping.eventId !== mapping.masterEventId ? mapping.eventId : undefined;
-        if (!occurrenceId) {
-          const candidates = (await listBoundedRecurrenceInstances(calendar, master.id, dueAnchor)).filter(event => {
-            const originalStart = event.originalStartTime?.dateTime || event.originalStartTime?.date;
-            const effectiveStart = event.start?.dateTime || event.start?.date;
-            return event.recurringEventId === master.id && [originalStart, effectiveStart]
-              .some(value => value && sameOccurrenceStart(dueAnchor, value));
-          });
-          if (candidates.length !== 1) throw new Error("Deleted Todoist task did not resolve to one exact Calendar occurrence");
-          occurrenceId = candidates[0].id;
-        }
-        const occurrence = await calendar.getEvent(occurrenceId);
-        const occurrenceStart = occurrence.originalStartTime?.dateTime || occurrence.originalStartTime?.date;
-        const effectiveStart = occurrence.start?.dateTime || occurrence.start?.date;
-        const expectedStarts = [mapping.originalStart, taskDateTime(task), task.due?.date, mapping.syncedDue]
-          .filter((value): value is string => Boolean(value));
-        const sharedTaskIds = [occurrence.extendedProperties?.shared?.taskId,
-          occurrence.extendedProperties?.shared?.syncTaskId].filter((id): id is string => Boolean(id));
-        if (occurrence.id !== occurrenceId || occurrence.recurringEventId !== master.id || !occurrenceStart
-          || !expectedStarts.some(value => sameOccurrenceStart(value, occurrenceStart)
-            || Boolean(effectiveStart && sameOccurrenceStart(value, effectiveStart)))
-          || sharedTaskIds.some(id => id !== deletedTaskId)) {
-          throw new Error("Exact Calendar occurrence deletion identity could not be verified");
-        }
-        let occurrenceDeleted = occurrence.status === "cancelled";
-        if (!occurrenceDeleted) {
-          await calendar.deleteEvent(occurrence.id).catch((error: unknown) => {
-            if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
-          });
-          try {
-            const readback = await calendar.getEvent(occurrence.id);
-            if (readback.id !== occurrence.id || readback.recurringEventId !== master.id
-              || readback.status !== "cancelled") {
-              throw new Error("Calendar occurrence deletion did not verify");
-            }
-            occurrenceDeleted = true;
-          } catch (error) {
-            if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
-            occurrenceDeleted = true;
-          }
-        }
-        if (!occurrenceDeleted) throw new Error("Calendar occurrence deletion did not verify");
+        const { master, occurrence, alreadyCancelled } = await deleteMappedCalendarOccurrence({
+          calendar, mapping, taskId: deletedTaskId,
+          due: taskDateTime(task) || task.due?.date,
+        });
         await this.purgeDeletedPair({ profile: delivery.profile, taskId: task.id,
           eventIds: [occurrence.id, master.id],
           seriesIds: [mapping.seriesId, master.id].filter((id): id is string => Boolean(id)) });
@@ -6622,10 +6577,10 @@ export class Synchronizer {
           profile: delivery.profile, projectId: profiles[delivery.profile].todoistProjectId, taskId: deletedTaskId,
           eventIds: [occurrence.id, master.id],
         });
-        if (occurrence.status !== "cancelled") await this.state.recordMutation?.(delivery.profile);
+        if (!alreadyCancelled) await this.state.recordMutation?.(delivery.profile);
         return this.state.audit(delivery.profile, "todoist_deleted_calendar_occurrence", {
           taskId: task.id, eventId: occurrence.id, masterEventId: master.id,
-          alreadyCancelled: occurrence.status === "cancelled",
+          alreadyCancelled,
         });
       }
       if (!mapping) {

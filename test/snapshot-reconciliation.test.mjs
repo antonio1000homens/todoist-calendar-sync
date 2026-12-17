@@ -282,6 +282,9 @@ function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, p
             return stored;
           },
           async deleteEvent(eventId) { calendarDeletes.push(eventId); calendarEvents.delete(eventId); },
+          async listInstancesInWindow(masterId) {
+            return [...calendarEvents.values()].filter(value => value.recurringEventId === masterId);
+          },
         },
       };
     },
@@ -308,6 +311,31 @@ function makeReconciler({ state, store, clients, repairs = [], reconcileRecurren
     reconcileRecurrence || (async () => {}),
   );
 }
+
+test("ordinary snapshot reconciliation retires a deleted one-off task's exact Calendar occurrence", async () => {
+  const due = "2027-01-05";
+  const master = event({ id: "master-1", iCalUID: "series-1", start: { date: "2025-01-05" },
+    recurrence: ["RRULE:FREQ=YEARLY;WKST=TU;UNTIL=20280104"] });
+  const occurrence = event({ id: "instance-1", recurringEventId: master.id, status: "confirmed",
+    originalStartTime: { date: due }, start: { date: due }, extendedProperties: { shared: { taskId: "task-1" } } });
+  const oneOff = task({ due: { date: due, is_recurring: false } });
+  const m = { ...mapping(), eventId: master.id, masterEventId: master.id, seriesId: "series-1",
+    syncedDue: due, syncBaseline: providerSyncBaseline(oneOff, occurrence, master) };
+  const state = new FakeState(m);
+  state.mutationAllowed = async () => true;
+  state.purgeDeletedPairWithOutcome = async () => ({ ok: true });
+  const events = new Map([[master.id, master], [occurrence.id, occurrence]]);
+  const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: events });
+  const store = new FakeStore(m);
+  const result = await makeReconciler({ state, store, clients }).reconcile("home");
+  assert.equal(result.counts.deleted_retired, 1);
+  assert.equal(events.has(master.id), true);
+  assert.equal(events.has(occurrence.id), false);
+  assert.deepEqual(clients.metrics.calendarDeletes, [occurrence.id]);
+  assert.deepEqual(clients.metrics.calendarUpdates, []);
+  assert.deepEqual(clients.metrics.todoistUpdates, []);
+  assert.equal(store.baselines.has(`home:${m.taskId}`), false);
+});
 
 test("runtime snapshot mapping lookups never consult DynamoDB correlation rows", async () => {
   let legacyReads = 0;
