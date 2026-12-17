@@ -1799,23 +1799,47 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           || unlinkedMaster.extendedProperties?.shared?.syncTaskId) {
           throw new Error("Calendar no-legacy discovery write did not clear the exact provider links");
         }
-        await poll(
-          `${profile} Calendar update rediscovers recurring task without legacy mapping`, timeoutMs,
-          async () => {
-            const [master, currentTask, mapping, stored] = await Promise.all([
-              calendar.getEvent(fixture.eventId), todoist.getTask(fixture.taskId),
-              providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
-              state.getMappingByTask(profile, fixture.taskId),
-            ]);
-            return { master, currentTask, mapping, stored };
-          },
-          ({ master, currentTask, mapping, stored }) => master.recurrence?.length === 1
-            && master.extendedProperties?.shared?.taskId === fixture.taskId
-            && master.extendedProperties?.shared?.syncTaskId === fixture.taskId
-            && currentTask.id === fixture.taskId && currentTask.due?.is_recurring
-            && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
-            && mapping.seriesId === discoveryMapping.seriesId && !stored,
-        );
+        let nativeDiscoveryState;
+        try {
+          await poll(
+            `${profile} Calendar update rediscovers recurring task without legacy mapping`, timeoutMs,
+            async () => {
+              const [master, currentTask, mapping, stored] = await Promise.all([
+                calendar.getEvent(fixture.eventId), todoist.getTask(fixture.taskId),
+                providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+                state.getMappingByTask(profile, fixture.taskId),
+              ]);
+              return { master, currentTask, mapping, stored };
+            },
+            ({ master, currentTask, mapping, stored }) => {
+              const shared = master.extendedProperties?.shared || {};
+              nativeDiscoveryState = {
+                master_recurring: master.recurrence?.length === 1,
+                master_task_link: shared.taskId === fixture.taskId,
+                master_sync_task_link: shared.syncTaskId === fixture.taskId,
+                task_identity_preserved: currentTask.id === fixture.taskId,
+                task_project_preserved: currentTask.project_id === config.todoistProjectId,
+                task_title_matches_master: currentTask.content === master.summary,
+                task_description_matches_master: (currentTask.description || "") === (master.description || ""),
+                task_due_recurring: Boolean(currentTask.due?.is_recurring),
+                task_due_preserved: sameProviderInstant(
+                  currentTask.due?.datetime || currentTask.due?.date, discoveryMapping.syncedDue,
+                ),
+                mapping_task_identity: mapping?.taskId === fixture.taskId,
+                mapping_master_identity: mapping?.masterEventId === fixture.eventId,
+                mapping_series_identity: mapping?.seriesId === discoveryMapping.seriesId,
+                legacy_mapping_absent: !stored,
+              };
+              return Object.values(nativeDiscoveryState).every(Boolean);
+            },
+          );
+        } catch (error) {
+          if (error instanceof AcceptanceTimeoutError && nativeDiscoveryState) {
+            throw new Error(`calendar_unlinked_series_discovery_failed:${Object.entries(nativeDiscoveryState)
+              .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+          }
+          throw error;
+        }
         log("calendar_recurring_candidate_recovered_without_legacy_mapping", {
           profile, taskIdPreserved: true, masterIdPreserved: true,
           providerLinksRestored: true, legacyMappingAbsent: true,
