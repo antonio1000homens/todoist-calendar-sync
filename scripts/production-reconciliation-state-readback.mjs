@@ -1,4 +1,5 @@
 import { writeFile } from "node:fs/promises";
+import { CloudWatchLogsClient, FilterLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import { GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { StateRepository } from "../dist/repository.js";
 
@@ -6,6 +7,19 @@ const profiles = new Set(["antonio", "home", "work"]);
 const profile = process.env.RECONCILIATION_STATE_PROFILE || "";
 const resultFile = process.env.RECONCILIATION_STATE_RESULT_FILE || "reconciliation-state-readback.json";
 const sqs = new SQSClient({});
+const logEvents = new CloudWatchLogsClient({});
+const workerEventAllowlist = new Set([
+  "reconciliation_started",
+  "reconciliation_stale_or_completed_skipped",
+  "reconciliation_completed",
+  "delivery_started",
+  "delivery_completed",
+  "delivery_completed_with_queued_continuation",
+  "delivery_completed_with_deferred_continuation",
+  "delivery_transient_retry_scheduled",
+  "delivery_failed_for_dlq",
+  "delivery_dlq_handoff_failed_source_retained",
+]);
 
 function ageMs(value, now) {
   if (typeof value !== "string") return null;
@@ -54,11 +68,73 @@ function safeState(state, now) {
   };
 }
 
+async function readWorkerEvents() {
+  const prefix = process.env.RESOURCE_NAME_PREFIX;
+  if (!prefix || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
+  const groups = [
+    { name: `/aws/lambda/${prefix}-worker-production`, source: "worker" },
+    { name: `/aws/lambda/${prefix}-reconciler-production`, source: "reconciler" },
+  ];
+  try {
+    const startTime = Date.now() - 24 * 60 * 60 * 1000;
+    const pattern = `{ $.delivery.profile = "${profile}" || $.profile = "${profile}" }`;
+    const results = await Promise.all(groups.map(async group => {
+      const events = [];
+      let nextToken;
+      for (let page = 0; page < 5; page += 1) {
+        const response = await logEvents.send(new FilterLogEventsCommand({
+          logGroupName: group.name,
+          startTime,
+          filterPattern: pattern,
+          limit: 1000,
+          nextToken,
+        }));
+        events.push(...(response.events || []));
+        if (!response.nextToken || response.nextToken === nextToken) {
+          nextToken = undefined;
+          break;
+        }
+        nextToken = response.nextToken;
+      }
+      return { source: group.source, events, truncated: Boolean(nextToken) };
+    }));
+    const safeEvents = results.flatMap(result => result.events.flatMap(entry => {
+      let record;
+      try { record = JSON.parse(entry.message || ""); } catch { return []; }
+      const delivery = record.delivery && typeof record.delivery === "object" ? record.delivery : {};
+      const sqsDetails = record.sqs && typeof record.sqs === "object" ? record.sqs : {};
+      const error = record.error && typeof record.error === "object" ? record.error : {};
+      if (!workerEventAllowlist.has(record.event) || (delivery.profile || record.profile) !== profile) return [];
+      return [{
+        timestamp: Number.isFinite(entry.timestamp) ? new Date(entry.timestamp).toISOString() : null,
+        source: result.source,
+        event: record.event,
+        deliveryKind: ["calendar", "todoist", "reconcile", "slack"].includes(delivery.kind) ? delivery.kind : null,
+        receiveCount: Number.isFinite(sqsDetails.receiveCount) ? sqsDetails.receiveCount : null,
+        errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name) ? error.name : null,
+        errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code) ? error.code : null,
+        errorStatus: Number.isInteger(error.status) ? error.status : null,
+      }];
+    }));
+    return {
+      status: "readback_completed",
+      events: safeEvents.sort((left, right) => (left.timestamp || "").localeCompare(right.timestamp || "")).slice(-100),
+      truncated: results.some(result => result.truncated),
+    };
+  } catch (error) {
+    return {
+      status: error?.name === "ResourceNotFoundException" ? "log_group_not_found" : "read_unavailable",
+      events: [],
+    };
+  }
+}
+
 async function readback() {
   if (!profiles.has(profile)) throw new Error("A supported production profile is required");
   if (!process.env.STATE_TABLE_NAME || !process.env.AWS_REGION)
     throw new Error("Production state table and AWS region are required");
   const state = await new StateRepository().getReconciliationState(profile);
+  const workerDiagnostics = await readWorkerEvents();
   const queues = {};
   for (const [name, url] of [["sync", process.env.SYNC_QUEUE_URL], ["dlq", process.env.SYNC_DLQ_URL]]) {
     if (!url) throw new Error("Production queue URLs are required");
@@ -83,6 +159,7 @@ async function readback() {
     observedAt: new Date().toISOString(),
     reconciliation: safeState(state, Date.now()),
     queues,
+    workerDiagnostics,
   };
 }
 
