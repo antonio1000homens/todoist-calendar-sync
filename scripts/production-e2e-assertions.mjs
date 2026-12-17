@@ -70,6 +70,32 @@ export function reconciliationCanBeRecovered(state, now = Date.now()) {
   return Number.isFinite(stalledAtMs) && now - stalledAtMs >= 15 * 60_000;
 }
 
+/** Convert reconciliation runner failures into stable, non-sensitive codes.
+ * Never include provider identifiers, AWS messages, or request payloads. */
+export function reconciliationFailureCode(error) {
+  const message = typeof error?.message === "string" ? error.message : "";
+  const codes = new Map([
+    ["Provider edit reconciliation queue admission failed", "queue_admission_failed"],
+    ["Provider edit reconciliation was not independently queued", "not_independently_queued"],
+    ["Provider edit reconciliation queue admission returned no result", "queue_admission_unknown"],
+    ["Reconciliation was not queued", "not_queued"],
+    ["Reconciliation queue admission failed", "queue_admission_failed"],
+    ["Reconciliation recovery limit was exhausted", "recovery_limit_exhausted"],
+    ["Reconciliation generation changed", "generation_changed"],
+    ["Reconciliation timed out", "reconciliation_timeout"],
+  ]);
+  if (codes.has(message)) return `reconciliation_${codes.get(message)}`;
+  if (/^Unable to request reconciliation for (?:antonio|home|work) because state changed repeatedly$/.test(message)) {
+    return "reconciliation_request_state_changed_repeatedly";
+  }
+  if (error?.name === "AbortError" || error?.name === "TimeoutError") return "provider_request_timeout";
+  const status = Number(error?.$metadata?.httpStatusCode || error?.status);
+  if (Number.isInteger(status) && status >= 100 && status <= 599) return `provider_http_status_${status}`;
+  if (error?.$metadata && typeof error.name === "string"
+    && /^[A-Za-z][A-Za-z0-9]{0,60}$/.test(error.name)) return `aws_${error.name}`;
+  return undefined;
+}
+
 /** Wait for an independently queued reconciliation, re-admitting its durable
  * generation only after it has failed or stopped making progress for the
  * worker lease. */
@@ -85,6 +111,7 @@ export async function waitForReconciliationCompletion({
   const deadline = now() + timeoutMs;
   let expectedGeneration = initialRequest.generation;
   let recoveries = 0;
+  let queueAdmissionFailures = 0;
   while (now() < deadline) {
     const current = await state.getReconciliationState(profile);
     if (current?.generation !== expectedGeneration) {
@@ -96,10 +123,18 @@ export async function waitForReconciliationCompletion({
         throw new Error("Reconciliation recovery limit was exhausted");
       }
       const next = await request();
-      if (next.enqueueError) throw new Error("Reconciliation queue admission failed");
+      if (next.enqueueError) {
+        queueAdmissionFailures += 1;
+        if (queueAdmissionFailures > maxRecoveries) {
+          throw new Error("Reconciliation queue admission failed");
+        }
+        await sleep(pollIntervalMs);
+        continue;
+      }
       if (!next.queued && !next.coalesced) {
         throw new Error("Reconciliation was not queued");
       }
+      if (next.queued) queueAdmissionFailures = 0;
       expectedGeneration = next.generation;
       recoveries += 1;
       onRecovery(recoveries, next);
