@@ -1265,6 +1265,9 @@ for (const shape of ["missing-shared-task", "different-canonical-task"]) {
     assert.equal(clients.created,0);
     assert.equal(state.mappings.length,0);
     assert.ok(state.audits.some(({action,detail}) => action === "calendar_snapshot_recurring_identity_conflict" && detail.candidateTaskIds.includes("original-task")));
+    const identityConflict = state.audits.find(({action}) => action === "calendar_snapshot_recurring_identity_conflict");
+    assert.ok(["shared_task_id_ambiguous_candidate_match", "shared_task_id_disagrees_with_candidate"]
+      .includes(identityConflict?.detail?.reason));
   });
 }
 

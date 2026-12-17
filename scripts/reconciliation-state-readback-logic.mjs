@@ -37,6 +37,8 @@ export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
     "calendar_recurrence_authority_ambiguous",
     "todoist_recurrence_changed_before_guarded_repair",
     "durable_mapping_missing_or_changed",
+    "shared_task_id_ambiguous_candidate_match",
+    "shared_task_id_disagrees_with_candidate",
   ]);
   const safeCaseStatuses = new Set([
     "detector_disabled", "not_applicable", "not_actionable", "policy_off", "observe_only", "not_created",

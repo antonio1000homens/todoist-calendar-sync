@@ -144,7 +144,17 @@ async function reconcileAfterProviderEdit(profile, timeoutMs, requester) {
     request: () => requestReconciliation(state, profile, "scheduled", undefined, { requester }),
     onRecovery: recovery => log("provider_edit_reconciliation_retry_queued", { profile, requester, recovery }),
   });
-  if (completed.status !== "succeeded") throw new Error("Provider edit reconciliation did not succeed");
+  if (completed.status !== "succeeded") {
+    lastAcceptanceStage = "provider_edit_reconciliation_terminal";
+    log("provider_edit_reconciliation_terminal", {
+      profile,
+      status: completed.status === "needs_review" ? "needs_review" : "other",
+      unresolved: Number.isFinite(completed.unresolved) ? completed.unresolved : null,
+      conflictCount: Number.isFinite(completed.result?.conflict) ? completed.result.conflict : null,
+      blockedCount: Number.isFinite(completed.result?.blocked) ? completed.result.blocked : null,
+    });
+    throw new Error("Provider edit reconciliation needs review");
+  }
   return completed;
 }
 

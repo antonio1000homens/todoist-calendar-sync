@@ -1061,6 +1061,7 @@ export async function reconcileUnmappedCalendar(
       await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
         seriesId, masterEventId: master.id, eventId: active.id,
         candidateTaskIds: [...new Set([...sharedTaskIds, ...match.candidateTaskIds])].sort(),
+        reason: "shared_task_id_ambiguous_candidate_match",
       });
       return;
     }
@@ -1093,6 +1094,7 @@ export async function reconcileUnmappedCalendar(
       await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
         seriesId, masterEventId: master.id, eventId: active.id,
         candidateTaskIds: [...new Set([...sharedTaskIds, ...(match.task ? [match.task.id] : [])])].sort(),
+        reason: "shared_task_id_disagrees_with_candidate",
       });
       return;
     }
@@ -1105,6 +1107,7 @@ export async function reconcileUnmappedCalendar(
         await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
           seriesId, masterEventId: master.id, eventId: active.id,
           candidateTaskIds: competingRecurringTaskIds,
+          reason: "competing_recurring_task",
         });
         return;
       }
