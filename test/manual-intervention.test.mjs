@@ -811,45 +811,23 @@ for (const mappingShape of ['master', 'occurrence', 'concurrent-edit']) {
   });
 }
 
-test('unsupported recurrence projection opens a Todoist-only review decision', async () => {
+test('unsupported recurrence diagnostics never open an intervention decision', async () => {
   process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
   const decisions = new FakeDecisionStore();
   const notifier = new FakeNotifier();
-  const task = { id: 'task-unsupported', content: 'Quarterly on month end', due: {
-    date: '2027-01-31', string: 'every 3 months on the last day', is_recurring: true,
-  } };
-  let providerWrites = 0;
-  const service = new ManualInterventionService(decisions, notifier, async () => ({
-    todoist: { async getTask() { return task; }, async upsertTask() { providerWrites += 1; } },
-    calendar: {},
-  }), new FakePolicyStore());
-  const delivery = { ...todoistDeleteDelivery(), kind: 'todoist', id: 'unsupported-recurrence' };
-  const observed = await service.observeAudit(delivery, 'antonio', 'todoist_recurrence_unsupported_rule', {
-    taskId: task.id, outcome: 'source_left_unchanged', existingMirrorPreserved: false,
-  });
-
-  assert.equal(observed.caseStatus, 'open');
-  assert.equal(notifier.posted.length, 1);
-  assert.equal(notifier.posted[0].type, 'unsupported_recurrence');
-  assert.equal(notifier.posted[0].taskId, task.id);
-  assert.deepEqual(notifier.posted[0].permittedActions.map(action => action.id), ['keep_todoist_only']);
-  assert.equal(notifier.posted[0].context.todoistRecurrenceText, task.due.string);
-
-  await service.processManualDelivery({
-    ...todoistDeleteDelivery(), kind: 'manual', id: 'manual-unsupported-recurrence',
-    manual: { decisionId: notifier.posted[0].decisionId, action: 'keep_todoist_only', slackUserId: 'U123' },
-  }, { async syncBlocked() { return false; } });
-  assert.equal(decisions.decisions.get(notifier.posted[0].decisionId).status, 'resolved');
-  assert.equal(providerWrites, 0);
-});
-
-test('benign unsupported recurrence telemetry does not open an intervention case', async () => {
-  process.env.TODOIST_CALENDAR_SYNC_MANUAL_INTERVENTION_ENABLED = 'true';
-  const service = new ManualInterventionService(new FakeDecisionStore(), new FakeNotifier(), async () => ({}), new FakePolicyStore());
-  const result = await service.observeAudit(todoistDeleteDelivery(), 'antonio', 'todoist_recurrence_unsupported_rule', {
-    taskId: 'task-unsupported', outcome: 'source_left_unchanged', nonBlocking: true,
-  });
-  assert.equal(result.caseStatus, 'not_actionable');
+  const service = new ManualInterventionService(decisions, notifier, async () => {
+    throw new Error('unsupported recurrence diagnostics must not enrich provider state');
+  }, new FakePolicyStore());
+  for (const action of ['todoist_project_recurrence_unsupported', 'todoist_recurrence_unsupported_rule']) {
+    for (const nonBlocking of [undefined, true, false]) {
+      const result = await service.observeAudit(todoistDeleteDelivery(), 'antonio', action, {
+        taskId: 'task-unsupported', outcome: 'source_left_unchanged', nonBlocking,
+      });
+      assert.equal(result.caseStatus, 'not_actionable', `${action} with nonBlocking=${nonBlocking}`);
+    }
+  }
+  assert.equal(decisions.decisions.size, 0);
+  assert.equal(notifier.posted.length, 0);
 });
 
 test('reconciliation actions cannot be saved as automatic policies', async () => {

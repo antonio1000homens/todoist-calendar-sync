@@ -81,7 +81,6 @@ export type ManualDecisionType =
   | "lost_mapping_todoist_only"
   | "projection_tombstone_conflict"
   | "cross_profile_move_ambiguous"
-  | "unsupported_recurrence"
   | "baseline_recovery_review"
   | "large_reconciliation_candidate_set"
   | "operational_mutation_budget"
@@ -247,12 +246,6 @@ export const MANUAL_DECISION_CATALOG: Record<ManualDecisionType, ManualDecisionP
     severity: "destructive",
     detection: "future",
     actions: actions(["move_mapping", "Move mapping"], ["return_to_source", "Return to source"], ["unlink", "Unlink"]),
-  },
-  unsupported_recurrence: {
-    title: "Todoist recurrence cannot be represented losslessly in Calendar",
-    severity: "warning",
-    detection: "audit_conflict",
-    actions: actions(["keep_todoist_only", "Keep Todoist only"]),
   },
   baseline_recovery_review: {
     title: "Baseline recovery found a large set of candidates",
@@ -854,8 +847,6 @@ function changeSummary(decision: ManualDecision): string | undefined {
       return decision.context.repairEligible === true
         ? "The exact mapped series was read again. Choose whether to apply the Calendar recurrence and current occurrence to the existing Todoist task, or leave both providers unchanged."
         : "Provider identities or recurrence evidence are ambiguous. Review the listed IDs and leave both providers unchanged until the mapping is resolved.";
-    case "unsupported_recurrence":
-      return "The recurring task remains in Todoist. Calendar projection was skipped because the recurrence cannot be represented without changing its meaning.";
     default:
       return undefined;
   }
@@ -869,8 +860,6 @@ function actionGuidance(decision: ManualDecision): string | undefined {
       return "*Choose one:* For a changed recurring Calendar master, *Use Todoist for future — keep Calendar history* cuts off only its old future dates and creates a new Todoist-owned recurrence; past Calendar occurrences stay intact. For standalone mismatches, use the original choices. Both require explicit confirmation and fresh ownership/duplicate checks. Existing cards: `/sync resume <decision ID>`.";
     case "todoist_cancelled_projection_blocked":
       return "*Choose one:* Consolidation keeps the recurring Todoist task, preserves past Calendar occurrences, starts its Todoist-owned recurrence on the next due date, then removes the matched one-off Todoist task and cancelled Calendar event. It requires confirmation and fresh ownership checks.";
-    case "unsupported_recurrence":
-      return "*Choose one:* Keep the recurring task in Todoist without a Calendar projection. Edit the Todoist recurrence to a supported rule before retrying sync.";
     case "todoist_owned_recurrence_task_deleted":
       return "*Choose one:* Delete the Calendar series if the Todoist deletion was intentional, keep it and unlink it, or restore the Todoist task. No provider action happens until you choose.";
     case "calendar_owned_recurrence_task_deleted":
@@ -1790,9 +1779,6 @@ export class ManualInterventionService {
       || action === "calendar_provider_pair_ambiguous"
       || action === "calendar_owned_metadata_conflict";
     if (recurrenceConflictAudit) type = "calendar_recurrence_conflict";
-    if (action === "todoist_project_recurrence_unsupported"
-      || action === "todoist_recurrence_unsupported_rule" && detail.nonBlocking !== true)
-      type = "unsupported_recurrence";
     // Provider ambiguity and stale/conflicting snapshots are diagnostics, not
     // human approval requests. Keep the objects untouched and let the next
     // reconciliation take fresh provider reads; unrelated objects continue.
@@ -1848,8 +1834,7 @@ export class ManualInterventionService {
     const conflictIdentity = retainedConflictIdentity(action, detail);
     const conflictKey = conflictIdentity ? reviewHash(conflictIdentity) : undefined;
     const canEnrichConflict = recurringConflict || type === "calendar_recurrence_conflict"
-      && Boolean(taskId || eventId || candidateEventIds.length || candidateTaskIds.length)
-      || type === "unsupported_recurrence" && Boolean(taskId);
+      && Boolean(taskId || eventId || candidateEventIds.length || candidateTaskIds.length);
     const observed = await this.createDecision(
       profile,
       type,
@@ -3156,10 +3141,6 @@ export class ManualInterventionService {
       }
       if (decision.type === "calendar_recurrence_conflict") {
         await this.resolveCalendarRecurrenceConflict(decision, manual.action, state, manual.slackUserId);
-        return;
-      }
-      if (decision.type === "unsupported_recurrence" && manual.action === "keep_todoist_only") {
-        await this.finishResolutionWithoutReconciliation(decision, state, manual.action, manual.slackUserId);
         return;
       }
       throw new Error(`Decision type ${decision.type} does not yet have an execution handler`);
