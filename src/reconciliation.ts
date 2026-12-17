@@ -1908,7 +1908,7 @@ export class SnapshotReconciler {
           || entry.payload.eventId === mapping.eventId)) return false;
       }
       if (!await verifyLivePair()) return defer("live_pair_changed_after_comment_cleanup");
-      const retired = await retire.call(retirementOwner, mapping, completedAt, baseline?.updatedAt, reservation.token);
+      const retired = await retire.call(retirementOwner, mapping, completedAt, undefined, reservation.token);
       return retired || defer("conditional_retirement_finalization_rejected");
     } finally { await this.releaseMappingRetirement(mapping, reservation); }
   }
