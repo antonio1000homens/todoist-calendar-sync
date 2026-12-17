@@ -29,7 +29,7 @@ The table item estimate is approximate and must not be treated as an exact famil
 | Task owner | `TASKOWNER#<taskId>` / `MAP` | Read by cross-profile/ownership and guarded cleanup paths. Remove only after these paths and their safeguards are redesigned and verified. |
 | Recurrence link/owner | `RECURRENCE#<profile>#<seriesId>` / `STATE` | Provider correlation is series-based in comments/shared properties, but repository retirement/recovery and specialized recurrence paths still consume recurrence rows. Not deletable while these runtime dependencies remain. |
 | Canonical identity | `CANONICAL#<profile>#todoist#<taskId>` or `CANONICAL#<profile>#calendar#<eventId>` / `STATE` | Active identity/ownership guards in repository/review paths. Must be removed or proven non-authoritative before the state family can be considered obsolete. |
-| Reconciliation baseline | `BASELINE#<profile>#TASK#<taskId>` / `RECONCILE` | PR #785 removed the unused DynamoDB baseline store and all source runtime baseline reads/conditions/deletes. Baselines for ordinary reconciliation are held in provider-native Todoist mapping comments. Keep historical rows in the reviewed inventory until an exact-key cutover is approved; do not reintroduce a DDB baseline consumer. |
+| Reconciliation baseline | `BASELINE#<profile>#TASK#<taskId>` / `RECONCILE` | PR #785 removed the unused DynamoDB baseline store and all source runtime baseline reads/conditions/deletes. Baselines for ordinary reconciliation are held in provider-native Todoist mapping comments. The owner found 24 rows and conditionally removed all 24 after deployment; a subsequent read-only scan found zero matching rows ([#7823675975](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823675975)). Do not reintroduce a DDB baseline consumer. |
 | Conflict/review state | `CONFLICT_STATE#<profile>#<hash>` / `STATE`; `REVIEW_CASE#<caseId>` / `STATE`; `REVIEW_CONFLICT#<profile>#<hash>` / `INCIDENT#<caseId>`; `DELETION_REVIEW#<profile>#<side>#<providerId>` / `CASE#<caseId>` | Active `ReviewStore`, reconciliation diagnostics, and manual-intervention code. Only closed/resolved/verified-obsolete rows could be candidates after runtime review dependencies are removed. Open actionable cases are BAU-owned and must not be bulk deleted. |
 
 Do not widen this allowlist based only on a matching string prefix. Every candidate must be inspected by exact `(pk, sk)`, profile, status, and current provider evidence; unrelated and malformed rows remain protected.
@@ -42,9 +42,29 @@ These are outside the deletion allowlist until separately proved unnecessary and
 - Terminal completion retention: `COMPLETED_TASK#...`, `COMPLETED_EVENT#...`, `COMPLETED_SERIES#...` (seven-day policy and history safeguards).
 - In-flight or concurrency guards: `CALENDAR_WRITE#<taskId>`, profile admission leases, and any nonterminal operation state.
 - Deletion / erasure / orphan safety: `ERASURE#...`, `ERASURE_OPERATION#...`, `ERASURE_CONFIRMATION#...`, `ERASURE_POSTWRITE_CONFIRMATION#...`, `ERASURE_RECOVERY_CONFIRMATION#...`, `ORPHAN_DELETE#...`, `ORPHAN_FENCE_MANIFEST#...`, `ORPHAN_CASE_LOCK#...`, `MAPPING_RETIREMENT#<taskId>`, `FUTURE_SPLIT#TASK#<taskId>`, `ANNUAL_RECOVERY#<profile>#<taskId>`, and `ORPHAN_RETIRE#...`.
-- Repair, audit, and execution journal families (`REPAIR#...`, `REPAIR_PREVIEW#...`, `AUDIT_REF#...`, `MANUAL#...`, and related operation/case records) until their individual state machines and pending work are reconciled.
+- Repair, audit, and execution journal families (`REPAIR#...`, `REPAIR_PREVIEW#...`, `AUDIT#...`, `AUDIT_REF#...`, `MANUAL#...`, `RETIREMENT#...`, `RETIREMENT_OPERATION#...`, `RECONCILE_AUDIT#...`, and related operation/case records) until their individual state machines and pending work are reconciled.
 
 The issue's desired removal of obsolete correlation/review state does not authorize a table-wide wipe, deletion of open cases, or removal of erasure/retirement concurrency safeguards.
+
+## Additional prefixes observed in the owner inventory
+
+The complete eventual scan recorded in [owner comment #7823560070](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823560070)
+reported 4,423 rows in `OTHER` under the then-current inventory allowlist. The
+owner's follow-up [#7823675975](https://github.com/antonio1000homens/todoist-calendar-sync/issues/510#issuecomment-7823675975)
+identified `AUDIT#`, `RETIREMENT#`, `RETIREMENT_OPERATION#`, and
+`RECONCILE_AUDIT#` as prefixes observed in that group. The inventory runner now
+counts these families separately on a future authorized run; the historic
+11,230-row aggregate has not been recomputed, and no scan is dispatched by this
+change.
+
+`AUDIT#` has current source producers and consumers, including significant
+conflict review and audit-reference cleanup, so it is not an obsolete family.
+A source search at the current base found no exact-prefix producer or consumer
+for `RETIREMENT#`, `RETIREMENT_OPERATION#`, or `RECONCILE_AUDIT#`. That source
+absence is not proof that deployed or older code has no dependency. Preserve
+these records pending schema, deployment-history, retention, and runtime
+dependency review. Recognition by the inventory allowlist is classification
+only; it does not make a family eligible for cleanup.
 
 ## Runtime dependency evidence
 
