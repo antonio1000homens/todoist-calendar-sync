@@ -1094,22 +1094,12 @@ export class ReviewStore {
           ":updated": currentIdentity.updatedAt, ":identity": currentIdentity.identity },
       } });
     }
-    for (const taskId of expected.taskIds) {
-      for(const candidateProfile of ["home","antonio","work"] as Profile[])if(candidateProfile!==expected.profile){
-        const foreign=(await this.db.send(new GetCommand({TableName:reviewTable(),Key:{pk:`BASELINE#${candidateProfile}#TASK#${taskId}`,sk:"RECONCILE"},ConsistentRead:true}))).Item;
-        if(foreign)return blocked("cross_profile_reconciliation_baseline_reference");
-      }
-      const baselineKey = { pk: `BASELINE#${expected.profile}#TASK#${taskId}`, sk: "RECONCILE" };
-      const currentBaseline = (await this.db.send(new GetCommand({
-        TableName: reviewTable(), Key: baselineKey, ConsistentRead: true,
-      }))).Item;
-      if (!currentBaseline) continue;
-      if (typeof currentBaseline.updatedAt !== "string" || !currentBaseline.baseline) return blocked("reconciliation_baseline_inconsistent");
-      items.push({ Delete: { TableName: reviewTable(), Key: baselineKey,
-        ConditionExpression: "updatedAt = :updated AND baseline = :baseline",
-        ExpressionAttributeValues: { ":updated": currentBaseline.updatedAt, ":baseline": currentBaseline.baseline },
-      } });
-    }
+    // The verified-deletion caller re-reads each exact Todoist task and
+    // Calendar identity across all configured profiles immediately before
+    // invoking this planner. Historical DynamoDB reconciliation baselines are
+    // neither cross-profile ownership evidence nor part of the deletion proof;
+    // leave them for the reviewed inventory/cutover instead of consulting or
+    // deleting them here.
     // Query only exact-provider reverse indexes. Do not scan the audit table:
     // older records without these pointers retain their original 7-day TTL.
     // Every candidate audit is re-read and deleted only when *all* its
