@@ -29,6 +29,26 @@ export function workerLogFilterPatterns(profile) {
     `{ ${groupPattern} && (${events.map(event => `$.event = "${event}"`).join(" || ")}) }`);
 }
 
+/** Keep only structured, bounded failure details from worker lifecycle logs. */
+export function sanitizeWorkerError(error) {
+  if (!error || typeof error !== "object") return {};
+  return {
+    errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name)
+      ? error.name : null,
+    errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code)
+      ? error.code : null,
+    errorStatus: Number.isInteger(error.status) && error.status >= 400 && error.status < 600
+      ? error.status : Number.isInteger(error.providerStatus) && error.providerStatus >= 400 && error.providerStatus < 600
+        ? error.providerStatus : null,
+    failureStage: ["recurrence", "mapped", "unmapped", "calendar"].includes(error.stage)
+      ? error.stage : null,
+    providerReason: typeof error.providerReason === "string"
+      && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.providerReason) ? error.providerReason : null,
+    cleanupConflict: ["identity_conflict", "transaction_conflict"].includes(error.cleanupConflict)
+      ? error.cleanupConflict : null,
+  };
+}
+
 /** Project diagnostic rows to stable categories without provider identifiers. */
 export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
   const safeReasons = new Set([
