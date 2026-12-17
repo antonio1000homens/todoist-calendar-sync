@@ -952,33 +952,45 @@ async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
     };
     await reconcileAndCaptureFailure(requester);
     fixtureStage = "first_pass_convergence";
-    const expected = await poll(`${profile} mapped recurring Calendar edit converges`, timeoutMs,
-      async () => {
-        const [liveTask, liveMaster, mappingSnapshot, linkedEvents] = await Promise.all([
-          todoist.getTask(fixture.taskId), calendar.getEvent(fixture.eventId),
-          readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
-          calendar.listLinkedEventsByTodoistTaskId(fixture.taskId),
-        ]);
-        return { liveTask, liveMaster, mappingSnapshot, linkedEvents };
-      }, ({ liveTask, liveMaster, mappingSnapshot, linkedEvents }) => {
-        if (mappingSnapshot.error) throw mappingSnapshot.error;
-        const mapping = mappingSnapshot.mapping;
-        const matchingComments = mappingSnapshot.entries.filter(entry =>
-          entry.payload.profile === profile && entry.payload.projectId === config.todoistProjectId
-          && entry.payload.taskId === fixture.taskId && entry.payload.masterEventId === fixture.eventId);
-        const due = liveTask.due?.datetime || liveTask.due?.date;
-        return liveTask.id === fixture.taskId && liveTask.due?.is_recurring
-          && sameProviderInstant(due, shiftedDate)
-          && liveTask.content === `${fixture.title} Calendar edit`
-          && liveTask.description === `${fixture.description} Calendar edit.`
-          && liveMaster.id === fixture.eventId && liveMaster.status === "confirmed"
-          && JSON.stringify(liveMaster.recurrence) === JSON.stringify(original.event.recurrence)
-          && liveMaster.summary === liveTask.content && liveMaster.description === liveTask.description
-          && liveMaster.extendedProperties?.shared?.taskId === fixture.taskId
-          && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
-          && mapping.seriesId === expectedSeriesId && matchingComments.length === 1
-          && linkedEvents.filter(event => event.id === fixture.eventId).length === 1;
-      });
+    let expected;
+    try {
+      expected = await poll(`${profile} mapped recurring Calendar edit converges`, timeoutMs,
+        async () => {
+          const [liveTask, liveMaster, mappingSnapshot, linkedEvents] = await Promise.all([
+            todoist.getTask(fixture.taskId), calendar.getEvent(fixture.eventId),
+            readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+            calendar.listLinkedEventsByTodoistTaskId(fixture.taskId),
+          ]);
+          return { liveTask, liveMaster, mappingSnapshot, linkedEvents };
+        }, ({ liveTask, liveMaster, mappingSnapshot, linkedEvents }) => {
+          if (mappingSnapshot.error) throw mappingSnapshot.error;
+          const mapping = mappingSnapshot.mapping;
+          const matchingComments = mappingSnapshot.entries.filter(entry =>
+            entry.payload.profile === profile && entry.payload.projectId === config.todoistProjectId
+            && entry.payload.taskId === fixture.taskId && entry.payload.masterEventId === fixture.eventId);
+          const due = liveTask.due?.datetime || liveTask.due?.date;
+          return liveTask.id === fixture.taskId && liveTask.due?.is_recurring
+            && sameProviderInstant(due, shiftedDate)
+            && liveTask.content === `${fixture.title} Calendar edit`
+            && liveTask.description === `${fixture.description} Calendar edit.`
+            && liveMaster.id === fixture.eventId && liveMaster.status === "confirmed"
+            && JSON.stringify(liveMaster.recurrence) === JSON.stringify(original.event.recurrence)
+            && liveMaster.summary === liveTask.content && liveMaster.description === liveTask.description
+            && liveMaster.extendedProperties?.shared?.taskId === fixture.taskId
+            && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
+            && mapping.seriesId === expectedSeriesId && matchingComments.length === 1
+            && linkedEvents.filter(event => event.id === fixture.eventId).length === 1;
+        });
+    } catch (error) {
+      try {
+        await logMappedRecurringEditFailureReadback({ profile, config, calendar, todoist, fixture,
+          expectedSeriesId, expectedRecurrence: original.event.recurrence, expectedDate: shiftedDate,
+          requester: `${requester}-first-pass-convergence` });
+      } catch (diagnosticError) {
+        log("mapped_recurring_edit_failure_readback_failed", { profile, error: safeFailure(diagnosticError) });
+      }
+      throw error;
+    }
     const baselineBeforeNoop = expected.mapping.syncBaseline?.updatedAt;
     fixtureStage = "ordinary_reconciliation_second_pass";
     await reconcileAndCaptureFailure(`${requester}-second-pass`);
