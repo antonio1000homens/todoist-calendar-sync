@@ -76,12 +76,13 @@ async function readWorkerEvents() {
     { name: `/aws/lambda/${prefix}-reconciler-production`, source: "reconciler" },
   ];
   try {
-    const startTime = Date.now() - 24 * 60 * 60 * 1000;
-    const pattern = `{ $.delivery.profile = "${profile}" || $.profile = "${profile}" }`;
+    const startTime = Date.now() - 2 * 60 * 60 * 1000;
+    const allowedEvents = [...workerEventAllowlist].map(event => `$.event = "${event}"`).join(" || ");
+    const pattern = `{ ($.delivery.profile = "${profile}" || $.profile = "${profile}") && (${allowedEvents}) }`;
     const results = await Promise.all(groups.map(async group => {
       const events = [];
       let nextToken;
-      for (let page = 0; page < 5; page += 1) {
+      for (let page = 0; page < 10; page += 1) {
         const response = await logEvents.send(new FilterLogEventsCommand({
           logGroupName: group.name,
           startTime,
