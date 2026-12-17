@@ -105,18 +105,6 @@ async function processTask(
       return "skipped_ambiguous";
     }
   }
-  // A baseline is task-facing but not keyed by event. Retire it only when it
-  // predates the proven terminal completion, with a condition on its exact
-  // observed timestamp; never erase a newer reconciliation baseline.
-  const baselineKey = key(`BASELINE#${profile}#TASK#${taskId}`, "RECONCILE");
-  const baseline = await strongGet(table, baselineKey.pk, baselineKey.sk);
-  const latest = Math.max(...rows.map((r) => Date.parse(r.completedAt)),
-    ...(certificate && Number.isFinite(Date.parse(certificate.terminalCompletedAt))
-      ? [Date.parse(certificate.terminalCompletedAt)] : []));
-  if (baseline && (typeof baseline.updatedAt !== "string"
-    || !Number.isFinite(Date.parse(baseline.updatedAt))
-    || Date.parse(baseline.updatedAt) > latest)) return "skipped_ambiguous";
-
   if (!apply) return "eligible";
   const tx: Array<Record<string, unknown>> = [];
   if (certificate && seriesId) {
@@ -165,11 +153,6 @@ async function processTask(
       ExpressionAttributeValues: values,
     } });
   }
-  if (baseline) tx.push({ Delete: {
-    TableName: table, Key: baselineKey,
-    ConditionExpression: "updatedAt = :expected",
-    ExpressionAttributeValues: { ":expected": baseline.updatedAt },
-  } });
   if (tx.length > 100) return "skipped_ambiguous";
   try {
     await db.send(new TransactWriteCommand({ TransactItems: tx as never }));

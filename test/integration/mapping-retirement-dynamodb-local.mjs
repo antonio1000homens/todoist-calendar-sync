@@ -345,7 +345,7 @@ test("real DynamoDB Local retirement transactions", async t => {
       assert.equal(await state.getOrphanRetirementCandidate("home",m.taskId,m.eventId),undefined);
     });
 
-    await t.test("cancelled completed comment lease retires only exact old proofs and baseline before comment deletion",async()=>{
+    await t.test("cancelled completed comment lease retires exact old proofs and leaves legacy baseline for cutover",async()=>{
       const {profiles}=await import("../../dist/config.js");
       const m={profile:"home",taskId:"cancelled-task",eventId:"cancelled-event",projectId:profiles.home.todoistProjectId,
         projectCommentId:"cancelled-comment",mappingRevision:1,updatedAt:"2020-01-01T00:00:00Z"};
@@ -361,12 +361,11 @@ test("real DynamoDB Local retirement transactions", async t => {
       await put(keys[0],proof);
       const next=await reserve();assert.ok(next);
       await put(baseline,{updatedAt:"2020-01-03T00:00:00Z"});
-      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,next,"cancelled:v1"),undefined);
-      await state.endMappingRetirement(m.taskId,next);await put(baseline,{updatedAt:m.updatedAt});
-      const final=await reserve();assert.ok(final);
-      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,final,"cancelled:v1"),final);
-      for(const k of [...keys,baseline])assert.equal(await get(k),undefined);
-      await state.endMappingRetirement(m.taskId,final);
+      assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,next,"cancelled:v1"),next,
+        "legacy baselines do not block cleanup of provider-verified terminal proof");
+      for(const k of keys)assert.equal(await get(k),undefined);
+      assert.deepEqual(await get(baseline),{...baseline,updatedAt:"2020-01-03T00:00:00Z"});
+      await state.endMappingRetirement(m.taskId,next);
       const retry=await reserve();assert.ok(retry);
       assert.equal(await state.fenceMissingCalendarCompletedComment(m,done,retry,"cancelled:v1"),retry);
       await state.endMappingRetirement(m.taskId,retry);

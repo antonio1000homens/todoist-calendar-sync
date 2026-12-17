@@ -9,16 +9,18 @@ carry the related evidence.
 
 ## Reconciliation baseline rows
 
-Production reconciliation now reads and writes its baseline through the
-Todoist project mapping comment (`Mapping.syncBaseline`). The former
+Production reconciliation now reads and writes its minimal field baseline
+through the Todoist project mapping comment (`Mapping.syncBaseline`). The former
 `DynamoReconciliationStore` had no production callers and has been removed.
-The following source paths still access historical
-`BASELINE#<profile>#TASK#<taskId>/RECONCILE` rows:
+The current source tree has no runtime access to historical
+`BASELINE#<profile>#TASK#<taskId>/RECONCILE` rows. Repository deletion and
+retirement transactions leave those rows untouched for the reviewed inventory
+and controlled cutover:
 
 | Source | Current use | Cutover requirement |
 | --- | --- | --- |
-| `src/repository.ts` | Verified deletion purge includes the baseline key; standalone, orphan, and finite-series retirement read, condition, and/or delete baseline rows; missing-Calendar-comment retirement fences exact historical baseline contents. Historical-occurrence retirement no longer reads or deletes the row. | Replace remaining decision inputs with the exact provider mapping and fresh provider reads. Preserve reservation CAS, completion proof, erasure barriers, cross-profile checks, and seven-day retention. Historical-occurrence retirement now relies on live task/occurrence/master/comment reads and existing marker, reservation, mapping-row, and transient-control CAS checks. |
-| `src/completed-history-cleanup.ts` | Maintenance cleanup refuses retirement if a baseline is invalid/newer than completion, then deletes the observed row. | This is a maintenance path, not ordinary reconciliation. Decide whether to retire the legacy row through the reviewed cutover or remove this obsolete guard; retain exact completion certificate and TTL protections. |
+| `src/repository.ts` | Verified deletion and standalone, orphan, occurrence, and finite-series retirement do not read, condition on, or delete baseline rows. Decisions use exact provider evidence at callers, exact mapping/history snapshots, reservation CAS, erasure barriers, cross-profile checks, and transient controls. | Keep these provider and operational guards; remove historical baseline records only through the reviewed exact-key allowlist after the complete inventory and worker-suspended cutover. |
+| `src/completed-history-cleanup.ts` | Terminal-history cleanup no longer reads or deletes a baseline row. It retains exact completion marker/certificate, mapping-absence, and TTL checks. | Historical baseline rows remain for the reviewed inventory and cutover. |
 
 A source-wide search on 2026-12-17 found no production `Put` or `Update` for
 these baseline keys. Cancelled annual recovery no longer reads or deletes its
@@ -27,11 +29,11 @@ consults or deletes baseline rows; its production caller checks the exact task
 and Calendar IDs across all configured profiles twice immediately before
 cleanup. Those paths leave historical rows for the reviewed inventory/cutover.
 The rows appear to be legacy state, but this does not prove the production
-table contains no newer or unexpected rows. `src/repository.ts` and
-`src/completed-history-cleanup.ts` remain active baseline consumers. Historical
-occurrence cleanup no longer lets a baseline timestamp block retirement after
-the caller has verified the exact completion, occurrence, master, active
-successor, and mapping comment.
+table contains no newer or unexpected rows. Historical-occurrence cleanup
+relies on the caller's exact completion, occurrence, master, active successor,
+and mapping-comment verification, while terminal-history cleanup relies on its
+completion markers/certificate, mapping absence and TTL checks. No runtime
+baseline consumer remains in the current source tree.
 
 ## Mapping and recurrence rows
 
@@ -98,10 +100,11 @@ deleted here.
 ## Evidence and remaining work
 
 - [PR #785](https://github.com/antonio1000homens/todoist-calendar-sync/pull/785)
-  removes the unused DynamoDB reconciliation baseline store, removes the
-  cancelled-annual recovery baseline read/delete, and records this
-  active-occurrence persistence audit. CI passed on
-  `f9667579d1165a613c5508dbddc6c45995ab2176` before this documentation follow-up.
+  removes the unused DynamoDB reconciliation baseline store and all remaining
+  runtime baseline reads/deletes from repository retirement/deletion and
+  terminal-history cleanup paths. It also records the active-occurrence
+  persistence audit. CI passed on `b959e4591ec446e9b5b64d0fd0b91ff9b800cc29`
+  before this follow-up.
 - [PR #784](https://github.com/antonio1000homens/todoist-calendar-sync/pull/784)
   contains the low-rate sanitized inventory runner and key-family candidates.
   Its production workflow has not run because the current Actions role lacks
@@ -109,9 +112,9 @@ deleted here.
   is pending review/application.
 - No production data was deleted by this work. The bounded prior Scan is not a
   complete inventory and does not approve exact keys for deletion.
-- Remaining implementation: replace active candidate-family dependencies,
-  verify all runtime entry points, complete a sanitized paginated inventory,
-  and only then coordinate worker-suspended removal of exact reviewed keys.
+- Remaining implementation: continue auditing non-baseline candidate-family
+  dependencies, complete a sanitized paginated inventory, and only then
+  coordinate worker-suspended removal of exact reviewed keys.
 - Remaining acceptance gaps include recurrence/partial-write coverage and
   BAU-owned live conflicts/backlog. Do not repeat production E2E or
   reconciliation without a specific evidenced failure and explicit owner

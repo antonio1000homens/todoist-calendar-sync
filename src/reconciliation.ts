@@ -62,14 +62,14 @@ interface ReconciliationStore {
   readCompletedCalendarProjectionPair?(profile: Profile, taskId: string, eventId: string): Promise<{
     event?: Record<string, unknown>; task?: Record<string, unknown>;
   }>;
-  retireVerifiedCompletedStandaloneMapping?(mapping: Mapping, completedAt: string, baselineUpdatedAt?: string,
+  retireVerifiedCompletedStandaloneMapping?(mapping: Mapping, completedAt: string, legacyBaselineUpdatedAt?: string,
     reservationToken?: string, freshTerminal?: boolean): Promise<boolean>;
   retireVerifiedCompletedOccurrenceMapping?(mapping: Mapping, completedAt: string, reservationToken: string,
     terminalFiniteSeriesNoFuture?: boolean): Promise<boolean>;
   invalidateReopenedOccurrenceCompletion?(profile:Profile,taskId:string,eventId:string,seriesId:string,
     masterEventId:string,originalStart:string,reopenedAt:string):Promise<void>;
   retireConfirmedOrphanStandaloneMapping?(mapping: Mapping, firstAbsentAt: string, calendarVersion: string,
-    baselineUpdatedAt?: string, reservationToken?: string): Promise<boolean>;
+    legacyBaselineUpdatedAt?: string, reservationToken?: string): Promise<boolean>;
   beginMappingRetirement?(mapping: Mapping, input: { kind: "completed" | "occurrence" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string; freshTerminal?: boolean }): Promise<string | undefined>;
   endMappingRetirement?(taskId: string, token: string): Promise<void>;
@@ -78,7 +78,7 @@ interface ReconciliationStore {
   } | undefined>;
   pruneCompletedSeriesTaskHistoryBatch?(input: { profile: Profile; taskId: string; seriesId: string;
     terminalEventId: string; projections: CompletedCalendarProjection[]; certificate: Record<string, unknown> }): Promise<boolean>;
-  retireVerifiedCompletedSeriesMapping?(input: { mapping: Mapping; completedAt: string; baselineUpdatedAt?: string;
+  retireVerifiedCompletedSeriesMapping?(input: { mapping: Mapping; completedAt: string; legacyBaselineUpdatedAt?: string;
     projections: CompletedCalendarProjection[]; certificate: Record<string, unknown>; reservationToken?: string }): Promise<boolean>;
 }
 
@@ -1771,8 +1771,8 @@ export class SnapshotReconciler {
     if (!reservation?.token) return defer("retirement_reservation_rejected");
     try {
       if (!await sameAuthority()) return defer("provider_authority_changed_under_reservation");
-      // The transaction binds the baseline (including contents) and each
-      // surviving or absent index. It retains the write fence until finally.
+      // The transaction binds each surviving or absent index and retains the
+      // write fence until finally.
       const retired = await owner.retireVerifiedCompletedStandaloneMapping!.call(owner,
         mapping, completedAt, undefined, reservation.token, true);
       if (!retired) return defer("conditional_retirement_finalization_rejected");
@@ -1827,11 +1827,6 @@ export class SnapshotReconciler {
     const pair = await readPair.call(pairOwner, profile, mapping.taskId, mapping.eventId);
     if (!matchesMarker(pair.event) || !matchesMarker(pair.task)
       || !pair.event && !pair.task) return defer("missing_or_conflicting_completion_markers");
-    const baseline = await this.reconciliationBaseline(mapping);
-    const baselineTime = baseline?.updatedAt ? Date.parse(baseline.updatedAt) : NaN;
-    const completionTime = Date.parse(completedAt);
-    if (baseline && (!Number.isFinite(baselineTime) || baselineTime > completionTime)) return defer("provider_baseline_invalid_or_newer_without_fresh_completion");
-
     // The mapping row retains the comment ID until the state transaction
     // commits, allowing a retry if Todoist accepted deletion first.
     let comment: Awaited<ReturnType<Todoist["getComment"]>> | undefined;
@@ -2114,9 +2109,7 @@ export class SnapshotReconciler {
       ? this.store : state;
     const retire = retirementOwner.retireConfirmedOrphanStandaloneMapping;
     if (typeof retire !== "function") return false;
-    const baseline = await this.reconciliationBaseline(mapping);
-    return await retire.call(retirementOwner, mapping, firstAbsentAt, calendarVersion,
-      baseline?.updatedAt, reservation.token);
+    return await retire.call(retirementOwner, mapping, firstAbsentAt, calendarVersion, undefined, reservation.token);
     } finally { await this.releaseMappingRetirement(mapping, reservation); }
   }
 
@@ -2247,10 +2240,6 @@ export class SnapshotReconciler {
     if (mappedPair.event && !historyRows.some(row => row.eventId === mapping.eventId)) {
       historyRows.push(mappedPair.event as unknown as CompletedCalendarProjection);
     }
-    const baseline = await this.reconciliationBaseline(mapping);
-    const baselineTime = baseline?.updatedAt ? Date.parse(baseline.updatedAt) : NaN;
-    if (baseline && (!Number.isFinite(baselineTime) || baselineTime > completedAtMs)) return "blocked";
-
     if (!mapping.projectCommentId) return "blocked";
     let comment;
     try { comment = await clients.todoist.getComment(mapping.projectCommentId); }
@@ -2314,7 +2303,7 @@ export class SnapshotReconciler {
     }
     if (!await verify()) return "blocked";
     retired = await retire.call(retirementOwner, {
-      mapping, completedAt, baselineUpdatedAt: baseline?.updatedAt,
+      mapping, completedAt,
       projections: historyRows, certificate, reservationToken: reservation.token,
     });
     } finally { await this.releaseMappingRetirement(mapping, reservation); }
