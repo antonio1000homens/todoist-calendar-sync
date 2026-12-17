@@ -21,7 +21,7 @@ apply a `timeMin` filter to incremental Calendar token requests.
 | --- | --- | --- | --- |
 | `EVENT#`, `TASK#`, `TASKOWNER#` | Mapping transactions; workers, repairs, recovery | Live only | **Keep**, including cross-profile ownership checks |
 | `RECURRENCE#` / recurrence links | Calendar/Todoist series writers, progression, recovery | Series lifecycle | **Keep**, including expired-but-unverified series |
-| `DELIVERY#` | Worker idempotency/replay | 14-day TTL | **Keep** |
+| `DELIVERY#` | Worker idempotency/replay | 1-day TTL | **Keep until expiry** |
 | `BASELINE#` | Bidirectional reconciliation | 90-day TTL | **Keep** for active comparisons |
 | `CANONICAL#` | Orphan identity matching | Default 90-day TTL | **Keep** pending identity-recovery analysis |
 | `VERSION#` | Out-of-order Todoist webhook protection | Lifecycle-dependent | **Keep** |
