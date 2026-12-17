@@ -194,7 +194,8 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
   for (const event of events) {
     let record;
     try { record = JSON.parse(event.message || ""); } catch { continue; }
-    if (!allowed.has(record.event) || record.profile !== profile
+    const eventProfile = record.profile || record.delivery?.profile;
+    if (!allowed.has(record.event) || eventProfile !== profile
       || !profileOnly && record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
     const summary = {
       timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
@@ -230,6 +231,19 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
     selected.push(summary);
   }
   return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-30);
+}
+
+export function summarizeProfileAuditEventCounts(events, profile) {
+  const counts = new Map();
+  for (const event of events) {
+    let record;
+    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    if ((record.profile || record.delivery?.profile) !== profile
+      || typeof record.event !== "string" || !/^[a-z][a-z0-9_]{0,99}$/.test(record.event)) continue;
+    counts.set(record.event, (counts.get(record.event) || 0) + 1);
+  }
+  return [...counts].sort(([left], [right]) => left.localeCompare(right))
+    .map(([event, count]) => ({ event, count }));
 }
 
 export function summarizeSplitRepairLogEvents(events, profile, taskId) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeAuditLogEvents, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
 
 test("profile-only audit readback includes sanitized recurring occurrence outcomes without provider IDs", () => {
   const events = [
@@ -45,6 +45,25 @@ test("profile-only audit readback shows DLQ disposition without message content 
   const serialized = JSON.stringify(result);
   for (const privateValue of ["private-task-id", "private-message-id", "private task title", "private provider response"])
     assert.equal(serialized.includes(privateValue), false);
+});
+
+test("profile audit counts expose only event names for top-level and nested deliveries", () => {
+  const events = [
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } }) },
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "other-private-id" } }) },
+    { message: JSON.stringify({ event: "calendar_recurrence_reconciliation_unverified", profile: "antonio",
+      taskId: "private-id", reason: "private_reason" }) },
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "home" } }) },
+  ];
+
+  const result = summarizeProfileAuditEventCounts(events, "antonio");
+
+  assert.deepEqual(result, [
+    { event: "calendar_recurrence_reconciliation_unverified", count: 1 },
+    { event: "delivery_started", count: 2 },
+  ]);
+  assert.equal(JSON.stringify(result).includes("private-id"), false);
+  assert.equal(JSON.stringify(result).includes("private_reason"), false);
 });
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
