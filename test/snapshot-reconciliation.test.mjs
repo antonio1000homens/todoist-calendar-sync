@@ -2084,6 +2084,10 @@ for (const shape of [
   { name: "legacy rows and partial completion markers without a Todoist series owner", storedMapping: true, marker: "partial", owner: "historical" },
   { name: "partial legacy marker with a small provider timestamp skew", storedMapping: true, marker: "partial-skew", owner: "historical" },
   { name: "partial legacy marker with an unverified timestamp skew", storedMapping: true, marker: "partial-mismatch", owner: "historical" },
+  { name: "Todoist row label and Calendar comment label", storedMapping: true, marker: "legacy-owner-todoist",
+    owner: "inherited", mappingOwner: "todoist", commentOwner: "calendar", markerOwner: "todoist" },
+  { name: "Calendar row label and Todoist comment label", storedMapping: true, marker: "legacy-owner-calendar",
+    owner: "inherited", mappingOwner: "calendar", commentOwner: "todoist", markerOwner: "todoist" },
 ]) {
   test(`retires verified historical occurrence ownership: ${shape.name}`, async () => {
     const completedAt = new Date(Date.now() - 30 * 86400000).toISOString();
@@ -2094,6 +2098,7 @@ for (const shape of [
       projectCommentId: `comment-${shape.marker}-${shape.owner}`, mappingRevision: 25,
       calendarId: profiles.home.calendarId, recurrenceId: "master-event", masterEventId: "master-event",
       seriesId: "calendar-series-ical", originalStart: occurrenceStart,
+      ...(shape.mappingOwner ? { recurrenceOwner: shape.mappingOwner } : {}),
       updatedAt: new Date(Date.now() - 2 * 86400000).toISOString() };
     const completed = task({ id: `completed-${shape.marker}-${shape.owner}`, is_completed: true,
       completed_at: completedAt, due: { date: occurrenceStart, is_recurring: false } });
@@ -2114,7 +2119,14 @@ for (const shape of [
       extendedProperties: { shared: shape.owner === "inherited"
         ? { taskId: active.id, syncTaskId: active.id, syncProfile: "home", syncCalendarId: profiles.home.calendarId }
         : {} } };
-    const projectComment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(providerMapping, HOME),
+    let projectCommentContent = serializeMappingComment(providerMapping, HOME);
+    if (shape.commentOwner) {
+      const separator = projectCommentContent.indexOf("\n");
+      const payload = JSON.parse(projectCommentContent.slice(separator + 1));
+      payload.recurrenceOwner = shape.commentOwner;
+      projectCommentContent = `${projectCommentContent.slice(0, separator)}\n${JSON.stringify(payload)}`;
+    }
+    const projectComment = { id: m.projectCommentId, project_id: HOME, content: projectCommentContent,
       ...(shape.deletedComment ? { is_deleted: true } : {}) };
     const state = new FakeState(shape.storedMapping ? legacyMapping : undefined);
     state.mutationAllowed = async () => true;
@@ -2128,6 +2140,12 @@ for (const shape of [
         event: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt: markerTime },
         task: { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt: markerTime },
       };
+    }
+    if (shape.marker.startsWith("legacy-owner")) {
+      const legacyMarker = { profile: "home", taskId: completed.id, eventId: m.eventId, completedAt,
+        recurrenceOwner: shape.markerOwner, seriesId: m.seriesId, masterEventId: m.masterEventId,
+        originalStart: m.originalStart };
+      state.completedPair = { event: { ...legacyMarker }, task: { ...legacyMarker } };
     }
     const store = new FakeStore(shape.storedMapping ? legacyMapping : undefined);
     const taskById = new Map([[completed.id, completed], ...(shape.owner === "inherited" ? [[active.id, active]] : [])]);
@@ -2161,6 +2179,9 @@ for (const shape of [
     if (shouldRetire) {
       assert.equal(state.occurrenceRetirement.mapping.eventId, m.eventId);
       assert.equal(state.occurrenceRetirement.mapping.seriesId, m.seriesId);
+      if (shape.marker.startsWith("legacy-owner")) {
+        assert.equal(state.completedProjections.get(`home:${m.eventId}`).recurrenceOwner, undefined);
+      }
     } else assert.equal(state.occurrenceRetirement, undefined);
   });
 }

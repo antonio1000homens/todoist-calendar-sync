@@ -2945,6 +2945,18 @@ export class StateRepository {
     }))));
     const eventRow = eventRead.Item;
     const taskRow = taskRead.Item;
+    const verifiedOccurrence = projection.verifyLegacyOccurrence === true
+      && Boolean(projection.seriesId && projection.masterEventId && projection.originalStart)
+      && (projection.recurrenceOwner === undefined || projection.recurrenceOwner === "calendar");
+    const occurrenceOwnerAllowed = (row: Record<string, unknown> | undefined) => Boolean(row
+      && (row.recurrenceOwner === undefined || row.recurrenceOwner === "calendar" || row.recurrenceOwner === "todoist"));
+    const occurrenceOwnerCondition = (row: Record<string, unknown> | undefined) => {
+      if (!verifiedOccurrence || !row) return { expression: "", values: {} as Record<string, unknown> };
+      return row.recurrenceOwner === undefined
+        ? { expression: " AND attribute_not_exists(recurrenceOwner)", values: {} as Record<string, unknown> }
+        : { expression: " AND recurrenceOwner = :observedRecurrenceOwner",
+          values: { ":observedRecurrenceOwner": row.recurrenceOwner } };
+    };
     const previousCompletion = typeof eventRow?.completedAt === "string" ? eventRow.completedAt
       : typeof taskRow?.completedAt === "string" ? taskRow.completedAt : undefined;
     const reopenedRows = [eventRow, taskRow].filter((row): row is Record<string, unknown> => Boolean(row));
@@ -2967,29 +2979,30 @@ export class StateRepository {
       && row.profile === projection.profile && row.taskId === projection.taskId
       && row.eventId === projection.eventId && (standalone
         ? standaloneCompletionMatches(row, projection) : row.completedAt === projection.completedAt)
-      && row.recurrenceOwner === projection.recurrenceOwner
+      && (verifiedOccurrence ? occurrenceOwnerAllowed(row) : row.recurrenceOwner === projection.recurrenceOwner)
       && row.terminalVerified === projection.terminalVerified
       && row.seriesId === projection.seriesId && row.masterEventId === projection.masterEventId
       && row.originalStart === projection.originalStart && row.reopenedAt === undefined);
     const canEnrichLegacyOccurrence = (row: Record<string, unknown> | undefined) => Boolean(
-      projection.verifyLegacyOccurrence === true && projection.recurrenceOwner === "calendar"
-      && projection.seriesId && projection.masterEventId && projection.originalStart && row
+      verifiedOccurrence && projection.seriesId && projection.masterEventId && projection.originalStart && row
       && row.profile === projection.profile && row.taskId === projection.taskId && row.eventId === projection.eventId
       && typeof row.completedAt === "string" && Number.isFinite(Date.parse(row.completedAt))
       && (row.completedAt === projection.completedAt
         || Math.abs(Date.parse(row.completedAt) - completedAtMs) <= 2_000)
       && row.reopenedAt === undefined
-      && row.terminalVerified === undefined && row.recurrenceOwner === undefined
+      && row.terminalVerified === undefined && occurrenceOwnerAllowed(row)
       && row.seriesId === undefined && row.masterEventId === undefined && row.originalStart === undefined);
     const canReplaceReopenedOccurrence = (row:Record<string,unknown>|undefined)=>Boolean(
-      projection.verifyLegacyOccurrence===true&&projection.recurrenceOwner==="calendar"&&projection.seriesId
+      verifiedOccurrence&&projection.seriesId
       &&projection.masterEventId&&projection.originalStart&&row&&row.profile===projection.profile
       &&row.taskId===projection.taskId&&row.eventId===projection.eventId&&row.reopenedAt
       &&Number.isFinite(Date.parse(String(row.reopenedAt)))&&Date.parse(String(row.reopenedAt))<=completedAtMs
       &&typeof row.completedAt==="string"&&Number.isFinite(Date.parse(row.completedAt))
       &&Date.parse(row.completedAt)<completedAtMs&&row.seriesId===projection.seriesId
       &&row.masterEventId===projection.masterEventId&&row.originalStart===projection.originalStart
-      &&(row.recurrenceOwner===undefined||row.recurrenceOwner==="calendar")&&row.terminalVerified===undefined);
+      &&occurrenceOwnerAllowed(row)&&row.terminalVerified===undefined);
+    const needsOccurrenceOwnerNormalization = (row: Record<string, unknown> | undefined) =>
+      Boolean(verifiedOccurrence && row?.recurrenceOwner !== undefined);
     if (eventRow && !matchesIdentity(eventRow) && !canReplaceReopenedProof && !canEnrichLegacyOccurrence(eventRow)
       &&!canReplaceReopenedOccurrence(eventRow)
       || taskRow && !matchesIdentity(taskRow) && !canReplaceReopenedProof && !canEnrichLegacyOccurrence(taskRow)
@@ -3007,13 +3020,15 @@ export class StateRepository {
       && !canReplaceReopenedProof && !canReplaceReopenedOccurrence(eventRow)
       && !canReplaceReopenedOccurrence(taskRow)
       && !canEnrichLegacyOccurrence(eventRow) && !canEnrichLegacyOccurrence(taskRow)
+      && !needsOccurrenceOwnerNormalization(eventRow) && !needsOccurrenceOwnerNormalization(taskRow)
       && !needsAgeRefresh(eventRow) && !needsAgeRefresh(taskRow)) return;
-    const { verifyLegacyOccurrence: _verifyLegacyOccurrence, ...persistedProjection } = projection;
+    const { verifyLegacyOccurrence: _verifyLegacyOccurrence, recurrenceOwner: _legacyOwner, ...persistedProjection } = projection;
     const item = { ...persistedProjection, completedAt: anchor, updatedAt: now() };
     delete (item as Partial<CompletedCalendarProjection>).expiresAt;
     const identityTerms = ["#profile = :profile", "taskId = :task", "eventId = :event", "completedAt = :completed"];
     const optionalValues: Record<string, unknown> = {};
     for (const field of ["recurrenceOwner", "terminalVerified", "seriesId", "masterEventId", "originalStart"] as const) {
+      if (field === "recurrenceOwner" && verifiedOccurrence) continue;
       if (projection[field] === undefined) identityTerms.push(`attribute_not_exists(${field})`);
       else {
         identityTerms.push(`${field} = :${field}`);
@@ -3025,6 +3040,16 @@ export class StateRepository {
     const conditionValues = { ":profile": projection.profile, ":task": projection.taskId,
       ":event": projection.eventId, ":completed": projection.completedAt,
       ...optionalValues };
+    const occurrenceObservedCondition = (row: Record<string, unknown>) => {
+      const fields = ["profile", "taskId", "eventId", "completedAt", "reopenedAt", "recurrenceOwner",
+        "terminalVerified", "seriesId", "masterEventId", "originalStart", "expiresAt", "updatedAt"];
+      const names = Object.fromEntries(fields.map((field, index) => [`#observed${index}`, field]));
+      const values = Object.fromEntries(fields.flatMap((field, index) => Object.hasOwn(row, field)
+        ? [[`:observed${index}`, row[field]]] : []));
+      return { ConditionExpression: fields.map((field, index) => Object.hasOwn(row, field)
+        ? `#observed${index} = :observed${index}` : `attribute_not_exists(#observed${index})`).join(" AND "),
+      ExpressionAttributeNames: names, ExpressionAttributeValues: values };
+    };
     const transactionItems: Array<Record<string, unknown>> = [
       { ConditionCheck: { TableName: table, Key: key(`MAPPING_RETIREMENT#${projection.taskId}`),
         ConditionExpression: "attribute_not_exists(pk)" } },
@@ -3056,29 +3081,38 @@ export class StateRepository {
         TableName: table, Item: { ...item, ...rowKey },
         ConditionExpression: "#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :previous"
           + " AND attribute_not_exists(reopenedAt) AND attribute_not_exists(terminalVerified)"
-          + " AND attribute_not_exists(recurrenceOwner) AND attribute_not_exists(seriesId)"
+          + occurrenceOwnerCondition(survivor).expression + " AND attribute_not_exists(seriesId)"
           + " AND attribute_not_exists(masterEventId) AND attribute_not_exists(originalStart)",
         ExpressionAttributeNames: conditionNames,
         ExpressionAttributeValues: { ":profile": projection.profile, ":task": projection.taskId,
-          ":event": projection.eventId, ":previous": survivor.completedAt },
+          ":event": projection.eventId, ":previous": survivor.completedAt,
+          ...occurrenceOwnerCondition(survivor).values },
       } });
       else if(survivor&&canReplaceReopenedOccurrence(survivor))transactionItems.push({Put:{
         TableName:table,Item:{...item,...rowKey},
         ConditionExpression:"#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :previous"
-          +" AND reopenedAt = :reopened AND seriesId = :series AND masterEventId = :master AND originalStart = :start",
+          +" AND reopenedAt = :reopened AND seriesId = :series AND masterEventId = :master AND originalStart = :start"
+          +occurrenceOwnerCondition(survivor).expression,
         ExpressionAttributeNames:conditionNames,ExpressionAttributeValues:{":profile":projection.profile,
           ":task":projection.taskId,":event":projection.eventId,":previous":survivor.completedAt,
           ":reopened":survivor.reopenedAt,":series":projection.seriesId,":master":projection.masterEventId,
-          ":start":projection.originalStart},
+          ":start":projection.originalStart,...occurrenceOwnerCondition(survivor).values},
       }});
+      else if (survivor && needsOccurrenceOwnerNormalization(survivor)) transactionItems.push({ Put: {
+        TableName: table, Item: { ...item, ...rowKey }, ...occurrenceObservedCondition(survivor),
+      } });
       else if (survivor && Number.isSafeInteger(survivor.expiresAt)) transactionItems.push({ Update: {
         TableName: table, Key: rowKey, UpdateExpression: "REMOVE expiresAt",
         ...(standalone ? standaloneProofCondition(survivor, projection) : {
-          ConditionExpression: identityCondition, ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues }),
+          ConditionExpression: identityCondition + occurrenceOwnerCondition(survivor).expression,
+          ExpressionAttributeNames: conditionNames,
+          ExpressionAttributeValues: { ...conditionValues, ...occurrenceOwnerCondition(survivor).values } }),
       } });
       else if (survivor) transactionItems.push({ ConditionCheck: {
         TableName: table, Key: rowKey, ...(standalone ? standaloneProofCondition(survivor, projection) : {
-          ConditionExpression: identityCondition, ExpressionAttributeNames: conditionNames, ExpressionAttributeValues: conditionValues }),
+          ConditionExpression: identityCondition + occurrenceOwnerCondition(survivor).expression,
+          ExpressionAttributeNames: conditionNames,
+          ExpressionAttributeValues: { ...conditionValues, ...occurrenceOwnerCondition(survivor).values } }),
       } });
       else transactionItems.push({ Put: {
         TableName: table, Item: { ...item, ...rowKey },

@@ -25,6 +25,12 @@ test("recognizes a completed one-off task attached to an exact historical Calend
   assert.equal(decide(), true);
 });
 
+test("legacy recurrence owner labels do not override the exact historical occurrence proof", () => {
+  for (const recurrenceOwner of ["calendar", "todoist"]) {
+    assert.equal(decide({ mapping: { ...mapping, recurrenceOwner } }), true);
+  }
+});
+
 test("rejects recurring, reopened, young, and cross-project Todoist task evidence", () => {
   for (const changed of [
     { ...task, due: { is_recurring: true } },
