@@ -782,6 +782,55 @@ async function runCurrentOccurrenceDeletionOnly(profile, { timeoutMs, runTag }) 
   return { profile, token, cleanup: true, status: "passed", scope: "current_occurrence_deletion_only" };
 }
 
+async function logMappedRecurringEditFailureReadback({ profile, config, calendar, todoist, fixture,
+  expectedSeriesId, expectedRecurrence, expectedDate, requester }) {
+  const state = new StateRepository();
+  const reads = await Promise.allSettled([
+    todoist.getTask(fixture.taskId),
+    calendar.getEvent(fixture.eventId),
+    providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+    todoist.listProjectComments(config.todoistProjectId, true),
+    calendar.listLinkedEventsByTodoistTaskId(fixture.taskId),
+    state.getReconciliationState(profile),
+  ]);
+  const value = index => reads[index].status === "fulfilled" ? reads[index].value : undefined;
+  const task = value(0);
+  const master = value(1);
+  const mapping = value(2);
+  const comments = value(3);
+  const linkedEvents = value(4);
+  const run = value(5);
+  const due = task?.due?.datetime || task?.due?.date;
+  const mappingComments = comments
+    ? buildProjectMappingIndex(comments).parsed.filter(entry => entry.payload.profile === profile
+      && entry.payload.projectId === config.todoistProjectId
+      && entry.payload.taskId === fixture.taskId
+      && entry.payload.masterEventId === fixture.eventId)
+    : undefined;
+  log("mapped_recurring_edit_failure_readback", {
+    profile, requester,
+    taskRead: reads[0].status === "fulfilled", taskIdentityMatches: task?.id === fixture.taskId,
+    taskRecurring: Boolean(task?.due?.is_recurring), taskDueMatchesExpected: sameProviderInstant(due, expectedDate),
+    taskDueMatchesMaster: sameProviderInstant(due, master?.start?.dateTime || master?.start?.date),
+    masterRead: reads[1].status === "fulfilled", masterConfirmed: master?.status === "confirmed",
+    masterRecurrencePreserved: JSON.stringify(master?.recurrence) === JSON.stringify(expectedRecurrence),
+    masterSharedTaskLinkMatches: master?.extendedProperties?.shared?.taskId === fixture.taskId,
+    taskTitleMatchesMaster: Boolean(task && master && task.content === master.summary),
+    taskDescriptionMatchesMaster: Boolean(task && master
+      && (task.description || "") === (master.description || "")),
+    mappingRead: reads[2].status === "fulfilled", mappingTaskMatches: mapping?.taskId === fixture.taskId,
+    mappingMasterMatches: mapping?.masterEventId === fixture.eventId,
+    mappingSeriesMatches: mapping?.seriesId === expectedSeriesId,
+    mappingCommentCount: mappingComments?.length,
+    linkedMasterCount: linkedEvents?.filter(event => event.id === fixture.eventId).length,
+    reconciliationRead: reads[5].status === "fulfilled", reconciliationStatus: run?.status,
+    unresolved: Number.isFinite(run?.unresolved) ? run.unresolved : null,
+    conflictCount: Number.isFinite(run?.result?.conflict) ? run.result.conflict : null,
+    blockedCount: Number.isFinite(run?.result?.blocked) ? run.result.blocked : null,
+    failedReadCount: reads.filter(result => result.status === "rejected").length,
+  });
+}
+
 async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
   if (profile !== "antonio") {
     throw new Error("Mapped recurring edit acceptance is restricted to the antonio profile");
@@ -845,7 +894,17 @@ async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
       throw new Error("Calendar did not retain the exact recurring master and RRULE after the guarded edit");
     }
     const requester = "production-e2e-mapped-recurring-edit";
-    await reconcileAfterProviderEdit(profile, timeoutMs, requester);
+    try {
+      await reconcileAfterProviderEdit(profile, timeoutMs, requester);
+    } catch (error) {
+      try {
+        await logMappedRecurringEditFailureReadback({ profile, config, calendar, todoist, fixture,
+          expectedSeriesId, expectedRecurrence: original.event.recurrence, expectedDate: shiftedDate, requester });
+      } catch (diagnosticError) {
+        log("mapped_recurring_edit_failure_readback_failed", { profile, error: safeFailure(diagnosticError) });
+      }
+      throw error;
+    }
     const expected = await poll(`${profile} mapped recurring Calendar edit converges`, timeoutMs,
       async () => {
         const [liveTask, liveMaster, mapping, comments, linkedEvents] = await Promise.all([
