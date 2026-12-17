@@ -369,7 +369,7 @@ test("project move repairs the destination despite obsolete tombstone state", as
   assert.equal(state.tombstones.has(`home:${task.id}`), false);
 });
 
-test("recurring Calendar projection moves its master and active-instance mapping without persisted owner", async () => {
+test("recurring Calendar projection moves and persists only the stable master mapping", async () => {
   const previous = { id: "task-7", project_id: HOME, content: "Weekly task", due: { date: "2026-09-10" }, updated_at: "2026-09-03T09:00:00Z" };
   const task = { ...previous, project_id: WORK, updated_at: "2026-09-03T10:00:00Z" };
   const calendars = calendarSet();
