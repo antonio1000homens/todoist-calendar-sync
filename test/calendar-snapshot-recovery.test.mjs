@@ -513,7 +513,7 @@ test("snapshot recovery retains an ending-only recurrence returned with a zone-l
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_readback_mismatch"), false);
 });
 
-test("snapshot recovery fails closed without creating a timed recurrence when Todoist and Calendar zones differ", async () => {
+test("snapshot recovery reports a timed recurrence timezone mismatch as nonblocking unsupported", async () => {
   const master = {
     id: "finite-master", iCalUID: "finite-series", status: "confirmed", summary: "Task", description: "",
     start: { dateTime: "2026-11-04T14:00:00Z", timeZone: "Europe/London" },
@@ -538,11 +538,15 @@ test("snapshot recovery fails closed without creating a timed recurrence when To
     },
   };
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(creates, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_timezone_mismatch"));
+  const diagnostic = state.audits.find((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic.detail.reason, "calendar_todoist_timezone_mismatch");
+  assert.equal(diagnostic.detail.nonBlocking, true);
+  assert.equal(diagnostic.detail.todoistProjectionCreated, false);
 });
 
 test("snapshot recovery imports an all-day finite recurrence using the verified Calendar resource timezone", async () => {
@@ -766,11 +770,15 @@ test("all-day recurrence timezone mismatch fails closed before Todoist or mappin
     },
   };
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(writes, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_timezone_mismatch"));
+  const diagnostic = state.audits.find((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic.detail.reason, "calendar_todoist_timezone_mismatch");
+  assert.equal(diagnostic.detail.nonBlocking, true);
+  assert.equal(diagnostic.detail.todoistProjectionCreated, false);
 });
 
 test("historical standalone events do not consume the single-item reconciliation budget", async () => {

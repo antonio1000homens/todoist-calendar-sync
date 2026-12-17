@@ -771,9 +771,11 @@ export async function reconcileUnmappedCalendar(
         return;
       }
       if (todoistTimeZone !== seriesTimeZone) {
-        summary.conflicts += 1;
-        await state.audit(profile, "calendar_recurrence_todoist_timezone_mismatch", {
+        summary.skipped += 1;
+        await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
           seriesId, masterEventId: master.id, calendarTimeZone: seriesTimeZone, todoistTimeZone,
+          reason: "calendar_todoist_timezone_mismatch", outcome: "source_left_unchanged",
+          nonBlocking: true, todoistProjectionCreated: false,
         });
         return;
       }
