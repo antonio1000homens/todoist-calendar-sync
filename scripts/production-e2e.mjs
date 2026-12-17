@@ -1344,22 +1344,39 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         ...(movedCurrentTask.due.timezone ? { timezone: movedCurrentTask.due.timezone } : {}),
       },
     });
-    const restoredTodoistCurrent = await poll(
-      `${profile} Todoist current occurrence due restoration`, timeoutMs,
-      async () => {
-        const [task, instance, master] = await Promise.all([
-          todoist.getTask(recurringTaskId),
-          calendar.getEvent(currentOccurrence.id),
-          calendar.getEvent(recurringEventId),
-        ]);
-        return { task, instance, master };
-      },
-      ({ task, instance, master }) => task.due?.is_recurring
-        && timestampsMatch(task.due.datetime || task.due.date, currentDueBeforeReschedule)
-        && timestampsMatch(instance.start?.dateTime, currentDueBeforeReschedule)
-        && (instance.originalStartTime?.dateTime || instance.originalStartTime?.date) === immutableOriginalStart
-        && JSON.stringify(master.recurrence) === JSON.stringify(masterRuleBeforeReschedule),
-    );
+    let todoistCurrentRestoreState;
+    let restoredTodoistCurrent;
+    try {
+      restoredTodoistCurrent = await poll(
+        `${profile} Todoist current occurrence due restoration`, timeoutMs,
+        async () => {
+          const [task, instance, master] = await Promise.all([
+            todoist.getTask(recurringTaskId),
+            calendar.getEvent(currentOccurrence.id),
+            calendar.getEvent(recurringEventId),
+          ]);
+          return { task, instance, master };
+        },
+        ({ task, instance, master }) => {
+          todoistCurrentRestoreState = {
+            task_recurring: Boolean(task.due?.is_recurring),
+            task_due: Boolean(task.due?.is_recurring
+              && timestampsMatch(task.due.datetime || task.due.date, currentDueBeforeReschedule)),
+            calendar_instance_due: timestampsMatch(instance.start?.dateTime, currentDueBeforeReschedule),
+            original_start_preserved: (instance.originalStartTime?.dateTime || instance.originalStartTime?.date)
+              === immutableOriginalStart,
+            master_recurrence_preserved: JSON.stringify(master.recurrence) === JSON.stringify(masterRuleBeforeReschedule),
+          };
+          return Object.values(todoistCurrentRestoreState).every(Boolean);
+        },
+      );
+    } catch (error) {
+      if (error instanceof AcceptanceTimeoutError && todoistCurrentRestoreState) {
+        throw new Error(`series_edit_todoist_due_restoration_failed:${Object.entries(todoistCurrentRestoreState)
+          .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+      }
+      throw error;
+    }
     log("todoist_current_occurrence_reschedule_verified", {
       profile, instanceOnly: true, originalStartPreserved: true, recurrenceRulePreserved: true,
     });
