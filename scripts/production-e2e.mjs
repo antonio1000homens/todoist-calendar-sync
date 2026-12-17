@@ -1189,15 +1189,17 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
 
     const assertNoopReconciliation = (result, pass) => {
       const counts = result?.result || {};
+      const zeroCounters = ["provider_mutations", "conflict", "blocked", "todoist_to_calendar",
+        "calendar_to_todoist", "created", "removed", "moved", "recurrence_repaired",
+        "recurrence_blocked", "recurrence_unverified"];
       if (result?.status !== "succeeded" || result.unresolved !== 0
-        || !Number.isFinite(counts.provider_mutations) || counts.provider_mutations !== 0
-        || Number(counts.conflict || 0) !== 0 || Number(counts.blocked || 0) !== 0) {
+        || zeroCounters.some(key => !Number.isFinite(counts[key]) || counts[key] !== 0)) {
         throw new Error(`Ordinary reconciliation pass ${pass} was not a clean provider no-op`);
       }
       log("todoist_completion_ordinary_reconciliation_pass_verified", {
         profile, pass, unresolved: result.unresolved,
         providerMutations: counts.provider_mutations,
-        conflicts: Number(counts.conflict || 0), blocked: Number(counts.blocked || 0),
+        conflicts: counts.conflict, blocked: counts.blocked,
       });
     };
     const requester = "production-e2e-todoist-completion-local";
