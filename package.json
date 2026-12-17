@@ -18,6 +18,7 @@
     "seed:review-inbox": "npm run build --silent && node scripts/seed-review-inbox.mjs",
     "cleanup:routine-audit": "npm run build --silent && node scripts/cleanup-routine-audit.mjs",
     "state:inspect": "npm run build --silent && node scripts/audit-state-retention.mjs",
+    "state:inventory-legacy": "node scripts/production-legacy-state-inventory.mjs",
     "state:inspect-verified-deletion-residue": "node scripts/inspect-verified-deletion-residue.mjs",
     "state:inspect-repair-retention": "npm run build --silent && node scripts/inspect-repair-retention.mjs",
     "state:audit-deleted-recurrences": "npm run build --silent && node scripts/audit-deleted-recurrences.mjs",

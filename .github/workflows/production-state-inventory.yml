@@ -1,0 +1,82 @@
+name: Production DynamoDB state inventory
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: todoist-calendar-sync-production
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ROLE_TO_ASSUME: ${{ vars.AWS_ROLE_TO_ASSUME }}
+      STACK_NAME: ${{ vars.STACK_NAME }}
+      LEGACY_STATE_INVENTORY_RESULT_FILE: legacy-state-inventory.json
+    steps:
+      - name: Validate protected environment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in AWS_REGION AWS_ROLE_TO_ASSUME STACK_NAME; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing production environment variable: $name" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
+          role-session-name: github-actions-todoist-calendar-state-inventory
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve production state table
+        shell: bash
+        run: |
+          set -euo pipefail
+          state_table="$(aws cloudformation describe-stack-resource \
+            --region "$AWS_REGION" \
+            --stack-name "$STACK_NAME" \
+            --logical-resource-id SyncState \
+            --query 'StackResourceDetail.PhysicalResourceId' \
+            --output text)"
+          if [ -z "$state_table" ] || [ "$state_table" = None ]; then
+            echo 'Production state table could not be resolved.' >&2
+            exit 1
+          fi
+          echo "STATE_TABLE_NAME=$state_table" >> "$GITHUB_ENV"
+
+      - name: Read sanitized state key-family inventory
+        run: node scripts/production-legacy-state-inventory.mjs
+
+      - name: Upload sanitized state inventory
+        if: ${{ always() && hashFiles('legacy-state-inventory.json') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: production-legacy-state-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: legacy-state-inventory.json
+          if-no-files-found: error
+          retention-days: 3
