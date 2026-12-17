@@ -102,10 +102,9 @@ test("real DynamoDB Local retirement transactions", async t => {
             : state.retireVerifiedCompletedSeriesMapping({ mapping: m, completedAt: old,
                 projections, certificate: cert, reservationToken: token });
         await put(control, { excluded: true });
-        assert.equal(await begin(), undefined, "exclusion blocks reservation");
-        await del(control);
+        await put(eventControl, { excluded: true });
         const first = await begin();
-        assert.equal(typeof first, "string");
+        assert.equal(typeof first, "string", "legacy exclusions do not block reservation");
         assert.equal(await begin(), undefined, "active lease cannot be stolen");
         await local.send(new UpdateCommand({ TableName: table, Key: lock,
           UpdateExpression: "SET leaseUntilMs = :past", ExpressionAttributeValues: { ":past": Date.now() - 1 } }));
@@ -115,22 +114,23 @@ test("real DynamoDB Local retirement transactions", async t => {
         await state.endMappingRetirement(m.taskId, first);
         assert.ok(await get(lock), "stale release cannot remove replacement");
         assert.equal(await finish(first), false);
-        // Both exact control checks must be evaluated by DynamoDB, not mocked.
+        // Active repair locks still block final cleanup. Both exact control
+        // checks must be evaluated by DynamoDB, not mocked.
         for (const guard of [control, eventControl]) {
-          await put(guard, { excluded: true });
-          assert.equal(await finish(retry), false, "final transaction rolls back on exclusion");
+          await put(guard, { activeRepair: "another-operation" });
+          assert.equal(await finish(retry), false, "final transaction rolls back on active repair");
           for (const k of maps) assert.ok(await get(k));
           assert.ok(await get(lock));
           if (kind === "completed") assert.ok(await get(markerKeys(m.eventId)[0]));
           if (kind === "occurrence") assert.ok(await get(markerKeys(m.eventId)[0]));
           if (kind === "series") assert.ok(await get(certKey));
-          await del(guard);
+          await put(guard, { excluded: true });
         }
         await state.endMappingRetirement(m.taskId, retry);
         assert.equal(await get(lock), undefined);
         const finalToken = await begin();
         assert.equal(typeof finalToken, "string");
-        assert.equal(await finish(finalToken), true);
+        assert.equal(await finish(finalToken), true, "legacy exclusions do not block exact terminal cleanup");
         for (const k of maps) assert.equal(await get(k), undefined);
         assert.equal(await get(lock), undefined);
         if (kind === "completed") for (const k of markerKeys(m.eventId)) assert.equal(await get(k), undefined);
