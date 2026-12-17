@@ -120,6 +120,7 @@ async function readWorkerEvents() {
     return {
       status: "readback_completed",
       events: safeEvents.sort((left, right) => (left.timestamp || "").localeCompare(right.timestamp || "")).slice(-100),
+      matchedEventCounts: Object.fromEntries(results.map(result => [result.source, result.events.length])),
       truncated: results.some(result => result.truncated),
     };
   } catch (error) {
