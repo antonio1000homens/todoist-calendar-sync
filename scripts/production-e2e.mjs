@@ -562,7 +562,6 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
     throw new Error("Calendar no-legacy discovery write did not clear the exact provider links");
   }
   let nativeDiscoveryState;
-  let nativeDiscoveryIdentityKinds;
   try {
     await poll(
       `${profile} Calendar update rediscovers recurring task without legacy mapping`, timeoutMs,
@@ -576,16 +575,6 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
       },
       ({ master, currentTask, mapping, stored }) => {
         const shared = master.extendedProperties?.shared || {};
-        nativeDiscoveryIdentityKinds = {
-          before_series_matches_calendar_identity: discoveryMapping.seriesId === (master.iCalUID || master.id),
-          before_series_matches_master_id: discoveryMapping.seriesId === master.id,
-          recovered_series_matches_calendar_identity: mapping?.seriesId === (master.iCalUID || master.id),
-          recovered_series_matches_master_id: mapping?.seriesId === master.id,
-          recovered_series_matches_task_id: mapping?.seriesId === currentTask.id,
-          recovered_series_matches_shared_identity: mapping?.seriesId === shared.syncSeriesId,
-          shared_todoist_recurrence_present: Boolean(shared.todoistRecurrence),
-          shared_phase_b_marker_present: shared.todoistPhaseBVersion === "1",
-        };
         nativeDiscoveryState = {
           master_recurring: master.recurrence?.length === 1,
           master_task_link: shared.taskId === fixture.taskId,
@@ -609,7 +598,6 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
   } catch (error) {
     if (error instanceof AcceptanceTimeoutError && nativeDiscoveryState) {
       throw new Error(`calendar_unlinked_series_discovery_failed:${Object.entries(nativeDiscoveryState)
-        .map(([name, passed]) => `${name}=${passed}`).join(",")};identity_kinds:${Object.entries(nativeDiscoveryIdentityKinds || {})
         .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
     }
     throw error;
