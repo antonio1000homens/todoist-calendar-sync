@@ -4964,7 +4964,7 @@ export class Synchronizer {
     // Some provider reads omit iCalUID even though the exact master ID still
     // resolves its project-comment correlation. Keep the provider's stable
     // series identity when that happens instead of deriving a second series.
-    const seriesId = existing?.seriesId || observedSeriesId;
+    let seriesId = existing?.seriesId || observedSeriesId;
     const finiteWeekly = finiteWeeklyCalendarRuleCandidate(master);
     // Supported rules are admitted from the current provider representation,
     // including exact legacy mirrors whose Calendar master is now representable.
@@ -5129,6 +5129,12 @@ export class Synchronizer {
         task = compatible[0].task;
         active = compatible[0].event;
         discoveredTaskCandidate = true;
+        // A Todoist-native series keeps the Todoist task ID as its stable
+        // series identity. When both provider links are missing, retained
+        // native recurrence metadata on the Calendar master identifies that
+        // representation and lets rediscovery reconstruct the same identity.
+        const shared = master.extendedProperties?.shared || {};
+        if (shared.todoistRecurrence || shared.todoistPhaseBVersion === "1") seriesId = task.id;
       }
     }
     if (!active) {
