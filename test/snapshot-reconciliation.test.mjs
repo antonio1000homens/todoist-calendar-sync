@@ -319,21 +319,32 @@ test("ordinary snapshot reconciliation retires a deleted one-off task's exact Ca
   const occurrence = event({ id: "instance-1", recurringEventId: master.id, status: "confirmed",
     originalStartTime: { date: due }, start: { date: due }, extendedProperties: { shared: { taskId: "task-1" } } });
   const oneOff = task({ due: { date: due, is_recurring: false } });
+  const independentTask = task({ id: "assigned-task-1", content: "Independent assigned task",
+    due: { date: "2027-01-09" } });
+  const independentEvent = event({ id: "standalone-event-1", summary: independentTask.content,
+    start: { date: "2027-01-09" }, end: { date: "2027-01-10" },
+    extendedProperties: { shared: { taskId: independentTask.id } } });
   const m = { ...mapping(), eventId: master.id, masterEventId: master.id, seriesId: "series-1",
     syncedDue: due, syncBaseline: providerSyncBaseline(oneOff, occurrence, master) };
   const state = new FakeState(m);
   state.mutationAllowed = async () => true;
   state.purgeDeletedPairWithOutcome = async () => ({ ok: true });
-  const events = new Map([[master.id, master], [occurrence.id, occurrence]]);
-  const clients = fakeClients({ listedTasks: [], taskById: new Map(), calendarEvents: events });
+  const events = new Map([[master.id, master], [occurrence.id, occurrence],
+    [independentEvent.id, independentEvent]]);
+  const clients = fakeClients({ listedTasks: [independentTask],
+    taskById: new Map([[independentTask.id, independentTask]]), calendarEvents: events });
   const store = new FakeStore(m);
+  store.mappings.push({ ...mapping(), taskId: independentTask.id, eventId: independentEvent.id,
+    projectId: HOME, syncBaseline: providerSyncBaseline(independentTask, independentEvent) });
   const result = await makeReconciler({ state, store, clients }).reconcile("home");
   assert.equal(result.counts.deleted_retired, 1);
   assert.equal(events.has(master.id), true);
   assert.equal(events.has(occurrence.id), false);
+  assert.deepEqual(events.get(independentEvent.id), independentEvent);
   assert.deepEqual(clients.metrics.calendarDeletes, [occurrence.id]);
   assert.deepEqual(clients.metrics.calendarUpdates, []);
   assert.deepEqual(clients.metrics.todoistUpdates, []);
+  assert.deepEqual(clients.metrics.todoistDeletes, []);
   assert.equal(store.baselines.has(`home:${m.taskId}`), false);
 });
 
