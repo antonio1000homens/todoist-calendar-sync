@@ -622,27 +622,45 @@ async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag })
   }
   const token = `${runTag}-${profile}-${randomUUID().slice(0, 8)}`;
   const fixture = {
-    title: `[E2E ${token}] unlinked weekly rediscovery`,
-    description: `Disposable weekly rediscovery fixture ${token}.`,
+    title: `[E2E ${token}] Calendar-native unlinked weekly rediscovery`,
+    description: `Disposable Calendar-native weekly rediscovery fixture ${token}.`,
   };
   let failure;
   try {
-    const task = await todoist.upsertTask({
-      content: fixture.title, description: fixture.description,
-      project_id: config.todoistProjectId, due: { string: "every week", is_recurring: true },
+    const startsAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+    const startsOn = startsAt.toISOString().slice(0, 10);
+    const endsOn = new Date(startsAt.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const master = await calendar.upsertEvent({
+      summary: fixture.title, description: fixture.description,
+      start: { date: startsOn }, end: { date: endsOn },
+      recurrence: ["RRULE:FREQ=WEEKLY"],
     });
-    fixture.taskId = task.id;
-    fixture.due = task.due?.datetime || task.due?.date;
-    if (!fixture.taskId || !task.due?.is_recurring) throw new Error("Todoist did not create a native weekly fixture");
-    const master = await poll(`${profile} unlinked weekly discovery Calendar master`, timeoutMs,
-      () => calendar.findByTodoistTaskId(fixture.taskId), candidate => Boolean(candidate?.recurrence?.length));
     fixture.eventId = master.id;
-    await poll(`${profile} unlinked weekly discovery provider mapping`, timeoutMs,
+    const task = await poll(`${profile} Calendar-native weekly fixture creates one recurring Todoist task`, timeoutMs,
+      () => todoist.listTasks(config.todoistProjectId), tasks =>
+        tasks.filter(candidate => candidate.content === fixture.title && candidate.due?.is_recurring).length === 1,
+    ).then(tasks => tasks.find(candidate => candidate.content === fixture.title && candidate.due?.is_recurring));
+    fixture.taskId = task?.id;
+    fixture.due = task?.due?.datetime || task?.due?.date;
+    if (!fixture.eventId || !fixture.taskId || !task?.due?.is_recurring) {
+      throw new Error("Calendar-native weekly fixture did not produce its exact recurring Todoist projection");
+    }
+    const mappedFixture = await poll(`${profile} Calendar-native unlinked weekly discovery provider mapping`, timeoutMs,
       async () => ({ event: await calendar.getEvent(fixture.eventId),
         mapping: await providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId) }),
       ({ event, mapping }) => event.extendedProperties?.shared?.taskId === fixture.taskId
         && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
         && Boolean(mapping.seriesId));
+    fixture.seriesId = mappedFixture.mapping.seriesId;
+    if (!fixture.seriesId) throw new Error("Calendar-native fixture mapping has no stable series identity");
+    const shared = mappedFixture.event.extendedProperties?.shared || {};
+    if (fixture.seriesId === fixture.taskId || shared.todoistRecurrence || shared.todoistPhaseBVersion === "1") {
+      throw new Error("Calendar-native fixture unexpectedly carries Todoist-native recurrence identity");
+    }
+    const expectedCalendarSeriesId = mappedFixture.event.iCalUID || mappedFixture.event.id;
+    if (fixture.seriesId !== expectedCalendarSeriesId) {
+      throw new Error("Calendar-native fixture mapping does not use its provider series identity");
+    }
     await runUnlinkedRecurringDiscovery({ profile, config, calendar, todoist, fixture, timeoutMs });
   } catch (error) {
     failure = error;
@@ -674,7 +692,7 @@ async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag })
     if (failure) log("unlinked_weekly_discovery_finished_failed", { profile, error: safeFailure(failure) });
     if (cleanupFailure) throw new Error("Recurring fixture cleanup could not safely identify its Calendar master", { cause: cleanupFailure });
   }
-  return { profile, token, cleanup: true, status: "passed", scope: "unlinked_recurring_discovery_only" };
+  return { profile, token, cleanup: true, status: "passed", scope: "calendar_native_unlinked_recurring_discovery_only" };
 }
 
 async function runCurrentOccurrenceDeletionOnly(profile, { timeoutMs, runTag }) {

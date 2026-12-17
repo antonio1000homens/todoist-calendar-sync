@@ -1664,9 +1664,12 @@ test("Calendar delta worker rediscovers a weekly pair with no provider links or 
   assert.equal(clients.projectComments.length, 1);
   assert.equal(linkedComment?.payload.taskId, task.id);
   assert.equal(linkedComment?.payload.masterEventId, master.id);
+  assert.equal(linkedComment?.payload.seriesId, master.iCalUID,
+    "Calendar-native identity must survive discovery after both correlations are absent");
   assert.equal(linkedComment?.payload.activeInstanceId, undefined);
   assert.equal(clients.events.get(master.id).extendedProperties.shared.taskId, task.id);
   assert.equal(clients.events.get(master.id).extendedProperties.shared.syncTaskId, task.id);
+  assert.equal(clients.events.get(master.id).extendedProperties.shared.syncSeriesId, master.iCalUID);
   assert.ok(state.audits.some(entry => entry.action === "calendar_provider_pair_recovered_by_unique_match"));
 
   await sync.process({ ...delivery, id: "incremental-calendar-unlinked-series-replay" });

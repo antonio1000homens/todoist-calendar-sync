@@ -40,7 +40,7 @@ on:
         default: false
         type: boolean
       unlinked_recurring_discovery_only:
-        description: Run only the disposable weekly no-legacy recurring rediscovery acceptance and targeted cleanup
+        description: Run only the disposable Calendar-native weekly no-legacy recurring rediscovery acceptance and targeted cleanup
         required: false
         default: false
         type: boolean
