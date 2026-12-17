@@ -83,7 +83,6 @@ class FakeState {
     this.audits = [];
     this.operations = [];
     this.orphanCandidates = new Map();
-    this.todoistSyncCursor = undefined;
   }
   async getMode() { return "aws"; }
   async getMappingByTask(profile, taskId) {
@@ -131,11 +130,6 @@ class FakeState {
   }
   async clearOrphanRetirementCandidate(profile, taskId, eventId) {
     this.orphanCandidates.delete(`${profile}:${taskId}:${eventId}`);
-  }
-  async getTodoistSyncCursor() { return this.todoistSyncCursor; }
-  async saveTodoistSyncCursor(_profile, expected, next) {
-    assert.equal(this.todoistSyncCursor, expected);
-    this.todoistSyncCursor = next;
   }
   async retireConfirmedOrphanStandaloneMapping(m, firstAbsentAt, calendarVersion) {
     this.orphanRetirement = { mapping: m, firstAbsentAt, calendarVersion };
@@ -232,9 +226,8 @@ function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, p
       return {
         todoist: {
           async listTasks() { return listedTasks; },
-          ...(syncChanges ? { async readTodoistItemChanges(token) {
-            assert.equal(token, "previous-cursor");
-            return syncChanges;
+          ...(syncChanges ? { async readTodoistItemChanges() {
+            throw new Error("ordinary reconciliation must not read Todoist completion deltas");
           } } : {}),
           async getTask(taskId) {
             const value = taskById.get(taskId);
@@ -1107,12 +1100,11 @@ test("durable completion proof permits metadata retirement after an active-only 
     && a.detail.reason === "durable_completion_proof_and_active_only_task_absence_after_grace"), true);
 });
 
-test("incremental Sync checked=true update is durably captured before its cursor advances", async () => {
+test("ordinary reconciliation ignores Todoist completion deltas", async () => {
   const completedAt = new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString();
   const m = { ...mapping(), projectCommentId: "comment-1" };
   const oldEvent = event();
   const state = new FakeState(m);
-  state.todoistSyncCursor = "previous-cursor";
   const comment = { id: m.projectCommentId, project_id: HOME, content: serializeMappingComment(m, HOME) };
   const clients = fakeClients({ listedTasks: [], taskById: new Map(),
     calendarEvents: new Map([[oldEvent.id, oldEvent]]), projectComment: comment,
@@ -1122,9 +1114,8 @@ test("incremental Sync checked=true update is durably captured before its cursor
 
   const result = await makeReconciler({ state, store: new FakeStore(m), clients }).reconcile("home");
 
-  assert.equal(result.counts.completed_retired, 1);
-  assert.equal(state.todoistSyncCursor, "next-cursor");
-  assert.equal(state.completedPair.event.completedAt, completedAt);
+  assert.equal(result.counts.completed_retired, 0);
+  assert.equal(state.completedPair, undefined);
   assert.deepEqual(clients.metrics.calendarDeletes, []);
   assert.deepEqual(clients.metrics.todoistDeletes, []);
 });
