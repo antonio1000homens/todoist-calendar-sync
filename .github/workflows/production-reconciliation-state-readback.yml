@@ -1,0 +1,95 @@
+name: Production reconciliation state readback
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Production profile whose reconciliation state to inspect
+        required: true
+        type: choice
+        options:
+          - antonio
+          - home
+          - work
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: todoist-calendar-sync-reconciliation-state-readback-${{ inputs.profile }}
+  cancel-in-progress: false
+
+jobs:
+  readback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ROLE_TO_ASSUME: ${{ vars.AWS_ROLE_TO_ASSUME }}
+      STACK_NAME: ${{ vars.STACK_NAME }}
+      RECONCILIATION_STATE_PROFILE: ${{ inputs.profile }}
+      RECONCILIATION_STATE_RESULT_FILE: reconciliation-state-readback.json
+    steps:
+      - name: Validate protected environment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in AWS_REGION AWS_ROLE_TO_ASSUME STACK_NAME RECONCILIATION_STATE_PROFILE; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing production environment variable: $name" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production client code
+        run: npm run build
+
+      - name: Configure AWS credentials through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_TO_ASSUME }}
+          role-session-name: github-actions-todoist-calendar-state-readback
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve production state table
+        shell: bash
+        run: |
+          set -euo pipefail
+          state_table="$(aws cloudformation describe-stack-resource \
+            --region "$AWS_REGION" \
+            --stack-name "$STACK_NAME" \
+            --logical-resource-id SyncState \
+            --query 'StackResourceDetail.PhysicalResourceId' \
+            --output text)"
+          if [ -z "$state_table" ] || [ "$state_table" = None ]; then
+            echo 'Production state table could not be resolved.' >&2
+            exit 1
+          fi
+          echo "STATE_TABLE_NAME=$state_table" >> "$GITHUB_ENV"
+
+      - name: Read sanitized reconciliation state
+        run: node scripts/production-reconciliation-state-readback.mjs
+
+      - name: Upload state readback result
+        if: ${{ always() && hashFiles('reconciliation-state-readback.json') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: production-reconciliation-state-${{ inputs.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reconciliation-state-readback.json
+          if-no-files-found: error
+          retention-days: 3
