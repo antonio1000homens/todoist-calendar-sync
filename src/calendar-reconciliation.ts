@@ -730,10 +730,11 @@ export async function reconcileUnmappedCalendar(
         || Date.parse(activeOriginal) !== Date.parse(activeEffective)
       : activeOriginal !== activeEffective));
     if (finiteWeekly && activeMoved) {
-      summary.conflicts += 1;
-      await state.audit(profile, "calendar_recurrence_todoist_moved_occurrence_requires_review", {
+      summary.skipped += 1;
+      await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id, eventId: active.id,
         reason: "active_moved_occurrence_cannot_anchor_finite_todoist_projection",
+        outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
         calendarUpdatedAt: active.updated || master.updated,
         calendarEtag: active.etag || master.etag,
       });

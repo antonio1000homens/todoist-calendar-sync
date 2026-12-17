@@ -234,6 +234,10 @@ test("a moved finite recurrence occurrence review deduplicates by its Calendar e
   assert.equal(retainedConflictIdentity(action, { ...stable, calendarEtag: undefined }), undefined);
 });
 
+test("a moved finite recurrence with no safe Todoist projection is classified as routine unsupported telemetry", () => {
+  assert.equal(classifyAuditAction("calendar_recurrence_todoist_rule_unsupported"), "routine");
+});
+
 test("a resolved conflict reappearing unchanged receives a new retained incident ID", () => {
   const fingerprint = retainedConflictIdentity("todoist_snapshot_reconcile_unmapped_conflict", {
     taskId: "task-1", eventId: "event-1", mismatchCategories: ["title_mismatch"],

@@ -32,6 +32,7 @@ const ROUTINE_EXACT_ACTIONS = new Set([
   // native engine is meant to remove; the source and any existing mirror are
   // left intact and the structured diagnostic remains in normal telemetry.
   "calendar_recurrence_unsupported_rule",
+  "calendar_recurrence_todoist_rule_unsupported",
   "todoist_recurrence_unsupported_rule",
   // These are expected no-op Calendar changes, not actionable incidents.
   // Keep their structured CloudWatch telemetry without writing AUDIT# rows.
