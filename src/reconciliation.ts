@@ -72,8 +72,6 @@ interface ReconciliationStore {
   beginMappingRetirement?(mapping: Mapping, input: { kind: "completed" | "occurrence" | "orphan" | "series";
     completedAt?: string; firstAbsentAt?: string; calendarVersion?: string; freshTerminal?: boolean }): Promise<string | undefined>;
   endMappingRetirement?(taskId: string, token: string): Promise<void>;
-  getTodoistSyncCursor?(profile: Profile): Promise<string | undefined>;
-  saveTodoistSyncCursor?(profile: Profile, expected: string | undefined, next: string): Promise<void>;
   readCompletedSeriesRetirementEvidence?(profile: Profile, taskId: string, seriesId: string, maxRows?: number): Promise<{
     projections: CompletedCalendarProjection[]; certificate?: Record<string, unknown>; hasMore?: boolean;
   } | undefined>;
@@ -410,54 +408,6 @@ export class SnapshotReconciler {
       if (this.clientPairs.get(profile) === pending) this.clientPairs.delete(profile);
       throw error;
     }
-  }
-
-  private async captureIncrementalCompletionEvidence(profile: Profile, clients: ClientPair,
-    mappings: Mapping[]): Promise<void> {
-    const todoist = clients.todoist as Todoist & {
-      readTodoistItemChanges?: (token: string) => Promise<{ fullSync: boolean; syncToken: string; tasks: TodoistTask[] }>;
-    };
-    const cursorOwner = this.state as unknown as ReconciliationStore;
-    if (typeof todoist.readTodoistItemChanges !== "function"
-      || typeof cursorOwner.getTodoistSyncCursor !== "function"
-      || typeof cursorOwner.saveTodoistSyncCursor !== "function") return;
-    const previous = await cursorOwner.getTodoistSyncCursor.call(this.state, profile);
-    const changes = await todoist.readTodoistItemChanges(previous || "*");
-    // A first full sync seeds only the cursor; it is an active inventory and
-    // cannot reconstruct a completion transition that predates this cursor.
-    if (previous && !changes.fullSync) {
-      const byTask = new Map(mappings.map(mapping => [mapping.taskId, mapping]));
-      for (const changed of changes.tasks) {
-        const mapping = byTask.get(changed.id);
-        if (!mapping || mapping.profile !== profile || mapping.projectId !== profiles[profile].todoistProjectId
-          || mapping.seriesId || mapping.masterEventId || mapping.recurrenceId || mapping.recurrenceOwner) continue;
-        if (changed.is_completed !== true || changed.is_deleted
-          || changed.due?.is_recurring === true || changed.project_id !== profiles[profile].todoistProjectId
-          || typeof changed.completed_at !== "string" || !Number.isFinite(Date.parse(changed.completed_at))
-          || Date.parse(changed.completed_at) > Date.now()) {
-          if (changed.is_completed === false) {
-            // Sync deltas can be stale. Re-read the exact active task before
-            // invalidating durable evidence, especially when completed_at is
-            // null on the v1 active-task contract.
-            const current = await this.currentTask(clients.todoist, mapping.taskId);
-            await this.invalidateReopenedProof(profile, mapping, current);
-          }
-          continue;
-        }
-        const event = await this.currentEvent(clients.calendar, mapping.eventId);
-        if (event?.id !== mapping.eventId || event.status !== "confirmed"
-          || event.extendedProperties?.shared?.taskId !== mapping.taskId) continue;
-        await this.state.putCompletedCalendarProjection({ profile, taskId: mapping.taskId,
-          eventId: mapping.eventId, completedAt: changed.completed_at });
-        await this.state.audit(profile, "todoist_sync_completion_evidence_captured", {
-          taskId: mapping.taskId, eventId: mapping.eventId, completedAt: changed.completed_at,
-          reason: "incremental_items_checked_true_exact_mapping",
-        });
-      }
-    }
-    // Persist only after every candidate was validated and proof writes have
-    // succeeded. A retry replays the same delta and is idempotent.
-    await cursorOwner.saveTodoistSyncCursor.call(this.state, profile, previous, changes.syncToken);
   }
 
   private async providerMappings(profile: Profile, todoist?: Todoist): Promise<Mapping[]> {
@@ -3310,7 +3260,6 @@ export class SnapshotReconciler {
       mappedTaskIds = new Set(mappings.map(mapping => mapping.taskId));
       unmappedTasks = tasks.filter(task => !mappedTaskIds.has(task.id));
     }
-    await this.captureIncrementalCompletionEvidence(profile, clients, mappings);
     const counts = emptyCounts();
     if (!continuation?.recurrence && recurrence) {
       counts.recurrence_reported = 1;

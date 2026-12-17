@@ -3404,22 +3404,6 @@ export class StateRepository {
       Key: key(`ORPHAN_RETIRE#${profile}#${taskId}`, `EVENT#${eventId}`) }));
   }
 
-  async getTodoistSyncCursor(profile: Profile): Promise<string | undefined> {
-    const result = await client.send(new GetCommand({ TableName: this.ensureTable(),
-      Key: key(`TODOIST_SYNC#${profile}`, "CURSOR"), ConsistentRead: true }));
-    return typeof result.Item?.syncToken === "string" ? result.Item.syncToken : undefined;
-  }
-
-  async saveTodoistSyncCursor(profile: Profile, expected: string | undefined, next: string): Promise<void> {
-    if (!next || next === "*") throw new Error("Todoist Sync cursor must be a non-empty opaque token");
-    const cursorKey = key(`TODOIST_SYNC#${profile}`, "CURSOR");
-    await client.send(new PutCommand({ TableName: this.ensureTable(),
-      Item: { ...cursorKey, syncToken: next, updatedAt: now() },
-      ConditionExpression: expected === undefined ? "attribute_not_exists(pk)" : "syncToken = :expected",
-      ...(expected === undefined ? {} : { ExpressionAttributeValues: { ":expected": expected } }),
-    }));
-  }
-
   async retireConfirmedOrphanStandaloneMapping(mapping: Mapping, firstAbsentAt: string, calendarVersion: string,
     baselineUpdatedAt?: string, reservationToken?: string): Promise<boolean> {
     if (!reservationToken || !mapping.updatedAt || mapping.recurrenceOwner || mapping.recurrenceId || mapping.seriesId
