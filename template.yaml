@@ -80,11 +80,6 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: Explicit two-Lambda opt-in for confirmed item erasure; keep false until guarded acceptance and recovery are approved.
-  CompletedHistoryCleanupApply:
-    Type: String
-    Default: "false"
-    AllowedValues: ["true", "false"]
-    Description: Enable transactional seven-day COMPLETED_TASK retirement only after an operator-reviewed dry run.
   StateTableReadCapacity:
     Type: Number
     Default: 20
@@ -130,9 +125,6 @@ Parameters:
 Conditions:
   RunDailyReconciliation: !Equals [!Ref DailyReconciliationEnabled, "true"]
   HasBillingAlarmEmail: !Not [!Equals [!Ref BillingAlarmEmail, ""]]
-  # The disabled cleanup apply flag must not drive an endless daily scan.
-  # Operators can still invoke the separate dry-run CLI on demand.
-  RunCompletedHistoryCleanup: !Equals [!Ref CompletedHistoryCleanupApply, "true"]
 
 Globals:
   Function:
@@ -692,54 +684,6 @@ Resources:
       Principal: events.amazonaws.com
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !GetAtt DailyReconciliationRule.Arn
-
-  CompletedHistoryCleanupFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ResourceNamePrefix}-completed-cleanup-${Stage}
-      Handler: completed-history-cleanup.handler
-      CodeUri: .
-      Timeout: 300
-      ReservedConcurrentExecutions: 1
-      Environment:
-        Variables:
-          TODOIST_CALENDAR_SYNC_COMPLETED_CLEANUP_APPLY: !Ref CompletedHistoryCleanupApply
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref SyncState
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:TransactWriteItems
-              Resource: !GetAtt SyncState.Arn
-    Metadata:
-      BuildMethod: esbuild
-      BuildProperties:
-        EntryPoints: [src/completed-history-cleanup.ts]
-        Format: cjs
-        Target: es2022
-        Minify: true
-
-  # Use the pre-existing SAM-generated logical IDs so CloudFormation updates
-  # the existing rule/permission in place. SAM's Schedule.Enabled does not
-  # reliably preserve the Fn::If expression in its transformed EventBridge rule.
-  CompletedHistoryCleanupFunctionDailyCompletedHistoryReview:
-    Type: AWS::Events::Rule
-    Properties:
-      Name: !Sub ${ResourceNamePrefix}-completed-cleanup-${Stage}
-      Description: Guarded completed-task retirement, active only while explicitly opted in.
-      ScheduleExpression: rate(1 day)
-      State: !If [RunCompletedHistoryCleanup, ENABLED, DISABLED]
-      Targets:
-        - Arn: !GetAtt CompletedHistoryCleanupFunction.Arn
-          Id: CompletedHistoryCleanupFunctionDailyCompletedHistoryLambdaTarget
-
-  CompletedHistoryCleanupFunctionDailyCompletedHistoryReviewPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !Ref CompletedHistoryCleanupFunction
-      Principal: events.amazonaws.com
-      SourceArn: !GetAtt CompletedHistoryCleanupFunctionDailyCompletedHistoryReview.Arn
 
   WatchFunction:
     Type: AWS::Serverless::Function

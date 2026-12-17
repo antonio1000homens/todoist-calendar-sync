@@ -20,7 +20,7 @@ and controlled cutover:
 | Source | Current use | Cutover requirement |
 | --- | --- | --- |
 | `src/repository.ts` | Verified deletion and standalone, orphan, occurrence, and finite-series retirement do not read, condition on, or delete baseline rows. Decisions use exact provider evidence at callers, exact mapping/history snapshots, reservation CAS, erasure barriers, cross-profile checks, and transient controls. | Keep these provider and operational guards; remove historical baseline records only through the reviewed exact-key allowlist after the complete inventory and worker-suspended cutover. |
-| `src/completed-history-cleanup.ts` | Terminal-history cleanup no longer reads or deletes a baseline row. It retains exact completion marker/certificate, mapping-absence, and TTL checks. | Historical baseline rows remain for the reviewed inventory and cutover. |
+| `src/reconciliation.ts` | Provider-verified standalone and finite-series retirement no longer reads or deletes baseline rows. The scheduled whole-table completed-history scanner was removed; retirement occurs only when normal reconciliation verifies an exact candidate. | Historical baseline rows remain for the reviewed inventory and cutover. |
 
 A source-wide search on 2026-12-17 found no production `Put` or `Update` for
 these baseline keys. Cancelled annual recovery no longer reads or deletes its

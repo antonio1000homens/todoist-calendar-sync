@@ -1,18 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from "@aws-sdk/lib-dynamodb";
 
 // repository.ts captures the table name at module import; configure before
-// loading the production repository and cleanup implementations.
+// loading the production repository and reconciliation implementations.
 const priorTable=process.env.STATE_TABLE_NAME;
 process.env.STATE_TABLE_NAME="terminal-lifecycle-test";
 const {documentClient}=await import("../dist/dynamodb-capacity.js");
 const {StateRepository}=await import("../dist/repository.js");
-const {runCompletedHistoryCleanup}=await import("../dist/completed-history-cleanup.js");
 const {SnapshotReconciler}=await import("../dist/reconciliation.js");
 
 const completedAt=new Date(Date.now()-60_000).toISOString();
-const at=(days,extra=0)=>Date.parse(completedAt)+days*86_400_000+extra;
 const storageKey=({pk,sk="STATE"})=>pk+"|"+sk;
 const providerMutation=()=>{throw new Error("No Todoist or Google Calendar mutation is permitted");};
 
@@ -53,10 +51,6 @@ async function memory(t,seed=[]){
       const items=matches.slice(0,req.Limit);
       return {Items:items.map(value=>structuredClone(value)),
         ...(matches.length>req.Limit?{LastEvaluatedKey:{pk,sk:items.at(-1).sk}}:{})};
-    }
-    if(command instanceof ScanCommand){
-      const all=[...rows.values()].filter(x=>x.pk.startsWith("COMPLETED_TASK#"));
-      return {Items:all.slice(0,1).map(value=>structuredClone(value)),ScannedCount:all.length};
     }
     if(command instanceof TransactWriteCommand){
       transactions.push(req.TransactItems);
@@ -122,17 +116,9 @@ test("#358 Todoist-owned final iteration writes terminal certificate with immuta
   );
   assert.equal(db.transactions[0].filter(op=>op.Put).length,3,
     "event, task, and series evidence commit in the same transaction");
-  const before=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(7,-1)});
-  assert.equal(before.too_recent,1);
-  assert.ok(db.rows.has(taskKey));
-  assert.ok(db.rows.has(eventKey));
-  const after=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(7)});
-  assert.equal(after.retired,1);
-  assert.equal(db.rows.has(taskKey),false,"task-facing history retired at exact 7-day boundary");
-  assert.equal(db.rows.has(eventKey),true,"Calendar event replay guard remains immutable");
-  assert.equal(db.rows.has(seriesKey),true,"terminal series evidence remains");
-  const repeated=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(8)});
-  assert.equal(repeated.retired,0,"next scan cannot re-retire or resurrect completed task");
+  assert.ok(db.rows.has(taskKey),"task-facing proof remains until exact provider-verified retirement");
+  assert.ok(db.rows.has(eventKey),"Calendar event proof remains available to reject stale replay");
+  assert.ok(db.rows.has(seriesKey),"terminal series evidence remains until exact retirement");
   assert.equal(db.rows.has(eventKey),true);
 });
 
@@ -173,8 +159,6 @@ test("#358 an earlier recurring completion must not manufacture terminal proof o
   const key="COMPLETED_TASK#home#finite-task|EVENT#occurrence-final";
   assert.equal(db.rows.has("COMPLETED_SERIES#home#series-finite|STATE"),false);
   assert.equal(db.rows.get("COMPLETED_EVENT#home#occurrence-final|STATE").terminalVerified,undefined);
-  const later=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(40)});
-  assert.equal(later.skipped_ambiguous,1);
   assert.equal(db.rows.has(key),true);
   assert.equal(db.rows.has("COMPLETED_EVENT#home#occurrence-final|STATE"),true);
 });
@@ -196,11 +180,8 @@ test("#358 Calendar final iteration retains terminal history without mutating le
   assert.equal(db.rows.get("COMPLETED_SERIES#work#series-finite|STATE").recurrenceOwner,undefined);
   assert.equal(db.transactions.at(-1).some(x=>x.Delete?.Key.pk===link.pk),false);
   assert.equal(db.transactions.at(-1).some(x=>x.ConditionCheck?.Key.pk==="TASKOWNER#finite-task"),false);
-  const before=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(7,-1)});
-  assert.equal(before.too_recent,1);
-  const after=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(7)});
-  assert.equal(after.retired,1);
-  assert.equal(db.rows.has("COMPLETED_TASK#work#finite-task|EVENT#occurrence-final"),false);
+  assert.equal(db.rows.has("COMPLETED_TASK#work#finite-task|EVENT#occurrence-final"),true,
+    "terminal history is retired from provider-verified reconciliation, not a table scan");
   assert.equal(db.rows.has("COMPLETED_EVENT#work#occurrence-final|STATE"),true);
 });
 
@@ -220,8 +201,8 @@ test("#358 stale competing DynamoDB correlation rows do not block provider-verif
   assert.equal(db.rows.has(storageKey(link)),true);
   assert.equal(db.rows.has(storageKey(futureMapping)),true);
   assert.equal(db.rows.has("COMPLETED_SERIES#work#series-finite|STATE"),true);
-  const cleanup=await runCompletedHistoryCleanup({apply:true,maxPages:1,nowMs:at(30)});
-  assert.equal(cleanup.skipped_active,1,"legacy correlation rows remain for the migration cleanup to retire before history cleanup");
+  assert.equal(db.rows.has("COMPLETED_EVENT#work#occurrence-final|STATE"),true,
+    "terminal certificate survives a conflicting legacy owner; no history scan retires it");
 });
 
 test("#358 retired associations are ignored on repeated snapshot reconciliation without touching providers",async()=>{
