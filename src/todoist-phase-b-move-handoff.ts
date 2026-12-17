@@ -77,8 +77,8 @@ export function phaseBNativeMoveBeginTransaction(table:string,
   if(!table || !createdAt)throw new Error("Move stage needs table and timestamp");
   const controls=phaseBNativeMoveControlKeys(stage).map(Key=>({
     Update:{TableName:table,Key,UpdateExpression:"SET activeRepair = :id",
-      ConditionExpression:"(attribute_not_exists(activeRepair) OR activeRepair = :id) AND (attribute_not_exists(excluded) OR excluded = :false)",
-      ExpressionAttributeValues:{":id":stage.operationId,":false":false}},
+      ConditionExpression:"attribute_not_exists(activeRepair) OR activeRepair = :id",
+      ExpressionAttributeValues:{":id":stage.operationId}},
   }));
   return [
     {Put:{TableName:table,Item:{...phaseBNativeMoveStageKey(stage.taskId),...stage,createdAt},

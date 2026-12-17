@@ -1790,10 +1790,9 @@ export class Synchronizer {
   }
 
   private async recurrenceControlOutcome(
-    profile: Profile, ids: { taskId?: string; eventId?: string },
+    _profile: Profile, _ids: { taskId?: string; eventId?: string },
   ): Promise<RecurrenceReconciliationOutcome> {
-    const state = this.state as StateRepository & { explicitlyExcluded?: StateRepository["explicitlyExcluded"] };
-    return await state.explicitlyExcluded?.(profile, ids) ? "excluded" : "blocked";
+    return "blocked";
   }
 
   async providerMappingByEvent(profile: Profile, eventId: string, todoist?: Todoist): Promise<Mapping | undefined> {
@@ -3358,14 +3357,12 @@ export class Synchronizer {
           // Exact standalone links and unlinked ordinary one-offs stay on the
           // ordinary path; they are not recurrence failures.
           if (!task.due?.is_recurring) continue;
-          const controlOutcome = await this.recurrenceControlOutcome(profile, { taskId: task.id });
           const expectedRule = todoistRecurrenceToRrule(task);
-          if (controlOutcome === "excluded" || !expectedRule) {
-            const outcome = controlOutcome === "excluded" ? "excluded" : "unsupported";
+          if (!expectedRule) {
             await this.state.audit(profile, "todoist_recurrence_provider_correlation_missing", {
-              taskId: task.id, outcome, ...(expectedRule ? {} : { reason: "unsupported_todoist_rule" }),
+              taskId: task.id, outcome: "unsupported", reason: "unsupported_todoist_rule",
             });
-            recordOutcome(outcome);
+            recordOutcome("unsupported");
             continue;
           }
           // An exact provider-ID lookup found no linked master. Re-enter the

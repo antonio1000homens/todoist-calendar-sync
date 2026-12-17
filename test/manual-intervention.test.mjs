@@ -816,11 +816,10 @@ for (const protection of ['activeRepair','excluded','rejectedPair']) {
     }),new FakePolicyStore());
     await service.processManualDelivery({id:'manual-protected',kind:'manual',profile:'antonio',mode:'aws',headers:{},body:'',
       manual:{decisionId:decision.decisionId,action:'calendar_wins'}},state);
-    const persistentlyRejected = protection === 'rejectedPair';
-    const blocked = !persistentlyRejected && !ownRepair;
+    const blocked = protection === 'activeRepair' && !ownRepair;
     assert.equal(writes.length,blocked?0:1);
     assert.equal(decision.status,blocked?'pending':'resolved');
-    if(blocked)assert.match(notifier.updated[0].text,/protected by an in-flight repair or explicit exclusion/);
+    if(blocked)assert.match(notifier.updated[0].text,/protected by an in-flight repair/);
   });
 }
 

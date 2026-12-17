@@ -58,7 +58,7 @@ class ManualCircuitOpenError extends Error {
   }
 }
 class ManualSyncBlockedError extends Error {
-  constructor() { super("An affected item or pairing is protected by an in-flight repair or explicit exclusion."); this.name = "ManualSyncBlockedError"; }
+  constructor() { super("An affected item or pairing is protected by an in-flight repair."); this.name = "ManualSyncBlockedError"; }
 }
 
 export type ManualDecisionStatus = "pending" | "resolved" | "stale" | "cancelled" | "expired";

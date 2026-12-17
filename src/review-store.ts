@@ -1204,8 +1204,7 @@ export class ReviewStore {
     for (const ref of refs) for(const candidateProfile of cleanupProfiles) {
       items.push({ ConditionCheck: { TableName: reviewTable(),
         Key: key(`SYNC_CONTROL#${candidateProfile}:${ref.side}:${ref.id}`),
-        ConditionExpression: "attribute_not_exists(activeRepair) AND (attribute_not_exists(excluded) OR excluded = :no)",
-        ExpressionAttributeValues: { ":no": false },
+        ConditionExpression: "attribute_not_exists(activeRepair)",
       } });
     }
     if (items.length > 95 || selected && items.length+receiptItems.length>95)
@@ -1559,9 +1558,7 @@ export class SyncControls {
   async blocked(profile: Profile, ids: { taskId?: string; eventId?: string }, operationId?: string): Promise<boolean> {
     return this.blockedForReconciliation(profile, ids, operationId);
   }
-  /** Automatic reconciliation honors explicit exclusions and in-flight
-   * repair locks, but does not let an old rejected-pair decision or review
-   * case permanently fence provider-native repair. */
+  /** Only short-lived in-flight repair locks can defer ordinary reconciliation. */
   async blockedForReconciliation(profile: Profile, ids: { taskId?: string; eventId?: string }, operationId?: string): Promise<boolean> {
     await admitReviewIdentity(profile, ids.taskId, ids.eventId);
     for (const side of ["todoist", "calendar"] as const) {
@@ -1572,10 +1569,7 @@ export class SyncControls {
       if (control?.activeRepair && control.activeRepair !== operationId) {
         await this.retireInactiveRepair(ref, control.activeRepair);
         const current = await this.control(ref);
-        if (!current?.activeRepair || current.activeRepair === operationId) {
-          if (current?.excluded) return true;
-          continue;
-        }
+        if (!current?.activeRepair || current.activeRepair === operationId) continue;
         try {
           await client.send(new UpdateCommand({ TableName: reviewTable(),
             Key: key(`SYNC_CONTROL#${entityKey(ref)}`),
@@ -1586,14 +1580,10 @@ export class SyncControls {
         } catch (error) {
           if (!conditional(error)) throw error;
           const latest = await this.control(ref);
-          if (!latest?.activeRepair || latest.activeRepair === operationId) {
-            if (latest?.excluded) return true;
-            continue;
-          }
+          if (!latest?.activeRepair || latest.activeRepair === operationId) continue;
         }
         return true;
       }
-      if (control?.excluded && (!operationId || control.activeRepair !== operationId)) return true;
     }
     return false;
   }

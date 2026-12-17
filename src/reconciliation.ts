@@ -2453,8 +2453,6 @@ export class SnapshotReconciler {
     }
     if (!Number.isFinite(Date.parse(date)) || Date.parse(date+"T23:59:59Z")>=Date.now())
       return block("occurrence_not_historical");
-    if (await this.state.explicitlyExcluded?.(profile,{taskId:first.taskId,eventId:aliasId})
-      || await this.state.explicitlyExcluded?.(profile,{eventId:masterId})) return "excluded";
     if (!await this.state.mutationAllowed(profile)) return block("mutation_suppressed");
     let commentBlockReason="provider_project_comments_unverified";
     const readComments=async()=>{
@@ -2561,7 +2559,6 @@ export class SnapshotReconciler {
     listedTask: TodoistTask | undefined,
     clients: ClientPair,
   ): Promise<ReconcileOutcome> {
-    if (await this.state.explicitlyExcluded?.(profile, { taskId: mapping.taskId, eventId: mapping.eventId })) return "excluded";
     // Check for an active reopen before the short completion grace can return
     // early. GET /tasks/{id} is active-only and returns checked=false,
     // completed_at=null after reopening; use the retained timestamp to mark
@@ -2956,7 +2953,6 @@ export class SnapshotReconciler {
     clients: ClientPair,
     calendarInventory?: CalendarEvent[],
   ): Promise<ReconcileOutcome> {
-    if (await this.state.explicitlyExcluded?.(profile, { taskId: listedTask.id })) return "excluded";
     // listTasks is a paginated snapshot, not proof the source still exists.
     // Re-read the exact Todoist ID before repairing an unmapped projection so
     // a concurrent deletion cannot be replayed into a new Calendar event.
