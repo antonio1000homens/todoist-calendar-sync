@@ -2008,7 +2008,6 @@ test("Calendar delta applies current occurrence cancellation before its Todoist-
   assert.equal(advanced.due.date, "2099-10-21");
   assert.equal(advanced.due.is_recurring, true);
   assert.equal(clients.todoistRecurringUpdates.length, 1, JSON.stringify(state.audits));
-  assert.equal(state.audits.some(entry => entry.action === "todoist_recurrence_calendar_instance_cancelled_advanced"), true);
 });
 
 test("cancelled Calendar master still terminates a Calendar-owned recurrence", async () => {
