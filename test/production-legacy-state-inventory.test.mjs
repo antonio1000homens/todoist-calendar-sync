@@ -47,6 +47,32 @@ test("legacy state inventory scans read-only and emits aggregate keys without pr
   assert.equal(JSON.stringify(report).includes("secret-value"), false);
 });
 
+test("owner-identified audit and retirement prefixes stay distinct from OTHER", async () => {
+  const client = {
+    async send() {
+      return {
+        Items: [
+          { pk: "AUDIT#home#private-audit-id", sk: "STATE", status: "open" },
+          { pk: "RETIREMENT#antonio#private-retirement-id", sk: "STATE", status: "running" },
+          { pk: "RETIREMENT_OPERATION#work#private-operation-id", sk: "STATE", status: "failed" },
+          { pk: "RECONCILE_AUDIT#home#private-reconcile-audit-id", sk: "STATE", status: "resolved" },
+        ],
+        ScannedCount: 4,
+      };
+    },
+  };
+
+  const report = await inventoryState({ client, tableName: "test-state-table" });
+
+  assert.deepEqual(report.familyByProfile, {
+    "antonio.RETIREMENT": 1,
+    "home.AUDIT": 1,
+    "home.RECONCILE_AUDIT": 1,
+    "work.RETIREMENT_OPERATION": 1,
+  });
+  assert.equal(JSON.stringify(report).includes("private-"), false);
+});
+
 test("legacy state inventory follows every scan page before declaring completion", async () => {
   const calls = [];
   const cursor = { pk: "TASK#home#private-task-id", sk: "MAP" };
