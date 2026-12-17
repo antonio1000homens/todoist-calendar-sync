@@ -794,16 +794,19 @@ for (const protection of ['activeRepair','excluded','rejectedPair']) {
   for (const ownRepair of [false,true]) test(`Slack Calendar-wins action handles ${protection} with ownRepair=${ownRepair}`,async t=>{
     process.env.STATE_TABLE_NAME ||= 'test-state';
     const decisions=new FakeDecisionStore(),notifier=new FakeNotifier(),writes=[];
+    let rejectedPairReads=0;
     const decision=decisionFor('both_sides_changed',{decisionId:'protected-pair',taskId:'task-1',eventId:'event-1'});
     decisions.decisions.set(decision.decisionId,decision);
     t.mock.method(documentClient,'send',async()=>({}));
-    t.mock.method(ReviewStore.prototype,'get',async pk=>pk.startsWith('REJECTED_PAIR#')&&protection==='rejectedPair'
-      ?{operationId:ownRepair?'repair':'another-repair'}:undefined);
+    t.mock.method(ReviewStore.prototype,'get',async pk=>{
+      if(pk.startsWith('REJECTED_PAIR#'))rejectedPairReads++;
+      return pk.startsWith('REJECTED_PAIR#')&&protection==='rejectedPair'
+        ?{operationId:ownRepair?'repair':'another-repair'}:undefined;
+    });
     t.mock.method(SyncControls.prototype,'control',async()=>({
       activeRepair:ownRepair?'repair':protection==='activeRepair'?'other-repair':undefined,
       excluded:protection==='excluded',
     }));
-    t.mock.method(SyncControls.prototype,'rejected',async()=>protection==='rejectedPair');
     const state={
       repairOperationId:ownRepair?'repair':undefined,
       syncBlocked:StateRepository.prototype.syncBlocked,
@@ -819,6 +822,7 @@ for (const protection of ['activeRepair','excluded','rejectedPair']) {
     const blocked = protection === 'activeRepair' && !ownRepair;
     assert.equal(writes.length,blocked?0:1);
     assert.equal(decision.status,blocked?'pending':'resolved');
+    if(protection==='rejectedPair')assert.equal(rejectedPairReads,0);
     if(blocked)assert.match(notifier.updated[0].text,/protected by an in-flight repair/);
   });
 }
@@ -830,7 +834,6 @@ test('manual provider writes recheck a barrier established after initial decisio
   decisions.decisions.set(decision.decisionId,decision);
   t.mock.method(documentClient,'send',async()=>({}));
   t.mock.method(SyncControls.prototype,'control',async()=>barrier?{activeRepair:'another-repair'}:undefined);
-  t.mock.method(SyncControls.prototype,'rejected',async()=>false);
   const state={syncBlocked:StateRepository.prototype.syncBlocked,
     async getMappingByTask(){return {profile:'antonio',taskId:'task-1',eventId:'event-1'};},
     async mutationAllowed(){return true;},async recordMutation(){},async audit(){},
