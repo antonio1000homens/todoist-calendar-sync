@@ -263,8 +263,16 @@ test("fresh standalone recovery ignores legacy baselines and fences partial or a
     reservation = undefined;
     currentRows = partial ? [{ ...m, updatedAt: rows[0].updatedAt }, undefined, undefined]
       : [undefined, undefined, undefined];
-    assert.equal(await state.beginMappingRetirement(m, { kind: "completed", completedAt }), undefined,
-      "historical marker alone cannot authorize cleanup without fresh terminal evidence");
+    const historicalToken = await state.beginMappingRetirement(m, { kind: "completed", completedAt });
+    if (partial) {
+      assert.equal(historicalToken, undefined,
+        "a partial mapping index cannot be retired from historical proof alone");
+    } else {
+      assert.equal(typeof historicalToken, "string",
+        "provider-verified recovery can fence exact absence without a legacy baseline");
+      await state.endMappingRetirement(m.taskId, historicalToken);
+      reservation = undefined;
+    }
     const token = await state.beginMappingRetirement(m, { kind: "completed", completedAt, freshTerminal: true });
     assert.equal(typeof token, "string");
     const checks = transactions.at(-1);
