@@ -221,6 +221,13 @@ test("Todoist incremental sync adopts an unlinked recurring Calendar master with
   assert.equal(shared.syncOriginalStart, undefined);
   assert.equal(shared.syncActiveEffectiveStart, undefined);
   assert.equal(fixture.audits.some(entry => entry.action === "todoist_provider_pair_recovered_by_unique_match"), true);
+
+  await fixture.sync.process({ id: "recover-unlinked-weekly-replay", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:02Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task }) });
+  assert.equal(fixture.comments.length, 1, "reconciliation replay must retain one provider mapping");
+  assert.equal(fixture.events.size, 2, "reconciliation replay must not duplicate the Calendar series");
+  assert.equal(fixture.audits.filter(entry => entry.action === "todoist_provider_pair_recovered_by_unique_match").length, 1);
 });
 
 test("Todoist incremental recovery refuses a candidate linked only by another task's project comment", async () => {
