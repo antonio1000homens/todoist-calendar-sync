@@ -1172,12 +1172,27 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
       recurringDuePreserved: true, calendarAndMappingUnchanged: true,
     });
 
+    const assertNoopReconciliation = (result, pass) => {
+      const counts = result?.result || {};
+      if (result?.status !== "succeeded" || result.unresolved !== 0
+        || !Number.isFinite(counts.provider_mutations) || counts.provider_mutations !== 0
+        || Number(counts.conflict || 0) !== 0 || Number(counts.blocked || 0) !== 0) {
+        throw new Error(`Ordinary reconciliation pass ${pass} was not a clean provider no-op`);
+      }
+      log("todoist_completion_ordinary_reconciliation_pass_verified", {
+        profile, pass, unresolved: result.unresolved,
+        providerMutations: counts.provider_mutations,
+        conflicts: Number(counts.conflict || 0), blocked: Number(counts.blocked || 0),
+      });
+    };
     const requester = "production-e2e-todoist-completion-local";
     fixtureStage = "ordinary_reconciliation_after_completion";
-    await reconcileAfterProviderEdit(profile, timeoutMs, requester);
+    const firstReconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, requester);
+    assertNoopReconciliation(firstReconciliation, 1);
     await assertCorrelationUnchanged("ordinary reconciliation after completion");
     fixtureStage = "ordinary_reconciliation_second_pass";
-    await reconcileAfterProviderEdit(profile, timeoutMs, `${requester}-second-pass`);
+    const secondReconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, `${requester}-second-pass`);
+    assertNoopReconciliation(secondReconciliation, 2);
     await assertCorrelationUnchanged("second ordinary reconciliation after completion");
     log("todoist_completion_ordinary_reconciliation_noop_verified", {
       profile, passes: 2, taskIdPreserved: true, calendarAndMappingUnchanged: true,
