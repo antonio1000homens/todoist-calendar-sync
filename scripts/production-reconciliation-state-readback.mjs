@@ -1,9 +1,11 @@
 import { writeFile } from "node:fs/promises";
+import { GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { StateRepository } from "../dist/repository.js";
 
 const profiles = new Set(["antonio", "home", "work"]);
 const profile = process.env.RECONCILIATION_STATE_PROFILE || "";
 const resultFile = process.env.RECONCILIATION_STATE_RESULT_FILE || "reconciliation-state-readback.json";
+const sqs = new SQSClient({});
 
 function ageMs(value, now) {
   if (typeof value !== "string") return null;
@@ -57,11 +59,32 @@ async function readback() {
   if (!process.env.STATE_TABLE_NAME || !process.env.AWS_REGION)
     throw new Error("Production state table and AWS region are required");
   const state = await new StateRepository().getReconciliationState(profile);
+  const queues = {};
+  for (const [name, url] of [["sync", process.env.SYNC_QUEUE_URL], ["dlq", process.env.SYNC_DLQ_URL]]) {
+    if (!url) throw new Error("Production queue URLs are required");
+    const response = await sqs.send(new GetQueueAttributesCommand({
+      QueueUrl: url,
+      AttributeNames: [
+        "ApproximateNumberOfMessages",
+        "ApproximateNumberOfMessagesNotVisible",
+        "ApproximateNumberOfMessagesDelayed",
+        "ApproximateAgeOfOldestMessage",
+      ],
+    }));
+    const attributes = response.Attributes || {};
+    queues[name] = {
+      visible: Number(attributes.ApproximateNumberOfMessages || 0),
+      inFlight: Number(attributes.ApproximateNumberOfMessagesNotVisible || 0),
+      delayed: Number(attributes.ApproximateNumberOfMessagesDelayed || 0),
+      oldestMessageAgeSeconds: Number(attributes.ApproximateAgeOfOldestMessage || 0),
+    };
+  }
   return {
     status: "readback_completed",
     profile,
     observedAt: new Date().toISOString(),
     reconciliation: safeState(state, Date.now()),
+    queues,
   };
 }
 
