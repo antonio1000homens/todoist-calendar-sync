@@ -22,6 +22,7 @@ test("worker error readback keeps bounded failure stage and provider codes, drop
     stage: "recurrence",
     providerReason: "invalid_grant",
     cleanupConflict: "transaction_conflict",
+    cause: { name: "GoogleCalendarError", status: 412, message: "private provider response" },
     message: "private task title and id",
     taskId: "private-task-id",
   }), {
@@ -31,6 +32,9 @@ test("worker error readback keeps bounded failure stage and provider codes, drop
     failureStage: "recurrence",
     providerReason: "invalid_grant",
     cleanupConflict: "transaction_conflict",
+    causeName: "GoogleCalendarError",
+    causeCode: null,
+    causeStatus: 412,
   });
   assert.deepEqual(sanitizeWorkerError({
     name: "Exception with free text",
@@ -38,6 +42,7 @@ test("worker error readback keeps bounded failure stage and provider codes, drop
     stage: "private-user-name",
     providerReason: "private title",
     cleanupConflict: "private content",
+    cause: { name: "Error with private data", message: "private provider response" },
   }), {
     errorName: null,
     errorCode: null,
@@ -45,6 +50,9 @@ test("worker error readback keeps bounded failure stage and provider codes, drop
     failureStage: null,
     providerReason: null,
     cleanupConflict: null,
+    causeName: null,
+    causeCode: null,
+    causeStatus: null,
   });
 });
 

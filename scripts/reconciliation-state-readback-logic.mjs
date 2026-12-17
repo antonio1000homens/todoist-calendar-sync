@@ -32,6 +32,7 @@ export function workerLogFilterPatterns(profile) {
 /** Keep only structured, bounded failure details from worker lifecycle logs. */
 export function sanitizeWorkerError(error) {
   if (!error || typeof error !== "object") return {};
+  const cause = error.cause && typeof error.cause === "object" ? error.cause : {};
   return {
     errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name)
       ? error.name : null,
@@ -46,6 +47,12 @@ export function sanitizeWorkerError(error) {
       && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.providerReason) ? error.providerReason : null,
     cleanupConflict: ["identity_conflict", "transaction_conflict"].includes(error.cleanupConflict)
       ? error.cleanupConflict : null,
+    causeName: typeof cause.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(cause.name)
+      ? cause.name : null,
+    causeCode: typeof cause.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(cause.code)
+      ? cause.code : null,
+    causeStatus: Number.isInteger(cause.status) && cause.status >= 400 && cause.status < 600
+      ? cause.status : null,
   };
 }
 
