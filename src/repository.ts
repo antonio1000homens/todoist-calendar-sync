@@ -3272,11 +3272,6 @@ export class StateRepository {
       && row.reopenedAt===undefined);
     if (!terminalFiniteSeriesNoFuture && !markerReads.some(read=>validMarker(read.Item))
       || markerReads.some(read=>read.Item&&!validMarker(read.Item))) return false;
-    const baselineKey=key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`,"RECONCILE");
-    const baselineRead=await client.send(new GetCommand({TableName:table,Key:baselineKey,ConsistentRead:true}));
-    const baseline=baselineRead.Item;
-    if (baseline && (typeof baseline.updatedAt!=="string" || !Number.isFinite(Date.parse(baseline.updatedAt))
-      || Date.parse(baseline.updatedAt)>Date.parse(completedAt))) return false;
     const names={"#profile":"profile"};
     const markerCondition=(row:Record<string,unknown>|undefined)=>row?{
       ConditionExpression:"#profile = :profile AND taskId = :task AND eventId = :event AND completedAt = :completed AND seriesId = :series AND masterEventId = :master AND originalStart = :start AND attribute_not_exists(reopenedAt)",
@@ -3323,27 +3318,9 @@ export class StateRepository {
         ConditionExpression:"#token = :token AND profile = :profile AND eventId = :event AND mappingUpdatedAt = :updated",
         ExpressionAttributeNames:{"#token":"token"},ExpressionAttributeValues:{":token":reservationToken,
           ":profile":mapping.profile,":event":mapping.eventId,":updated":mapping.updatedAt}}},
-      {Delete:{TableName:table,Key:baselineKey,ConditionExpression:baseline?"updatedAt = :baseline":"attribute_not_exists(pk)",
-        ...(baseline?{ExpressionAttributeValues:{":baseline":baseline.updatedAt}}:{})}},
     ];
     try { await client.send(new TransactWriteCommand({TransactItems:items})); return true; }
     catch(error) { if(conditionalTransactionCancellation(error)) return false; throw error; }
-  }
-
-  /** Check the legacy baseline while the occurrence retirement reservation is
-   * held, before the project mapping comment is removed. Finalization repeats
-   * this check and its conditional delete. */
-  async completedOccurrenceRetirementBaselineStatus(mapping: Mapping, completedAt: string):
-    Promise<"clear" | "invalid_legacy_baseline" | "legacy_baseline_newer_than_completion"> {
-    const completion=Date.parse(completedAt);
-    if(!Number.isFinite(completion))return "invalid_legacy_baseline";
-    const result=await client.send(new GetCommand({TableName:this.ensureTable(),
-      Key:key(`BASELINE#${mapping.profile}#TASK#${mapping.taskId}`,"RECONCILE"),ConsistentRead:true}));
-    const row=result.Item;
-    if(!row)return "clear";
-    const updated=typeof row.updatedAt==="string"?Date.parse(row.updatedAt):NaN;
-    if(!Number.isFinite(updated))return "invalid_legacy_baseline";
-    return updated>completion?"legacy_baseline_newer_than_completion":"clear";
   }
 
   /** Retire legacy standalone metadata only after the caller has twice

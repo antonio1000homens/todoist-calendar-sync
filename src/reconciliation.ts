@@ -1605,8 +1605,6 @@ export class SnapshotReconciler {
     const reservation=await this.reserveMappingRetirement(mapping,{kind:"occurrence",completedAt});
     if(!reservation)return "mapping_version_reservation_failed";
     try{
-      const baselineStatus=await state.completedOccurrenceRetirementBaselineStatus(mapping,completedAt);
-      if(baselineStatus!=="clear")return `completed_occurrence_baseline_${baselineStatus}`;
       const current=await readLive();
       let comment:import("./mapping-comments.js").TodoistCommentRecord|undefined;
       try{comment=await clients.todoist.getComment(mapping.projectCommentId!);}

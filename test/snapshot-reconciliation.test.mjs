@@ -113,7 +113,6 @@ class FakeState {
     return this.completedProjections.get(`${profile}:${eventId}`);
   }
   async readCompletedCalendarProjectionPair() { return this.completedPair || {}; }
-  async completedOccurrenceRetirementBaselineStatus() { return "clear"; }
   async invalidateReopenedStandaloneCompletion(profile, taskId, eventId, completedAt, reopenedAt, currentActive = false) {
     for (const row of [this.completedPair?.event, this.completedPair?.task]) {
       if (row?.profile === profile && row.taskId === taskId && row.eventId === eventId
@@ -711,7 +710,7 @@ test("retire a completed one-off mapping from one verified historical Calendar o
   assert.equal(calendarEvents.get(masterId),master,"active series master is preserved by identity");
 });
 
-test("a newer historical-occurrence baseline blocks retirement before deleting its mapping comment",async()=>{
+test("a newer legacy baseline does not block provider-verified historical-occurrence cleanup",async()=>{
   const completedAt=new Date(Date.now()-10*24*60*60_000).toISOString();
   const masterId="calendar-master",originalStart="2026-10-01T09:00:00Z";
   const m={...mapping(),eventId:"calendar-occurrence",projectCommentId:"occurrence-comment",mappingRevision:3,
@@ -726,16 +725,18 @@ test("a newer historical-occurrence baseline blocks retirement before deleting i
   const active=task({id:"active-series-task",is_completed:false,completed_at:null,
     due:{date:"2026-12-31",is_recurring:true}});
   const state=new FakeState(m);state.mutationAllowed=async()=>true;
-  state.completedOccurrenceRetirementBaselineStatus=async()=>"legacy_baseline_newer_than_completion";
+  state.completedOccurrenceRetirementBaselineStatus=async()=>{
+    throw new Error("historical occurrence cleanup must not consult a legacy baseline");
+  };
   const comment={id:m.projectCommentId,project_id:HOME,content:serializeMappingComment(m,HOME)};
   const clients=fakeClients({listedTasks:[],taskById:new Map([[done.id,done],[active.id,active]]),
     calendarEvents:new Map([[occurrence.id,occurrence],[master.id,master]]),projectComment:comment});
   const result=await makeReconciler({state,store:new FakeStore(m),clients,
     reconcileRecurrence:async()=>({total:0,converged:0,repaired:0,unsupported:0,excluded:0,blocked:0,stale:0,unverified:0})
   }).reconcile("home");
-  assert.equal(result.counts.blocked,1);
-  assert.deepEqual(clients.metrics.commentDeletes,[]);
-  assert.equal(state.mapping?.eventId,m.eventId);
+  assert.equal(result.counts.completed_retired,1);
+  assert.deepEqual(clients.metrics.commentDeletes,[m.projectCommentId]);
+  assert.equal(state.mapping,undefined);
   assert.deepEqual(clients.metrics.calendarUpdates,[]);
   assert.deepEqual(clients.metrics.calendarDeletes,[]);
 });
