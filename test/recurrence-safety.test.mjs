@@ -2102,12 +2102,14 @@ test("cancelled master delta cannot clean recurrence state without a fresh cance
   assert.equal(purgeCount, 0);
 });
 
-test("explicit deletion of the currently mapped Calendar-owned mirror still deletes the Calendar master", async () => {
+test("explicit deletion of a Calendar-owned one-off deletes its exact occurrence, not the series master", async () => {
   const current = instance("current", "2099-01-01", "2099-01-02");
   const link = linkFor(current, "task-current");
   const state = new FakeState(link);
   const tasks = new Map([[link.taskId, { id: link.taskId, content: current.summary, description: "", due: { date: current.start.date } }]]);
-  const clients = fakeClients(state, [current], tasks);
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", start: { date: "2026-01-01" },
+    recurrence: ["RRULE:FREQ=WEEKLY"], etag: "master-etag" };
+  const clients = fakeClients(state, [current], tasks, undefined, [master]);
   tasks.delete(link.taskId);
   const sync = new Synchronizer(state, undefined, async () => clients);
 
@@ -2124,9 +2126,46 @@ test("explicit deletion of the currently mapped Calendar-owned mirror still dele
     }),
   });
 
-  assert.deepEqual(clients.calendarDeletes, [MASTER]);
+  assert.deepEqual(clients.calendarDeletes, [current.id]);
+  assert.equal(clients.events.get(MASTER).status, "confirmed");
+  assert.deepEqual(clients.events.get(MASTER).recurrence, master.recurrence);
+  assert.equal(tasks.has(link.taskId), false);
   assert.equal(clients.projectComments.filter(comment => comment.is_deleted !== true).length, 0);
 });
+
+for (const initialStatus of ["confirmed", "cancelled"]) {
+  test(`deleting a Calendar-owned one-off linked to a ${initialStatus} series occurrence preserves the master`, async () => {
+    const taskId = `occurrence-task-${initialStatus}`;
+    const due = "2027-01-05";
+    const occurrence = instance(`calendar-series_${due.replaceAll("-", "")}`, due, "2027-01-06", initialStatus);
+    const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", summary: occurrence.summary,
+      start: { date: "2025-01-05" }, recurrence: ["RRULE:FREQ=YEARLY;UNTIL=20280104"], etag: "master-etag" };
+    const link = { ...linkFor(occurrence, taskId), syncedDue: due };
+    const state = new FakeState(link);
+    const purges = [];
+    state.purgeDeletedPair = async input => { purges.push(input); return true; };
+    const tasks = new Map();
+    const clients = fakeClients(state, [occurrence], tasks, undefined, [master]);
+    const sync = new Synchronizer(state, undefined, async () => clients);
+
+    await sync.process({
+      id: `delete-${taskId}`, kind: "todoist", profile: PROFILE, mode: "aws",
+      receivedAt: "2026-12-17T12:00:00Z", headers: {},
+      body: JSON.stringify({ event_name: "item:deleted", event_data: {
+        id: taskId, content: occurrence.summary, project_id: profiles[PROFILE].todoistProjectId,
+        due: { date: due }, is_deleted: true,
+      } }),
+    });
+
+    assert.deepEqual(clients.calendarDeletes, initialStatus === "confirmed" ? [occurrence.id] : []);
+    assert.equal(clients.events.get(MASTER).status, "confirmed");
+    assert.deepEqual(clients.events.get(MASTER).recurrence, master.recurrence);
+    assert.equal(tasks.has(taskId), false, "a deleted Todoist task is never recreated");
+    assert.deepEqual(purges, [{ profile: PROFILE, taskId, eventIds: [occurrence.id, MASTER], seriesIds: [SERIES, MASTER] }]);
+    assert.equal(clients.projectComments.filter(comment => comment.is_deleted !== true).length, 0);
+    assert.equal(state.audits.at(-1).action, "todoist_deleted_calendar_occurrence");
+  });
+}
 
 test("future Calendar instance deletion in a Todoist-owned RRULE is deferred", async () => {
   const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
