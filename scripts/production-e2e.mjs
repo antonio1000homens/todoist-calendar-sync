@@ -70,6 +70,16 @@ function log(event, detail = {}) {
   console.log(JSON.stringify({ service: "todoist-calendar-sync-production-e2e", event, ...detail }));
 }
 
+function acceptanceCheckpoint(profile, stage) {
+  lastAcceptanceStage = stage;
+  console.log(JSON.stringify({
+    service: "todoist-calendar-sync-production-e2e",
+    event: "acceptance_checkpoint",
+    profile,
+    stage,
+  }));
+}
+
 function safeFailure(error) {
   if (typeof error?.message === "string" && error.message.startsWith("series_edit_")) {
     return error.message;
@@ -1422,7 +1432,13 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     const completionInstancesBefore = await calendar.listInstancesInWindow(recurringEventId,
       new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
       new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString());
+    acceptanceCheckpoint(profile, "todoist_native_completion_command");
     const completionResult = await todoist.completeTask(recurringTaskId, completionDue);
+    log("todoist_native_completion_command_result", {
+      profile,
+      result: ["completed", "already_completed", "stale"].includes(completionResult)
+        ? completionResult : "other",
+    });
     if (!["completed", "already_completed"].includes(completionResult)) {
       throw new Error(`Todoist native recurrence completion was not accepted: ${completionResult}`);
     }
@@ -1432,12 +1448,14 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       task => task.id === recurringTaskId && task.due?.is_recurring
         && (task.due?.datetime || task.due?.date) !== completionDue,
     );
+    acceptanceCheckpoint(profile, "todoist_native_completion_calendar_schedule_readback");
     const [completionMasterAfter, completionInstancesAfter] = await Promise.all([
       calendar.getEvent(recurringEventId),
       calendar.listInstancesInWindow(recurringEventId,
         new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
         new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString()),
     ]);
+    acceptanceCheckpoint(profile, "todoist_native_completion_correlation_readback");
     const completionMappingAfter = await providerMapping(
       todoist, config.todoistProjectId, recurringEventId, recurringTaskId,
     );
@@ -1460,7 +1478,13 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     });
 
     const secondCompletionDue = completedTask.due?.datetime || completedTask.due?.date;
+    acceptanceCheckpoint(profile, "todoist_second_native_completion_command");
     const secondCompletionResult = await todoist.completeTask(recurringTaskId, secondCompletionDue);
+    log("todoist_second_native_completion_command_result", {
+      profile,
+      result: ["completed", "already_completed", "stale"].includes(secondCompletionResult)
+        ? secondCompletionResult : "other",
+    });
     if (!["completed", "already_completed"].includes(secondCompletionResult)) {
       throw new Error(`Todoist second native recurrence completion was not accepted: ${secondCompletionResult}`);
     }
@@ -1470,6 +1494,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       task => task.id === recurringTaskId && task.due?.is_recurring
         && (task.due?.datetime || task.due?.date) !== secondCompletionDue,
     );
+    acceptanceCheckpoint(profile, "todoist_second_native_completion_calendar_and_correlation_readback");
     const [twiceCompletedMaster, twiceCompletedInstances, twiceCompletedMapping, twiceCompletedComment] = await Promise.all([
       calendar.getEvent(recurringEventId),
       calendar.listInstancesInWindow(recurringEventId,
