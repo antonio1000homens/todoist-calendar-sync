@@ -74,6 +74,42 @@ test('production acceptance requests recovery before waiting on a stale pending 
   assert.equal(result.profiles.home.length, 2);
 });
 
+test('production acceptance re-requests a pending generation after its worker delivery is stale-skipped', async () => {
+  let clock = 0;
+  let current;
+  let requestCount = 0;
+  const makeCompleted = generation => ({
+    generation, pending: false, status: 'succeeded', unresolved: 0,
+    result: { recurrence_reported: 1, recurrence_total: 0 },
+  });
+  const result = await runReconciliationAcceptance({
+    state: { async getReconciliationState() { return current; } },
+    profiles: ['home'],
+    timeoutMs: 1_000,
+    pollIntervalMs: 10,
+    stalledMs: 20,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+    requestProfileReconciliation: async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        current = {
+          generation: 'accepted-but-skipped', pending: true, status: 'queued',
+          requestedAt: new Date(0).toISOString(), lastProgressAt: new Date(0).toISOString(),
+        };
+        return { queued: true, generation: current.generation };
+      }
+      const generation = `recovered-${requestCount}`;
+      current = makeCompleted(generation);
+      return { queued: true, generation };
+    },
+  });
+
+  assert.equal(result.status, 'passed');
+  assert.equal(requestCount, 3);
+  assert.equal(result.profiles.home.length, 2);
+});
+
 test('production acceptance coalesces a fresh pending generation before requesting the next pass', async () => {
   let current = { generation: 'active-generation', pending: true, status: 'running' };
   let requestCount = 0;

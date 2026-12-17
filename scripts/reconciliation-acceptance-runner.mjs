@@ -12,6 +12,7 @@ export async function runReconciliationAcceptance({
   profiles = ["antonio", "home", "work"],
   timeoutMs,
   pollIntervalMs = 15_000,
+  stalledMs = 15 * 60_000,
   now = Date.now,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   onPass = () => {},
@@ -40,11 +41,31 @@ export async function runReconciliationAcceptance({
         await wait(async () => !(await state.getReconciliationState(profile))?.pending);
       }
       if (!request?.queued) throw new Error("reconciliation_run_not_queued");
-      const generation = request.generation;
+      let generation = request.generation;
       const current = await wait(async () => {
         const candidate = await state.getReconciliationState(profile);
-        if (candidate?.generation !== generation) throw new Error("reconciliation_generation_changed");
-        return candidate && !candidate.pending ? candidate : undefined;
+        if (!candidate) return undefined;
+        const stalledAt = candidate.lastProgressAt || candidate.lastStartedAt
+          || candidate.lastEnqueuedAt || candidate.requestedAt;
+        const stalledAtMs = typeof stalledAt === "string" ? Date.parse(stalledAt) : Number.NaN;
+        const stalled = candidate.pending && Number.isFinite(stalledAtMs)
+          && now() - stalledAtMs >= stalledMs;
+        if (candidate.generation !== generation && !stalled)
+          throw new Error("reconciliation_generation_changed");
+        if (candidate.pending && stalled) {
+          // A queue delivery can be acknowledged as stale while its state row
+          // remains pending. Re-requesting lets the repository safely replace
+          // that stalled generation and enqueue fresh work instead of waiting
+          // until the entire acceptance deadline expires.
+          const retry = await requestProfileReconciliation(profile);
+          if (!retry?.generation) throw new Error("reconciliation_recovery_failed");
+          if (!retry.queued && !retry.coalesced && retry.enqueueError)
+            throw new Error("reconciliation_enqueue_failed");
+          generation = retry.generation;
+          return undefined;
+        }
+        if (candidate.generation !== generation) throw new Error("reconciliation_generation_changed");
+        return !candidate.pending ? candidate : undefined;
       });
       const pass = {
         pass: passNumber,
