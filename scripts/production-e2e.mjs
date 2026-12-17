@@ -1156,19 +1156,36 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
 
     const recurringMaster = await calendar.getEvent(recurringEventId);
     await calendar.upsertEvent({ ...recurringMaster, summary: calendarSeriesTitle }, recurringEventId);
-    const calendarSeriesEdit = await poll(
-      `${profile} Calendar series metadata propagation`, timeoutMs,
-      async () => {
-        const [task, mapping] = await Promise.all([
-          todoist.getTask(recurringTaskId),
-          providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
-        ]);
-        return { task, mapping };
-      },
-      ({ task, mapping }) => task.content === calendarSeriesTitle && task.due?.is_recurring
-        && sameProviderInstant(task.due?.datetime || task.due?.date, completedDue)
-        && mirroredMetadataBaseline(mapping || {})?.title === mirroredMetadataHash("title",calendarSeriesTitle) && mapping?.syncedTitle === undefined,
-    );
+    let calendarSeriesPropagationState;
+    let calendarSeriesEdit;
+    try {
+      calendarSeriesEdit = await poll(
+        `${profile} Calendar series metadata propagation`, timeoutMs,
+        async () => {
+          const [task, mapping] = await Promise.all([
+            todoist.getTask(recurringTaskId),
+            providerMapping(todoist, config.todoistProjectId, recurringEventId, recurringTaskId),
+          ]);
+          return { task, mapping };
+        },
+        ({ task, mapping }) => {
+          calendarSeriesPropagationState = {
+            task_title: task.content === calendarSeriesTitle,
+            task_recurring: Boolean(task.due?.is_recurring),
+            task_due_preserved: sameProviderInstant(task.due?.datetime || task.due?.date, completedDue),
+            mapping_title: mirroredMetadataBaseline(mapping || {})?.title === mirroredMetadataHash("title", calendarSeriesTitle)
+              && mapping?.syncedTitle === undefined,
+          };
+          return Object.values(calendarSeriesPropagationState).every(Boolean);
+        },
+      );
+    } catch (error) {
+      if (error instanceof AcceptanceTimeoutError && calendarSeriesPropagationState) {
+        throw new Error(`calendar_series_metadata_propagation_failed:${Object.entries(calendarSeriesPropagationState)
+          .map(([name, passed]) => `${name}=${passed}`).join(",")}`);
+      }
+      throw error;
+    }
     const writtenSeriesTask = await todoist.updateTaskMetadata(recurringTaskId, {
       content: todoistSeriesTitle,
       description: calendarSeriesEdit.task.description || "",
