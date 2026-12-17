@@ -31,7 +31,7 @@ deduplicated while DynamoDB no longer records the erased identity. Pending
 receipts, legacy receipts without exact identity, malformed receipts, and
 receipts that identify the selected item as a recurrence series remain
 blockers. The generic operator purge path keeps its default rule that all
-delivery receipts block. Scrubbed receipts continue under the normal 14-day
+delivery receipts block. Scrubbed receipts continue under the normal 1-day
 TTL; this does not change the separate seven-day completed-task lifecycle.
 
 A changed project comment, incomplete internal postflight, lease/epoch drift, failed mapping restore, or uncertain commit remains actionable and fenced. The worker does not automatically resume an ambiguous destructive step. Operators use the authenticated review flow and a new scoped approval for any retry or repair.
