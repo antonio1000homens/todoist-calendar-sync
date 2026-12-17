@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
+
+test("profile-only audit readback includes sanitized recurring occurrence outcomes without provider IDs", () => {
+  const events = [
+    { timestamp: 1_000, message: JSON.stringify({ event: "todoist_recurring_occurrence_reschedule_deferred",
+      profile: "antonio", taskId: "private-task-id", masterEventId: "private-calendar-id",
+      eventId: "private-instance-id", reason: "calendar_occurrence_timing_has_priority" }) },
+    { timestamp: 2_000, message: JSON.stringify({ event: "todoist_recurring_occurrence_rescheduled",
+      profile: "antonio", taskId: "private-task-id", masterEventId: "private-calendar-id" }) },
+    { timestamp: 3_000, message: JSON.stringify({ event: "todoist_recurring_occurrence_rescheduled",
+      profile: "home", taskId: "other-task", masterEventId: "other-master" }) },
+  ];
+
+  const result = summarizeAuditLogEvents(events, "antonio", "", "", true);
+
+  assert.deepEqual(result, [
+    { timestamp: "1970-01-01T00:00:01.000Z", event: "todoist_recurring_occurrence_reschedule_deferred",
+      reason: "calendar_occurrence_timing_has_priority", checks: undefined },
+    { timestamp: "1970-01-01T00:00:02.000Z", event: "todoist_recurring_occurrence_rescheduled",
+      reason: null, checks: undefined },
+  ]);
+  assert.equal(JSON.stringify(result).includes("private-task-id"), false);
+  assert.equal(JSON.stringify(result).includes("private-calendar-id"), false);
+  assert.equal(JSON.stringify(result).includes("private-instance-id"), false);
+});
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
   const task = { id: "task-1234", project_id: "project-1234", content: "private task title",

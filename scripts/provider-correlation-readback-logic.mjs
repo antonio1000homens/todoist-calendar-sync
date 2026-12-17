@@ -181,6 +181,10 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
     "todoist_snapshot_reconcile_completed_retirement_deferred",
     "todoist_snapshot_reconcile_completion_evidence_deferred",
     "todoist_snapshot_reconcile_completed_mapping_retired",
+    "todoist_recurring_occurrence_reschedule_deferred",
+    "todoist_recurring_occurrence_reschedule_unsupported",
+    "todoist_recurring_occurrence_reschedule_suppressed",
+    "todoist_recurring_occurrence_rescheduled",
   ]);
   const selected = [];
   for (const event of events) {
@@ -191,8 +195,10 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
     selected.push({
       timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
       event: record.event,
-      taskId: typeof record.taskId === "string" ? record.taskId : null,
-      masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
+      ...(!profileOnly ? {
+        taskId: typeof record.taskId === "string" ? record.taskId : null,
+        masterEventId: typeof record.masterEventId === "string" ? record.masterEventId : null,
+      } : {}),
       reason: typeof record.reason === "string" ? record.reason : null,
       checks: record.checks && typeof record.checks === "object" ? Object.fromEntries(
         Object.entries(record.checks).filter(([name, value]) => ["completed", "deleted", "recurring",
