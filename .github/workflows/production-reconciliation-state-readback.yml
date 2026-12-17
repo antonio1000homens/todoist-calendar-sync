@@ -77,11 +77,35 @@ jobs:
             --logical-resource-id SyncState \
             --query 'StackResourceDetail.PhysicalResourceId' \
             --output text)"
+          sync_queue_physical="$(aws cloudformation describe-stack-resource \
+            --region "$AWS_REGION" \
+            --stack-name "$STACK_NAME" \
+            --logical-resource-id SyncQueue \
+            --query 'StackResourceDetail.PhysicalResourceId' \
+            --output text)"
+          sync_dlq_physical="$(aws cloudformation describe-stack-resource \
+            --region "$AWS_REGION" \
+            --stack-name "$STACK_NAME" \
+            --logical-resource-id SyncDlq \
+            --query 'StackResourceDetail.PhysicalResourceId' \
+            --output text)"
           if [ -z "$state_table" ] || [ "$state_table" = None ]; then
             echo 'Production state table could not be resolved.' >&2
             exit 1
           fi
           echo "STATE_TABLE_NAME=$state_table" >> "$GITHUB_ENV"
+          resolve_queue() {
+            physical="$1"
+            variable="$2"
+            if [[ "$physical" == https://* ]]; then
+              url="$physical"
+            else
+              url="$(aws sqs get-queue-url --region "$AWS_REGION" --queue-name "$physical" --query QueueUrl --output text)"
+            fi
+            echo "$variable=$url" >> "$GITHUB_ENV"
+          }
+          resolve_queue "$sync_queue_physical" SYNC_QUEUE_URL
+          resolve_queue "$sync_dlq_physical" SYNC_DLQ_URL
 
       - name: Read sanitized reconciliation state
         run: node scripts/production-reconciliation-state-readback.mjs
