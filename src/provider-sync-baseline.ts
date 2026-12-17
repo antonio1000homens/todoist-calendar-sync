@@ -56,6 +56,28 @@ function normalizedRuleShape(semantic: NonNullable<ReturnType<typeof classifyTod
     semantic.count || null, semantic.until || null];
 }
 
+function recurrenceBoundaryPhase(task: TodoistTask): string | undefined {
+  const boundary = parseTodoistStartBoundary(task.due?.string || "");
+  if (!boundary.hasBoundary || boundary.invalid) return undefined;
+  const due = task.due?.datetime || task.due?.date;
+  const boundaryDate = boundary.startDate || (boundary.startMonthDay && due
+    ? `${due.slice(0, 4)}-${boundary.startMonthDay}` : undefined);
+  if (!boundaryDate) return undefined;
+  const rule = classifyTodoistRule(todoistRuleExpression(task.due?.string || "", boundary), {
+    start: boundaryDate, timeZone: task.due?.timezone,
+  }).semantic;
+  if (!rule || rule.interval <= 1) return undefined;
+  const [year, month, day] = boundaryDate.split("-").map(Number);
+  const dayIndex = Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  const phase = rule.frequency === "DAILY" ? dayIndex % rule.interval
+    : rule.frequency === "WEEKLY"
+      ? Math.floor((dayIndex - ((date.getUTCDay() + 6) % 7)) / 7) % rule.interval
+      : rule.frequency === "MONTHLY" ? (year * 12 + month - 1) % rule.interval
+        : rule.frequency === "YEARLY" ? year % rule.interval : undefined;
+  return phase === undefined ? undefined : `${rule.frequency}:${rule.interval}:${phase}`;
+}
+
 function semanticTodoistRecurrence(
   task: TodoistTask, seriesMaster?: CalendarEvent, occurrenceStart?: string, boundaryIndependent = false,
 ): unknown {
@@ -74,6 +96,7 @@ function semanticTodoistRecurrence(
   }).semantic;
   if (!parsed) return normalizedText(task.due.string) || null;
   const anchor = recurrenceCivilAnchor(start, task.due.timezone);
+  const boundaryPhase = recurrenceBoundaryPhase(task);
   if (boundary.hasBoundary && !boundaryIndependent) {
     const masterStart = seriesMaster?.start?.dateTime || seriesMaster?.start?.date;
     const calendar = masterStart && seriesMaster?.recurrence?.length === 1
@@ -84,6 +107,7 @@ function semanticTodoistRecurrence(
       return { invalidProjectionBoundary: normalizedText(task.due.string) };
   }
   return { rule: normalizedRuleShape(parsed),
+    ...(boundaryPhase ? { boundaryPhase } : {}),
     dateOnly: Boolean(anchor && !anchor.time), localTime: parsed.localTime || null,
     timeZone: parsed.timeZone || null };
 }
