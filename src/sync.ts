@@ -31,6 +31,7 @@ import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFinger
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { admitNewTodoistPhaseBNative, verifyInitialPhaseBCalendarWrite } from "./todoist-phase-b-native-admission.js";
 import { isSafeProviderReplay, SafeCalendarDeletionReplayError, SafeProviderReplayError } from "./safe-provider-replay.js";
+import { shouldRetryOrQuarantineProviderRead } from "./sqs-failure-policy.js";
 import { planFutureSeriesSplit, sameSafeFutureRecurrenceRule } from "./recurrence-split.js";
 import { calendarPhaseCCandidate, matchesCalendarPhaseCTask } from "./calendar-todoist-phase-c.js";
 import {
@@ -6297,10 +6298,13 @@ export class Synchronizer {
         // still match. Do not expand an infinite Calendar series here.
         let zone: string;
         try { zone = await resolveCalendarTimeZone(master, calendar.getTimeZone?.bind(calendar)); }
-        catch {
-          return this.state.audit(delivery.profile, "calendar_owned_todoist_recurrence_requires_review", {
+        catch (error) {
+          if (shouldRetryOrQuarantineProviderRead(error)) throw error;
+          return this.state.audit(delivery.profile, "calendar_recurrence_todoist_rule_unsupported", {
             taskId: task.id, masterEventId: mapping.masterEventId,
-            taskUpdatedAt: task.updated_at, calendarEtag: master.etag, reason: "calendar_timezone_unverified",
+            taskUpdatedAt: task.updated_at, calendarEtag: master.etag,
+            reason: "calendar_timezone_unverified", outcome: "source_left_unchanged",
+            nonBlocking: true, todoistProjectionCreated: false,
           });
         }
         const phaseC = isPhaseCNativeCandidate(master)

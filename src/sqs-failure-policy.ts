@@ -109,6 +109,12 @@ export function isTransientProviderFailure(error: unknown): boolean {
   return false;
 }
 
+/** Re-throw provider read failures so the delivery policy can retry or quarantine them. */
+export function shouldRetryOrQuarantineProviderRead(error: unknown): boolean {
+  const status = Number((error as { status?: unknown } | null)?.status);
+  return isTransientProviderFailure(error) || Number.isInteger(status) && status >= 400 && status < 600;
+}
+
 export function failedDeliveryDisposition(
   error: unknown,
   delivery: Pick<Delivery, "kind"> | undefined,

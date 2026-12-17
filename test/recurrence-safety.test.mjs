@@ -3505,3 +3505,33 @@ test("unchanged v2 one-off on moved final annual occurrence avoids correlation a
     /guarded correlation path/);
   assert.equal(crossProfileReads, 2, "uncapped series never uses the special no-op shortcut");
 });
+
+test("mapped recurring task with unavailable Calendar timezone is skipped without review", async () => {
+  const taskId = "timezone-unverified-linked-task";
+  const active = instance("timezone-unverified-active", "2099-09-01", "2099-09-02");
+  const link = { ...linkFor(active, taskId), calendarNativeRecurring: true };
+  const state = new FakeState(link);
+  const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId,
+    content: active.summary, description: "", updated_at: "2026-12-17T23:00:00Z",
+    due: { date: "2099-09-01", string: "every week starting 1 Sep 2099", is_recurring: true } };
+  state.storeMapping({ ...mappingFromLink(link), projectId: task.project_id, calendarId: profiles[PROFILE].calendarId });
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", summary: active.summary, description: "",
+    start: { date: "2099-09-01" }, end: { date: "2099-09-02" },
+    recurrence: ["RRULE:FREQ=WEEKLY"], etag: "timezone-unverified-master" };
+  const tasks = new Map([[taskId, task]]);
+  const clients = fakeClients(state, [active], tasks, undefined, [master]);
+  clients.calendar.getTimeZone = async () => { throw new Error("Calendar timezone unavailable"); };
+  const delivery = { id: "timezone-unverified-linked-delivery", kind: "todoist", profile: PROFILE,
+    mode: "aws", receivedAt: "2026-12-17T23:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { update_intent: "item_updated" } }) };
+
+  await new Synchronizer(state, undefined, async () => clients).process(delivery);
+
+  const diagnostic = state.audits.find(entry => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic?.detail.reason, "calendar_timezone_unverified", JSON.stringify(state.audits));
+  assert.equal(diagnostic?.detail.nonBlocking, true);
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"), false);
+});

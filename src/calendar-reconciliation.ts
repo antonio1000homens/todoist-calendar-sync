@@ -27,18 +27,13 @@ import { hasLegacyRawMetadata, mirroredMetadataMatches, providerRecurrenceChange
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { ProviderMappingInventoryError, ReconciliationItemError, VerifiedDeletionCleanupError, reconciliationFailureDetails } from "./reconciliation-diagnostics.js";
 import { logEvent } from "./observability.js";
-import { isTransientProviderFailure } from "./sqs-failure-policy.js";
+import { shouldRetryOrQuarantineProviderRead } from "./sqs-failure-policy.js";
 import { calendarEventHasElapsed, calendarOwnedMetadataResolution, canonicalStateMismatchCategories, hasCanonicalState, startsMatch, ignorableElapsedStandaloneCalendarEvent, selectCalendarRecurrenceInstance, selectMappedOutstandingOccurrence, recurringTaskIdentityCandidates, Synchronizer, toTodoistTask } from "./sync.js";
 import { calendarRecurrenceMatchesTodoist } from "./todoist-recurrence.js";
 import type { CalendarEvent, Mapping, Profile, ReconciliationContinuation, TodoistTask } from "./types.js";
 
 const MAX_PROVIDER_MUTATIONS = 10;
 const DEFAULT_CALENDAR_RECOVERY_CANDIDATE_LIMIT = 20;
-
-function shouldRetryOrQuarantineProviderRead(error: unknown): boolean {
-  const status = Number((error as { status?: unknown } | null)?.status);
-  return isTransientProviderFailure(error) || Number.isInteger(status) && status >= 400 && status < 600;
-}
 
 function calendarOnlyCanonicalEdit(
   categories: string[], baseline: Mapping["syncBaseline"], observed: ReturnType<typeof providerSyncBaseline>,
