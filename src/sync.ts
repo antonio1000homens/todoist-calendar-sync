@@ -779,14 +779,26 @@ export function selectCalendarRecurrenceInstance(
 // directions. A no-op here is the primary loop guard; the circuit breaker is
 // retained only as a last-resort safety net for provider retries or defects.
 export function hasCanonicalState(event: CalendarEvent, task: TodoistTask): boolean {
-  const textMatches = event.status !== "cancelled"
-    && normalizedText(event.summary).toLocaleLowerCase() === normalizedText(task.content).toLocaleLowerCase()
-    && normalizedDescription(event.description) === normalizedDescription(task.description);
-  if (!textMatches) return false;
-  if (todoistRecurrenceToRrule(task)) {
-    return calendarRecurrenceMatchesTodoist(event, task) && recurrenceAnchorMatches(event);
+  return canonicalStateMismatchCategories(event, task).length === 0;
+}
+
+/** Return fixed field categories only; callers may safely include these in reconciliation diagnostics. */
+export function canonicalStateMismatchCategories(event: CalendarEvent, task: TodoistTask): string[] {
+  const mismatches: string[] = [];
+  if (event.status === "cancelled") mismatches.push("canonical_state_mismatch");
+  if (normalizedText(event.summary).toLocaleLowerCase() !== normalizedText(task.content).toLocaleLowerCase()) {
+    mismatches.push("title_mismatch");
   }
-  return startsMatch(event, task);
+  if (normalizedDescription(event.description) !== normalizedDescription(task.description)) {
+    mismatches.push("description_mismatch");
+  }
+  if (todoistRecurrenceToRrule(task)) {
+    if (!calendarRecurrenceMatchesTodoist(event, task)) mismatches.push("recurrence_mismatch");
+    if (!recurrenceAnchorMatches(event)) mismatches.push("recurrence_anchor_mismatch");
+  } else if (!startsMatch(event, task)) {
+    mismatches.push("start_mismatch");
+  }
+  return mismatches;
 }
 
 /** Compare only identity, lifecycle and fields the Calendar writer can change.
