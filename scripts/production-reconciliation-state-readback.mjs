@@ -68,6 +68,27 @@ function safeState(state, now) {
   };
 }
 
+function parseWorkerLogRecord(message) {
+  if (typeof message !== "string") return undefined;
+  const trimmed = message.trim();
+  const start = trimmed.indexOf("{");
+  const candidates = [trimmed, ...(start > 0 ? [trimmed.slice(start)] : [])];
+  for (const candidate of candidates) {
+    let record;
+    try { record = JSON.parse(candidate); } catch { continue; }
+    for (let depth = 0; depth < 4 && record && typeof record === "object"; depth += 1) {
+      if (typeof record.event === "string") return record;
+      const nested = [record.record, record.message, record.log].find(value =>
+        value && (typeof value === "string" || typeof value === "object"));
+      if (typeof nested === "string") {
+        try { record = JSON.parse(nested); } catch { break; }
+      } else if (nested && typeof nested === "object") record = nested;
+      else break;
+    }
+  }
+  return undefined;
+}
+
 async function readWorkerEvents() {
   const prefix = process.env.RESOURCE_NAME_PREFIX;
   if (!prefix || !process.env.AWS_REGION) return { status: "not_configured", events: [] };
@@ -106,8 +127,8 @@ async function readWorkerEvents() {
       let allowlisted = 0;
       let profileMatched = 0;
       for (const entry of result.events) {
-        let record;
-        try { record = JSON.parse(entry.message || ""); } catch { continue; }
+        const record = parseWorkerLogRecord(entry.message);
+        if (!record) continue;
         parseable += 1;
         const delivery = record.delivery && typeof record.delivery === "object" ? record.delivery : {};
         if (!workerEventAllowlist.has(record.event)) continue;
