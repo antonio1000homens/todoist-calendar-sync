@@ -82,6 +82,35 @@ test("an independently provider-verified occurrence enriches a legacy completion
   }finally{documentClient.send=original;}
 });
 
+test("verified historical occurrence normalizes either legacy owner label out of durable completion markers", async () => {
+  const original = documentClient.send;
+  const completedAt = new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString();
+  const occurrence = { ...projection(completedAt), seriesId: "ical", masterEventId: "master",
+    originalStart: "2026-10-01T09:00:00Z", verifyLegacyOccurrence: true };
+  const eventRow = { ...occurrence, recurrenceOwner: "todoist", updatedAt: "2026-10-01T10:00:00Z" };
+  const taskRow = { ...occurrence, recurrenceOwner: "calendar", updatedAt: "2026-10-01T10:01:00Z" };
+  let transaction;
+  documentClient.send = async command => {
+    if (command instanceof GetCommand) return { Item: command.input.Key.pk.startsWith("COMPLETED_EVENT#") ? eventRow : taskRow };
+    if (command instanceof TransactWriteCommand) { transaction = command.input.TransactItems; return {}; }
+    throw new Error("Unexpected command " + command.constructor.name);
+  };
+  try {
+    await state.putCompletedCalendarProjection(occurrence);
+    const normalized = transaction.filter(item => item.Put?.Item.pk.startsWith("COMPLETED_"));
+    assert.equal(normalized.length, 2);
+    for (const { Put } of normalized) {
+      assert.equal(Put.Item.recurrenceOwner, undefined);
+      assert.equal(Put.Item.verifyLegacyOccurrence, undefined);
+      const ownerAlias = Object.entries(Put.ExpressionAttributeNames).find(([, field]) => field === "recurrenceOwner")?.[0];
+      assert.ok(ownerAlias);
+      const ownerValue = `:observed${ownerAlias.slice("#observed".length)}`;
+      assert.match(Put.ConditionExpression, new RegExp(`${ownerAlias} = ${ownerValue}`));
+      assert.ok(["calendar", "todoist"].includes(Put.ExpressionAttributeValues[ownerValue]));
+    }
+  } finally { documentClient.send = original; }
+});
+
 test("verified occurrence completion normalizes only a partial legacy marker within two seconds", async () => {
   const original=documentClient.send;
   const completedAt=new Date(Date.now()-8*24*60*60_000).toISOString();

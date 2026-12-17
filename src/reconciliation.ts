@@ -1431,7 +1431,7 @@ export class SnapshotReconciler {
     const projectId=profiles[profile].todoistProjectId, calendarId=profiles[profile].calendarId;
     if(mapping.profile!==profile||mapping.projectId&&mapping.projectId!==projectId
       ||mapping.calendarId&&mapping.calendarId!==calendarId
-      ||mapping.recurrenceOwner==="todoist"||mapping.calendarNativeRecurring||mapping.todoistPhaseBVersion)
+      ||mapping.calendarNativeRecurring||mapping.todoistPhaseBVersion)
       return "mapping_scope_or_owner_unverified";
     // A newer provider-owned project comment may be the only authoritative
     // mapping revision when legacy rows have a missing revision or were
@@ -1475,7 +1475,7 @@ export class SnapshotReconciler {
         ||mapping.mappingRevision&&fresh.mappingRevision!<mapping.mappingRevision
         ||mapping.updatedAt&&Date.parse(fresh.updatedAt)<Date.parse(mapping.updatedAt))
         return "provider_mapping_comment_identity_or_version_mismatch";
-      const identityFields=["calendarId","recurrenceOwner","seriesId","masterEventId","activeInstanceId",
+      const identityFields=["calendarId","seriesId","masterEventId","activeInstanceId",
         "originalStart","activeEffectiveStart","calendarProgressVersion","completedThroughOriginalStart",
         "calendarNativeRecurring","todoistPhaseBVersion"] as const;
       if(identityFields.some(field=>mapping[field]!==undefined&&fresh[field]!==undefined
@@ -1548,12 +1548,13 @@ export class SnapshotReconciler {
         &&["seriesId","masterEventId","originalStart"].some(field=>row[field]===undefined))
       // Pre-occurrence-retirement completion markers can be partial. Their
       // missing recurrence fields are accepted only after readLive() has
-      // independently verified the exact occurrence, master, owner and task.
+      // independently verified the exact occurrence, master and task.
       // Any recurrence identity that is present must still match exactly.
       &&(row.seriesId===undefined||row.seriesId===mapping.seriesId)
       &&(row.masterEventId===undefined||row.masterEventId===mapping.masterEventId)
       &&(row.originalStart===undefined||row.originalStart===mapping.originalStart)
-      &&row.reopenedAt===undefined&&(row.recurrenceOwner===undefined||row.recurrenceOwner==="calendar");
+      &&row.reopenedAt===undefined
+      &&(row.recurrenceOwner===undefined||row.recurrenceOwner==="calendar"||row.recurrenceOwner==="todoist");
     if(pair&&(!matches(pair.event)||!matches(pair.task)))return "completion_marker_identity_or_time_mismatch";
     let existingMarker=Boolean(pair&&(pair.event||pair.task));
     const inventory=async(allowMissing:boolean)=>{
@@ -1590,7 +1591,7 @@ export class SnapshotReconciler {
         &&(!x.payload.masterEventId||x.payload.masterEventId===mapping.masterEventId)
         &&(!x.payload.originalStart||x.payload.originalStart===mapping.originalStart)&&x.payload.updatedAt===mapping.updatedAt
         &&(mapping.mappingRevision===undefined||x.payload.mappingRevision===mapping.mappingRevision)
-        &&x.payload.recurrenceOwner!=="todoist"&&!x.payload.calendarNativeRecurring&&!x.payload.todoistPhaseBVersion
+        &&!x.payload.calendarNativeRecurring&&!x.payload.todoistPhaseBVersion
         ?x:undefined;
     };
     const exactComment=await inventory(existingMarker||deletedProjectCommentContent!==undefined);
@@ -1598,7 +1599,7 @@ export class SnapshotReconciler {
     if(!await this.state.mutationAllowed(profile)
       ||await this.state.syncBlocked(profile,{taskId:mapping.taskId,eventId:mapping.eventId}))return "mutation_or_sync_fence_blocked";
     const marker={profile,taskId:mapping.taskId,eventId:mapping.eventId,completedAt,
-      recurrenceOwner:"calendar" as const,seriesId:mapping.seriesId,masterEventId:mapping.masterEventId,
+      seriesId:mapping.seriesId,masterEventId:mapping.masterEventId,
       originalStart:mapping.originalStart,verifyLegacyOccurrence:true as const};
     await this.state.putCompletedCalendarProjection(marker);
     existingMarker=true;
@@ -2538,7 +2539,7 @@ export class SnapshotReconciler {
     const deletedCalendarOccurrence = await this.retireDeletedCalendarOccurrence(profile, mapping, listedTask, clients);
     if (deletedCalendarOccurrence) return deletedCalendarOccurrence;
     if ((mapping.recurrenceId || mapping.masterEventId && mapping.seriesId && mapping.originalStart)
-      && mapping.recurrenceOwner !== "todoist" && !mapping.calendarNativeRecurring) {
+      && !mapping.calendarNativeRecurring) {
       const activeOccurrenceTask = await this.currentTask(clients.todoist, mapping.taskId);
       // The active-only endpoint returns 404 for a completed task. A completed
       // snapshot may enter this path only as a timestamp anchor; the retirement

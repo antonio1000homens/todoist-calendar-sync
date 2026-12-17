@@ -41,8 +41,8 @@ export function historicalOccurrenceCompletionIdentityFailure(input: {
     ["mapping_revision_or_timestamp_missing", Boolean(mapping.mappingRevision && mapping.updatedAt
       && Number.isFinite(Date.parse(mapping.updatedAt)))],
     ["mapping_series_identity_missing", Boolean(mapping.masterEventId && mapping.seriesId)],
-    ["active_instance_or_recurring_owner_claimed", mapping.activeInstanceId !== mapping.eventId
-      && !mapping.calendarNativeRecurring && !mapping.todoistPhaseBVersion && mapping.recurrenceOwner !== "todoist"],
+    ["active_instance_or_native_recurring_metadata_claimed", mapping.activeInstanceId !== mapping.eventId
+      && !mapping.calendarNativeRecurring && !mapping.todoistPhaseBVersion],
     ["completed_task_identity_mismatch", Boolean(task && task.id === mapping.taskId && task.project_id === projectId)],
     ["task_not_terminal_nonrecurring", Boolean(task && task.is_completed === true && !task.is_deleted
       && task.due?.is_recurring !== true)],
