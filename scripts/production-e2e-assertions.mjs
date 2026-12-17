@@ -74,6 +74,26 @@ export function reconciliationCanBeRecovered(state, now = Date.now()) {
  * Never include provider identifiers, AWS messages, or request payloads. */
 export function reconciliationFailureCode(error) {
   const message = typeof error?.message === "string" ? error.message : "";
+  const unlinkedDiscoveryPrefix = "calendar_unlinked_series_discovery_failed:";
+  if (message.startsWith(unlinkedDiscoveryPrefix)) {
+    const expected = [
+      "master_recurring", "master_task_link", "master_sync_task_link", "task_identity_preserved",
+      "task_project_preserved", "task_title_matches_master", "task_description_matches_master",
+      "task_due_recurring", "task_due_preserved", "mapping_task_identity", "mapping_master_identity",
+      "mapping_series_identity", "legacy_mapping_absent",
+    ];
+    const checks = message.slice(unlinkedDiscoveryPrefix.length).split(",").map(value => value.split("="));
+    if (checks.length === expected.length
+      && checks.every(([name, value]) => expected.includes(name) && ["true", "false"].includes(value))
+      && new Set(checks.map(([name]) => name)).size === expected.length
+      && expected.every(name => checks.some(([check]) => check === name))) {
+      return unlinkedDiscoveryPrefix + expected.map(name => {
+        const [, value] = checks.find(([check]) => check === name);
+        return `${name}=${value}`;
+      }).join(",");
+    }
+    return undefined;
+  }
   const codes = new Map([
     ["Provider edit reconciliation queue admission failed", "queue_admission_failed"],
     ["Provider edit reconciliation was not independently queued", "not_independently_queued"],
