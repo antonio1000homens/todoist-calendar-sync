@@ -246,6 +246,21 @@ export function summarizeProfileAuditEventCounts(events, profile) {
     .map(([event, count]) => ({ event, count }));
 }
 
+export function summarizeProfileAuditMessageShapes(events, profile) {
+  const result = { total: events.length, json: 0, hasEventName: 0, topProfile: 0, nestedDeliveryProfile: 0, matchingProfileEvent: 0 };
+  for (const event of events) {
+    let record;
+    try { record = JSON.parse(event.message || ""); } catch { continue; }
+    result.json += 1;
+    if (typeof record.event === "string") result.hasEventName += 1;
+    if (record.profile === profile) result.topProfile += 1;
+    if (record.delivery?.profile === profile) result.nestedDeliveryProfile += 1;
+    if ((record.profile === profile || record.delivery?.profile === profile) && typeof record.event === "string")
+      result.matchingProfileEvent += 1;
+  }
+  return result;
+}
+
 export function summarizeSplitRepairLogEvents(events, profile, taskId) {
   const selected = [];
   for (const event of events) {

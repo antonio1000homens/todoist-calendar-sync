@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProfileAuditMessageShapes, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "../scripts/provider-correlation-readback-logic.mjs";
 
 test("profile-only audit readback includes sanitized recurring occurrence outcomes without provider IDs", () => {
   const events = [
@@ -64,6 +64,18 @@ test("profile audit counts expose only event names for top-level and nested deli
   ]);
   assert.equal(JSON.stringify(result).includes("private-id"), false);
   assert.equal(JSON.stringify(result).includes("private_reason"), false);
+});
+
+test("profile audit message shapes expose only parsing and profile-match counts", () => {
+  const events = [
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "antonio", taskId: "private-id" } }) },
+    { message: JSON.stringify({ event: "delivery_started", delivery: { profile: "home" } }) },
+    { message: "private provider content" },
+  ];
+
+  assert.deepEqual(summarizeProfileAuditMessageShapes(events, "antonio"), {
+    total: 3, json: 2, hasEventName: 2, topProfile: 0, nestedDeliveryProfile: 1, matchingProfileEvent: 1,
+  });
 });
 
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {

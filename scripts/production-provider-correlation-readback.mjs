@@ -4,7 +4,7 @@ import { googleCredentials, profiles, todoistToken } from "../dist/config.js";
 import { buildProjectMappingIndex } from "../dist/mapping-comments.js";
 import { GoogleCalendar, Todoist } from "../dist/providers.js";
 import { SyncControls } from "../dist/review-store.js";
-import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
+import { summarizeAuditLogEvents, summarizeProfileAuditEventCounts, summarizeProfileAuditMessageShapes, summarizeProviderCorrelation, summarizeSplitRepairLogEvents, summarizeSyncControlEvidence } from "./provider-correlation-readback-logic.mjs";
 
 const profile = process.env.PROVIDER_READBACK_PROFILE || "antonio";
 const taskId = process.env.PROVIDER_READBACK_TASK_ID || "";
@@ -78,6 +78,7 @@ async function readAuditDiagnostics(profileOnly = false) {
         .map(event => ({ ...event, source: result.source }))) } : {}),
       sources: Object.fromEntries(results.map(result => [result.source, {
         status: result.status, eventCount: result.eventCount,
+        ...(profileOnly ? { messageShape: summarizeProfileAuditMessageShapes(result.events, profile) } : {}),
       }])),
       truncated: results.some(result => result.truncated) };
   } catch {
