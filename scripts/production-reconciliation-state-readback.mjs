@@ -68,7 +68,6 @@ async function readback() {
         "ApproximateNumberOfMessages",
         "ApproximateNumberOfMessagesNotVisible",
         "ApproximateNumberOfMessagesDelayed",
-        "ApproximateAgeOfOldestMessage",
       ],
     }));
     const attributes = response.Attributes || {};
@@ -76,7 +75,6 @@ async function readback() {
       visible: Number(attributes.ApproximateNumberOfMessages || 0),
       inFlight: Number(attributes.ApproximateNumberOfMessagesNotVisible || 0),
       delayed: Number(attributes.ApproximateNumberOfMessagesDelayed || 0),
-      oldestMessageAgeSeconds: Number(attributes.ApproximateAgeOfOldestMessage || 0),
     };
   }
   return {
