@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isReconciliationFindingEvent, sanitizeReconciliationDiagnostics, workerLogFilterPatterns } from "../scripts/reconciliation-state-readback-logic.mjs";
+import { isReconciliationFindingEvent, sanitizeReconciliationDiagnostics, sanitizeWorkerError, workerLogFilterPatterns } from "../scripts/reconciliation-state-readback-logic.mjs";
 
 test("readback allowlists reconciliation conflict events without querying protected state partitions", () => {
   assert.equal(isReconciliationFindingEvent("calendar_snapshot_recurring_identity_conflict"), true);
@@ -13,6 +13,49 @@ test("CloudWatch readback splits allowlisted event filters below the filter-patt
   const patterns = workerLogFilterPatterns("antonio");
   assert.equal(patterns.length, 2);
   assert.ok(patterns.every(pattern => pattern.length <= 1024));
+});
+
+test("worker error readback keeps bounded failure stage and provider codes, dropping free text and identifiers", () => {
+  assert.deepEqual(sanitizeWorkerError({
+    name: "ReconciliationItemError",
+    providerStatus: 400,
+    stage: "recurrence",
+    providerReason: "invalid_grant",
+    cleanupConflict: "transaction_conflict",
+    cause: { name: "GoogleCalendarError", status: 412, message: "private provider response" },
+    message: "private task title and id",
+    taskId: "private-task-id",
+  }), {
+    errorName: "ReconciliationItemError",
+    errorCode: null,
+    errorStatus: 400,
+    failureStage: "recurrence",
+    providerReason: "invalid_grant",
+    cleanupConflict: "transaction_conflict",
+    causeName: "GoogleCalendarError",
+    causeCode: null,
+    causeStatus: 412,
+    causeReason: null,
+  });
+  assert.deepEqual(sanitizeWorkerError({
+    name: "Exception with free text",
+    status: 200,
+    stage: "private-user-name",
+    providerReason: "private title",
+    cleanupConflict: "private content",
+    cause: { name: "Error with private data", message: "private provider response" },
+  }), {
+    errorName: null,
+    errorCode: null,
+    errorStatus: null,
+    failureStage: null,
+    providerReason: null,
+    cleanupConflict: null,
+    causeName: null,
+    causeCode: null,
+    causeStatus: null,
+    causeReason: null,
+  });
 });
 
 test("reconciliation readback retains safe conflict categories and drops provider identifiers", () => {

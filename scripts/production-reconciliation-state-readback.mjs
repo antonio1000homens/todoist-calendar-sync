@@ -5,6 +5,7 @@ import { StateRepository } from "../dist/repository.js";
 import {
   isReconciliationFindingEvent,
   reconciliationFindingEvents,
+  sanitizeWorkerError,
   sanitizeReconciliationDiagnostics,
   workerLifecycleEvents,
   workerLogFilterPatterns,
@@ -155,6 +156,7 @@ async function readWorkerEvents(state) {
         }
         const sqsDetails = record.sqs && typeof record.sqs === "object" ? record.sqs : {};
         const error = record.error && typeof record.error === "object" ? record.error : {};
+        const safeError = sanitizeWorkerError(error);
         safeEvents.push({
           timestamp: Number.isFinite(entry.timestamp) ? new Date(entry.timestamp).toISOString() : null,
           source: result.source,
@@ -172,9 +174,7 @@ async function readWorkerEvents(state) {
           currentHasLastFailedAt: typeof state?.lastFailedAt === "string",
           currentStatePending: state?.pending === true,
           receiveCount: Number.isFinite(sqsDetails.receiveCount) ? sqsDetails.receiveCount : null,
-          errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name) ? error.name : null,
-          errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code) ? error.code : null,
-          errorStatus: Number.isInteger(error.status) ? error.status : null,
+          ...safeError,
         });
       }
       projectionCounts[result.source] = { parseable, allowlisted, profileMatched };

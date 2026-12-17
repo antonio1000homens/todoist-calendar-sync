@@ -1984,6 +1984,32 @@ test("Todoist-native active-instance cancellation uses a bounded Calendar occurr
   assert.ok(Date.parse(boundedRead.end) - Date.parse(boundedRead.start) < 4 * 366 * 24 * 60 * 60_000);
 });
 
+test("Calendar delta applies current occurrence cancellation before its Todoist-native master echo", async () => {
+  const current = todoistInstance(MASTER, "task-recurring", "todoist-day-20", "2099-10-20", "2099-10-20", "cancelled");
+  const successor = todoistInstance(MASTER, "task-recurring", "todoist-day-21", "2099-10-21");
+  const task = { id: "task-recurring", project_id: profiles[PROFILE].todoistProjectId,
+    content: current.summary, description: "", due: { date: "2099-10-20", string: "every day", is_recurring: true } };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", summary: task.content, description: "",
+    start: { date: "2099-10-20", timeZone: "Europe/London" }, recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId: task.id, syncTaskId: task.id, syncSeriesId: task.id,
+      todoistRecurrence: "every day", todoistAnchorStart: "2099-10-20" } } };
+  const link = todoistOwnedLink(master, current, task.id);
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [current, successor], new Map([[task.id, task]]), current, [master]);
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(master), structuredClone(current)], nextSyncToken: "ordered-delta" });
+
+  await new Synchronizer(state, undefined, async () => clients).process({
+    id: "current-cancelled-and-master-echo", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2099-10-20T09:00:00Z", headers: {}, body: "",
+  });
+
+  const advanced = clients.tasks.get(task.id);
+  assert.equal(advanced.id, task.id);
+  assert.equal(advanced.due.date, "2099-10-21");
+  assert.equal(advanced.due.is_recurring, true);
+  assert.equal(clients.todoistRecurringUpdates.length, 1, JSON.stringify(state.audits));
+});
+
 test("cancelled Calendar master still terminates a Calendar-owned recurrence", async () => {
   const current = instance("current", "2099-01-01", "2099-01-02");
   const link = linkFor(current, "task-current");

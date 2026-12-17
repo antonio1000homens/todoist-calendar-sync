@@ -3538,7 +3538,16 @@ export class Synchronizer {
       });
       return;
     }
-    for (const event of delta.items) {
+    // Apply recurring occurrence cancellations before master echoes from the
+    // same Calendar snapshot. A master echo can otherwise look inconsistent
+    // while its current occurrence is cancelled but its Todoist task has not
+    // yet advanced; failing on the master first prevents the exact cancelling
+    // instance later in this same delta from making that repair.
+    const calendarItems = [...delta.items].sort((left, right) => {
+      const priority = (event: CalendarEvent) => event.status === "cancelled" && Boolean(event.recurringEventId) ? 0 : 1;
+      return priority(left) - priority(right);
+    });
+    for (const event of calendarItems) {
       let replayVerified = false;
       try {
         await this.applyCalendarEvent(delivery, event, calendar, todoist, () => { replayVerified = true; });

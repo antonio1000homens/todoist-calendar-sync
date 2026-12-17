@@ -29,6 +29,58 @@ export function workerLogFilterPatterns(profile) {
     `{ ${groupPattern} && (${events.map(event => `$.event = "${event}"`).join(" || ")}) }`);
 }
 
+/** Keep only structured, bounded failure details from worker lifecycle logs. */
+export function sanitizeWorkerError(error) {
+  if (!error || typeof error !== "object") return {};
+  const cause = error.cause && typeof error.cause === "object" ? error.cause : {};
+  const safeCauseMessages = new Map([
+    ["Todoist cancellation successor update did not verify", "todoist_cancellation_successor_update_did_not_verify"],
+    ["Todoist did not retain the verified Calendar exception successor due", "todoist_calendar_exception_successor_due_not_retained"],
+    ["Calendar master changed before recurring metadata reconciliation", "calendar_master_changed_before_metadata_reconciliation"],
+    ["Recurring metadata changed before its provider baseline was verified", "recurring_metadata_baseline_verification_failed"],
+    ["Exact Todoist series correlation repair is not safely writable", "exact_todoist_series_correlation_not_safely_writable"],
+    ["Exact Todoist series correlation repair did not verify", "exact_todoist_series_correlation_verification_failed"],
+  ]);
+  const safeCausePrefixes = [
+    ["Calendar occurrence reschedule needs retry for task ", "calendar_occurrence_reschedule_needs_retry"],
+    ["Todoist recurrence readback needs retry for ", "todoist_recurrence_readback_needs_retry"],
+    ["Calendar master readback is temporarily missing for Todoist task ", "calendar_master_readback_temporarily_missing"],
+    ["Calendar has not exposed the active instance for Todoist task ", "calendar_active_instance_not_exposed"],
+    ["Calendar and Todoist mapping readback needs retry for task ", "provider_mapping_readback_needs_retry"],
+    ["Calendar-owned future recurrence edit needs retry for task ", "calendar_owned_future_recurrence_edit_needs_retry"],
+    ["Calendar master creation needs retry for Todoist task ", "calendar_master_creation_needs_retry"],
+    ["Calendar native write needs retry for Todoist task ", "calendar_native_write_needs_retry"],
+    ["Calendar creation needs retry for Todoist task ", "calendar_creation_needs_retry"],
+    ["Calendar update needs retry for Todoist task ", "calendar_update_needs_retry"],
+    ["Calendar mutation state recording needs retry for Todoist task ", "calendar_mutation_state_recording_needs_retry"],
+  ];
+  const causeReason = safeCauseMessages.get(cause.message)
+    || safeCausePrefixes.find(([prefix]) => typeof cause.message === "string" && cause.message.startsWith(prefix))?.[1]
+    || null;
+  return {
+    errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name)
+      ? error.name : null,
+    errorCode: typeof error.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.code)
+      ? error.code : null,
+    errorStatus: Number.isInteger(error.status) && error.status >= 400 && error.status < 600
+      ? error.status : Number.isInteger(error.providerStatus) && error.providerStatus >= 400 && error.providerStatus < 600
+        ? error.providerStatus : null,
+    failureStage: ["recurrence", "mapped", "unmapped", "calendar"].includes(error.stage)
+      ? error.stage : null,
+    providerReason: typeof error.providerReason === "string"
+      && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(error.providerReason) ? error.providerReason : null,
+    cleanupConflict: ["identity_conflict", "transaction_conflict"].includes(error.cleanupConflict)
+      ? error.cleanupConflict : null,
+    causeName: typeof cause.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(cause.name)
+      ? cause.name : null,
+    causeCode: typeof cause.code === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(cause.code)
+      ? cause.code : null,
+    causeStatus: Number.isInteger(cause.status) && cause.status >= 400 && cause.status < 600
+      ? cause.status : null,
+    causeReason,
+  };
+}
+
 /** Project diagnostic rows to stable categories without provider identifiers. */
 export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
   const safeReasons = new Set([
