@@ -894,17 +894,21 @@ async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
       throw new Error("Calendar did not retain the exact recurring master and RRULE after the guarded edit");
     }
     const requester = "production-e2e-mapped-recurring-edit";
-    try {
-      await reconcileAfterProviderEdit(profile, timeoutMs, requester);
-    } catch (error) {
+    const reconcileAndCaptureFailure = async passRequester => {
       try {
-        await logMappedRecurringEditFailureReadback({ profile, config, calendar, todoist, fixture,
-          expectedSeriesId, expectedRecurrence: original.event.recurrence, expectedDate: shiftedDate, requester });
-      } catch (diagnosticError) {
-        log("mapped_recurring_edit_failure_readback_failed", { profile, error: safeFailure(diagnosticError) });
+        await reconcileAfterProviderEdit(profile, timeoutMs, passRequester);
+      } catch (error) {
+        try {
+          await logMappedRecurringEditFailureReadback({ profile, config, calendar, todoist, fixture,
+            expectedSeriesId, expectedRecurrence: original.event.recurrence, expectedDate: shiftedDate,
+            requester: passRequester });
+        } catch (diagnosticError) {
+          log("mapped_recurring_edit_failure_readback_failed", { profile, error: safeFailure(diagnosticError) });
+        }
+        throw error;
       }
-      throw error;
-    }
+    };
+    await reconcileAndCaptureFailure(requester);
     const expected = await poll(`${profile} mapped recurring Calendar edit converges`, timeoutMs,
       async () => {
         const [liveTask, liveMaster, mapping, comments, linkedEvents] = await Promise.all([
@@ -932,7 +936,7 @@ async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
           && linkedEvents.filter(event => event.id === fixture.eventId).length === 1;
       });
     const baselineBeforeNoop = expected.mapping.syncBaseline?.updatedAt;
-    await reconcileAfterProviderEdit(profile, timeoutMs, `${requester}-second-pass`);
+    await reconcileAndCaptureFailure(`${requester}-second-pass`);
     const second = await poll(`${profile} mapped recurring edit second pass is stable`, timeoutMs,
       async () => ({ task: await todoist.getTask(fixture.taskId), master: await calendar.getEvent(fixture.eventId),
         mapping: await providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId) }),

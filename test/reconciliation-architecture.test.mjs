@@ -310,8 +310,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "mapped recurring edit acceptance must not create disposable fixtures outside the authorized Antonio profile");
   assert.match(productionE2e, /async function logMappedRecurringEditFailureReadback[\s\S]*?taskDueMatchesMaster:[\s\S]*?masterRecurrencePreserved:[\s\S]*?reconciliationStatus/,
     "mapped recurring guard failures must capture exact-pair due, recurrence, and reconciliation diagnostics");
-  assert.match(productionE2e, /catch \(error\) \{\s*try \{\s*await logMappedRecurringEditFailureReadback/,
-    "the targeted failure readback must run before the disposable fixture cleanup begins");
+  assert.match(productionE2e, /const reconcileAndCaptureFailure = async passRequester[\s\S]*?await reconcileAndCaptureFailure\(requester\)[\s\S]*?await reconcileAndCaptureFailure\(`\$\{requester\}-second-pass`\)/,
+    "both mapped edit reconciliation passes must capture sanitized failure evidence before fixture cleanup");
   assert.match(e2eWorkflow, /unlinked_recurring_discovery_only:[\s\S]*?type: boolean[\s\S]*?Run targeted unlinked weekly rediscovery diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --unlinked-recurring-discovery-only/,
     "weekly no-legacy rediscovery must be independently dispatchable with its disposable fixture cleanup");
   assert.match(e2eWorkflow, /current_occurrence_deletion_only:[\s\S]*?type: boolean[\s\S]*?Run targeted current occurrence deletion diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --current-occurrence-deletion-only/,
