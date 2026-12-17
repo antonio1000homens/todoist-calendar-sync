@@ -144,8 +144,14 @@ async function readWorkerEvents(state) {
           deliveryKind: ["calendar", "todoist", "reconcile", "slack"].includes(delivery.kind) ? delivery.kind : null,
           generationMatchesCurrent: typeof delivery.reconcile?.generation === "string"
             && typeof state?.generation === "string" ? delivery.reconcile.generation === state.generation : null,
-          deliveryIdMatchesCurrent: typeof delivery.id === "string"
-            && typeof state?.lastDeliveryId === "string" ? delivery.id === state.lastDeliveryId : null,
+          deliveryIdMatchesCurrent: typeof delivery.deliveryId === "string"
+            && typeof state?.lastDeliveryId === "string" ? delivery.deliveryId === state.lastDeliveryId : null,
+          currentHasLastStartedDeliveryId: typeof state?.lastStartedDeliveryId === "string",
+          currentLastStartedDeliveryMatches: typeof delivery.deliveryId === "string"
+            && typeof state?.lastStartedDeliveryId === "string"
+            ? delivery.deliveryId === state.lastStartedDeliveryId : null,
+          currentHasLastStartedAt: typeof state?.lastStartedAt === "string",
+          currentHasLastFailedAt: typeof state?.lastFailedAt === "string",
           currentStatePending: state?.pending === true,
           receiveCount: Number.isFinite(sqsDetails.receiveCount) ? sqsDetails.receiveCount : null,
           errorName: typeof error.name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,59}$/.test(error.name) ? error.name : null,
