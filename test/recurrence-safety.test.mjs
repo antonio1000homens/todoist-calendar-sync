@@ -1598,20 +1598,18 @@ test("new unsupported Calendar recurrence does not create a flattened one-off mi
 });
 
 test("Calendar reconciliation adopts the unique unlinked recurring Todoist candidate", async () => {
-  const current=instance("unlinked-current","2099-01-01","2099-01-02");
-  const history=[instance("history-2010-1","2010-01-01","2010-01-02"),
-    instance("history-2010-2","2010-01-02","2010-01-03"),
-    instance("history-2010-3","2010-01-03","2010-01-04")];
+  const current=instance("unlinked-current","2099-01-02","2099-01-03");
   const task={id:"existing-unlinked-task",project_id:profiles[PROFILE].todoistProjectId,
     content:current.summary,description:current.description,
-    due:{date:current.start.date,string:"every day",is_recurring:true}};
+    due:{date:current.start.date,string:"every week",is_recurring:true}};
   const state=new FakeState();
   const master={id:MASTER,iCalUID:SERIES,status:"confirmed",summary:task.content,description:task.description,
-    start:{date:"2010-01-01"},end:{date:"2010-01-02"},recurrence:["RRULE:FREQ=DAILY"],etag:"unlinked-master"};
-  const clients=fakeClients(state,[...history,current],new Map([[task.id,task]]),undefined,[master]);
+    start:{date:"2010-01-01"},end:{date:"2010-01-02"},recurrence:["RRULE:FREQ=WEEKLY"],etag:"unlinked-master",
+    extendedProperties:{shared:{todoistRecurrence:"every week"}}};
+  const clients=fakeClients(state,[current],new Map([[task.id,task]]),undefined,[master]);
   clients.calendar.listInstancesInWindow=async(_id,start,end)=>{
     const from=start.slice(0,10),to=end.slice(0,10);
-    return [...history,current].filter(item=>item.start.date>=from&&item.start.date<to).map(item=>structuredClone(item));
+    return [current].filter(item=>item.start.date>=from&&item.start.date<to).map(item=>structuredClone(item));
   };
   const sync=new Synchronizer(state,undefined,async()=>clients);
   const result=await sync.applyCalendarSeries({id:"unlinked-calendar-series",kind:"calendar",profile:PROFILE,
@@ -1622,8 +1620,11 @@ test("Calendar reconciliation adopts the unique unlinked recurring Todoist candi
   assert.equal(clients.todoistRecurringUpdates.length,0);
   assert.equal(clients.tasks.size,1,"candidate adoption must keep the existing Todoist task ID");
   assert.equal(clients.projectComments.length,1);
-  assert.equal(parseMappingComment(clients.projectComments[0])?.payload.taskId,task.id);
+  const recoveredMapping = parseMappingComment(clients.projectComments[0])?.payload;
+  assert.equal(recoveredMapping?.taskId,task.id);
+  assert.equal(recoveredMapping?.seriesId,task.id,"Todoist-native series identity must survive loss of both provider links");
   assert.equal(clients.events.get(MASTER).extendedProperties.shared.taskId,task.id);
+  assert.equal(clients.events.get(MASTER).extendedProperties.shared.syncSeriesId,task.id);
   assert.equal(state.audits.at(-1).action,"calendar_provider_pair_recovered_by_unique_match");
 });
 
