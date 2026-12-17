@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   calendarResourceAbsent,
+  findRecurringFixtureMasterForCleanup,
   calendarSchedule,
   calendarOwnedRecurrenceCorrelationMatches,
   sameProviderInstant,
@@ -184,6 +185,48 @@ test("Calendar cleanup treats cancelled resources as deleted", () => {
   assert.equal(calendarResourceAbsent(undefined), true);
   assert.equal(calendarResourceAbsent({ status: "cancelled" }), true);
   assert.equal(calendarResourceAbsent({ status: "confirmed" }), false);
+});
+
+test("recurring fixture cleanup recovers only the exact unique master in a bounded due window", async () => {
+  const due = "2026-12-16T14:00:00Z";
+  const calls = [];
+  const calendar = {
+    async listOccurrencesInWindow(start, end) {
+      calls.push([start, end]);
+      return [
+        { id: "instance-1", recurringEventId: "master-1", summary: "fixture", description: "token" },
+        { id: "instance-2", recurringEventId: "master-1", summary: "fixture", description: "token" },
+        { id: "unrelated", recurringEventId: "master-other", summary: "other", description: "token" },
+      ];
+    },
+    async getEvent(id) {
+      return { id, summary: "fixture", description: "token", recurrence: ["RRULE:FREQ=WEEKLY"] };
+    },
+  };
+  assert.equal(await findRecurringFixtureMasterForCleanup({ calendar, due, title: "fixture", description: "token" }), "master-1");
+  assert.deepEqual(calls, [["2026-12-13T14:00:00.000Z", "2026-12-20T14:00:00.000Z"]]);
+});
+
+test("recurring fixture cleanup fails closed on ambiguous masters or mismatched master identity", async () => {
+  const options = { due: "2026-12-16T14:00:00Z", title: "fixture", description: "token" };
+  await assert.rejects(() => findRecurringFixtureMasterForCleanup({
+    ...options,
+    calendar: {
+      async listOccurrencesInWindow() { return [
+        { recurringEventId: "master-1", summary: "fixture", description: "token" },
+        { recurringEventId: "master-2", summary: "fixture", description: "token" },
+      ]; },
+    },
+  }), /ambiguous masters/);
+  await assert.rejects(() => findRecurringFixtureMasterForCleanup({
+    ...options,
+    calendar: {
+      async listOccurrencesInWindow() { return [
+        { recurringEventId: "master-1", summary: "fixture", description: "token" },
+      ]; },
+      async getEvent() { return { id: "master-1", summary: "different", description: "token", recurrence: ["RRULE:FREQ=WEEKLY"] }; },
+    },
+  }), /did not match its exact identity/);
 });
 
 test("provider due values compare by instant across serialization formats", () => {

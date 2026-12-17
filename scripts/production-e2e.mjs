@@ -21,6 +21,7 @@ import {
   reconciliationCanBeRecovered,
   reconciliationFailureCode,
   sameProviderInstant,
+  findRecurringFixtureMasterForCleanup,
   unsupportedCalendarRecurrencePreserved,
 } from "./production-e2e-assertions.mjs";
 import { providerNotFound, safeDeleteCalendar, safeDeleteTodoist } from "./production-provider-cleanup.mjs";
@@ -607,14 +608,18 @@ async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag })
     throw new Error("Configured antonio acceptance project or calendar is not writable");
   }
   const token = `${runTag}-${profile}-${randomUUID().slice(0, 8)}`;
-  const fixture = { title: `[E2E ${token}] unlinked weekly rediscovery` };
+  const fixture = {
+    title: `[E2E ${token}] unlinked weekly rediscovery`,
+    description: `Disposable weekly rediscovery fixture ${token}.`,
+  };
   let failure;
   try {
     const task = await todoist.upsertTask({
-      content: fixture.title, description: `Disposable weekly rediscovery fixture ${token}.`,
+      content: fixture.title, description: fixture.description,
       project_id: config.todoistProjectId, due: { string: "every week", is_recurring: true },
     });
     fixture.taskId = task.id;
+    fixture.due = task.due?.datetime || task.due?.date;
     if (!fixture.taskId || !task.due?.is_recurring) throw new Error("Todoist did not create a native weekly fixture");
     const master = await poll(`${profile} unlinked weekly discovery Calendar master`, timeoutMs,
       () => calendar.findByTodoistTaskId(fixture.taskId), candidate => Boolean(candidate?.recurrence?.length));
@@ -630,9 +635,16 @@ async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag })
     failure = error;
     throw error;
   } finally {
+    let cleanupFailure;
     if (!fixture.eventId && fixture.taskId) {
-      try { fixture.eventId = (await calendar.findByTodoistTaskId(fixture.taskId))?.id; }
-      catch (cleanupError) { log("unlinked_weekly_discovery_event_lookup_failed", { profile, error: safeFailure(cleanupError) }); }
+      try {
+        fixture.eventId = (await calendar.findByTodoistTaskId(fixture.taskId))?.id
+          || await findRecurringFixtureMasterForCleanup({ calendar, due: fixture.due,
+            title: fixture.title, description: fixture.description });
+      } catch (error) {
+        cleanupFailure = error;
+        log("unlinked_weekly_discovery_event_lookup_failed", { profile, error: safeFailure(error) });
+      }
     }
     if (fixture.taskId) await safeDeleteTodoist(todoist, fixture.taskId);
     if (fixture.eventId) await safeDeleteCalendar(calendar, fixture.eventId);
@@ -640,13 +652,14 @@ async function runUnlinkedRecurringDiscoveryOnly(profile, { timeoutMs, runTag })
       const comment = await providerMappingComment(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
       if (comment?.id) await todoist.deleteComment(comment.id);
     }
-    if (fixture.taskId || fixture.eventId) {
+    if ((fixture.taskId || fixture.eventId) && !cleanupFailure) {
       await poll(`${profile} unlinked weekly discovery cleanup`, Math.min(timeoutMs, 30_000),
         () => fixtureStillPresent(calendar, todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
         present => !present);
       log("unlinked_weekly_discovery_cleanup_verified", { profile, taskRemoved: Boolean(fixture.taskId), eventRemoved: Boolean(fixture.eventId) });
     }
     if (failure) log("unlinked_weekly_discovery_finished_failed", { profile, error: safeFailure(failure) });
+    if (cleanupFailure) throw new Error("Recurring fixture cleanup could not safely identify its Calendar master", { cause: cleanupFailure });
   }
   return { profile, token, cleanup: true, status: "passed", scope: "unlinked_recurring_discovery_only" };
 }
