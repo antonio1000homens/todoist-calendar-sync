@@ -1138,8 +1138,8 @@ test("mapped recurring recovery preserves a task edit that contradicts the Calen
   master.extendedProperties = { shared: { taskId: "mapped-contradiction-task", syncTaskId: "mapped-contradiction-task" } };
   occurrence.extendedProperties = structuredClone(master.extendedProperties);
   const taskAtBaseline = { id: "mapped-contradiction-task", content: "Shared title", description: "",
-    project_id: profiles.home.todoistProjectId, due: { date: "2099-01-12" } };
-  const task = { ...taskAtBaseline, due: { date: "2099-01-14" } };
+    project_id: profiles.home.todoistProjectId, due: { date: "2099-01-12", string: "every year starting 12 Jan 2099", is_recurring: true } };
+  const task = { ...taskAtBaseline, due: { ...taskAtBaseline.due, date: "2099-01-14" } };
   const mapping = { profile: "home", projectId: profiles.home.todoistProjectId, calendarId: profiles.home.calendarId,
     taskId: task.id, eventId: master.id, masterEventId: master.id, seriesId: master.id,
     syncBaseline: providerSyncBaseline(taskAtBaseline, priorOccurrence, priorMaster), updatedAt: "2026-12-17T00:00:00.000Z" };
@@ -1155,7 +1155,7 @@ test("mapped recurring recovery preserves a task edit that contradicts the Calen
   assert.equal(result.conflicts, 1);
   assert.equal(result.providerMutations, 0);
   assert.equal(clients.tasks[0].due.date, task.due.date);
-  assert.equal(clients.tasks[0].due.is_recurring, undefined);
+  assert.equal(clients.tasks[0].due.is_recurring, true);
   assert.equal(clients.created, 0);
 });
 
