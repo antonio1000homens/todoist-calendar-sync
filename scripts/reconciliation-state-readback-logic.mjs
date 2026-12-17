@@ -42,3 +42,17 @@ export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
   });
   return { status: "readback_completed", count: records.length, records, hasMore };
 }
+
+export function isReconciliationFindingEvent(event) {
+  return new Set([
+    "calendar_snapshot_recurring_identity_conflict",
+    "calendar_snapshot_recurring_ambiguous",
+    "calendar_snapshot_unmapped_ambiguous",
+    "todoist_snapshot_reconcile_unmapped_ambiguous",
+    "todoist_snapshot_reconcile_unmapped_conflict",
+    "todoist_snapshot_reconcile_completed_owner_conflict",
+    "todoist_snapshot_reconcile_mapping_owner_conflict",
+    "todoist_snapshot_reconcile_calendar_duration_conflict",
+    "todoist_snapshot_reconcile_missing_task_conflict",
+  ]).has(event);
+}
