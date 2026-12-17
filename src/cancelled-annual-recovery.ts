@@ -157,10 +157,7 @@ export async function attemptCancelledAnnualRecovery(
     || recoverySourceFingerprint(current)!==recoverySourceFingerprint(task)
     || current.is_completed || current.is_deleted || current.completed_at) return deny("SOURCE_READBACK_CHANGED");
   const read=async (pk:string,sk="STATE") => (await db.send(new GetCommand({TableName:table,Key:key(pk,sk),ConsistentRead:true}))).Item as Record<string,unknown>|undefined;
-  const [baseline,reset]=await Promise.all([
-    read("BASELINE#"+profile+"#TASK#"+task.id,"RECONCILE"),
-    read("ANNUAL_RECOVERY#"+profile+"#"+task.id),
-  ]);
+  const reset=await read("ANNUAL_RECOVERY#"+profile+"#"+task.id);
   if (reset) return deny("MAPPING_INDEX_MISMATCH");
   const mappedControl=await read("SYNC_CONTROL#"+profile+":calendar:"+mapping.eventId);
   if (mappedControl?.activeRepair) return deny("REPAIR_CONTROL_MISMATCH");
@@ -200,9 +197,6 @@ export async function attemptCancelledAnnualRecovery(
     }),
     {ConditionCheck:{TableName:table,Key:key("SYNC_CONTROL#"+profile+":calendar:"+mapping.eventId),
       ConditionExpression:"attribute_not_exists(activeRepair)"}},
-    {Delete:{TableName:table,Key:key("BASELINE#"+profile+"#TASK#"+task.id,"RECONCILE"),
-      ConditionExpression:baseline ? "updatedAt = :at" : "attribute_not_exists(pk)",
-      ...(baseline?{ExpressionAttributeValues:{":at":baseline.updatedAt}}:{})}},
     ...oldCalendarIds.map(id=>({ConditionCheck:{TableName:table,Key:key("COMPLETED_EVENT#"+profile+"#"+id),
       ConditionExpression:"attribute_not_exists(pk)"}})),
     {Put:{TableName:table,Item:{...key("ANNUAL_RECOVERY#"+profile+"#"+task.id),

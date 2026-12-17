@@ -18,12 +18,14 @@ The following source paths still access historical
 | Source | Current use | Cutover requirement |
 | --- | --- | --- |
 | `src/repository.ts` | Verified deletion purge includes the baseline key; standalone, occurrence, orphan, and finite-series retirement read, condition, and/or delete baseline rows; missing-Calendar-comment retirement fences exact historical baseline contents. | Replace any decision input with the exact provider mapping and fresh provider reads. Preserve reservation CAS, completion proof, erasure barriers, cross-profile checks, and seven-day retention. Remove baseline-key transaction operands only after their safety role has a verified replacement. |
-| `src/cancelled-annual-recovery.ts` | Recovery reads the row and conditionally deletes it while replacing a cancelled annual mapping. | Keep the source-version and active-repair checks; remove the baseline read/delete only after confirming the provider mapping baseline fully covers its stale-state protection. |
+| `src/cancelled-annual-recovery.ts` | Recovery no longer reads or deletes this row. Eligibility is guarded by fresh Todoist and Calendar provider reads, exact mapping identity, source-version checks, a live write lease, and active-repair controls. | The legacy row is intentionally left untouched for the reviewed inventory/cutover; recovery no longer treats it as an operational dependency. |
 | `src/completed-history-cleanup.ts` | Maintenance cleanup refuses retirement if a baseline is invalid/newer than completion, then deletes the observed row. | This is a maintenance path, not ordinary reconciliation. Decide whether to retire the legacy row through the reviewed cutover or remove this obsolete guard; retain exact completion certificate and TTL protections. |
 | `src/review-store.ts` | Verified-deletion review cleanup checks for cross-profile baseline references and conditionally deletes matching-profile rows. | Reconcile this with the exact provider-identity inventory and existing cross-profile mapping checks before dropping the check/delete. |
 
 A source-wide search on 2026-12-17 found no production `Put` or `Update` for
-these baseline keys. This means the rows appear to be legacy state, but does
+these baseline keys. The cancelled annual recovery path has also stopped
+reading/deleting its row; the row remains for the reviewed inventory/cutover.
+This means the rows appear to be legacy state, but does
 not prove the production table contains no newer or unexpected rows. It also
 does not make the guards safe to remove: stale rows may still be consulted by
 the code above.
