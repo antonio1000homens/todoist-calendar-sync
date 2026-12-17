@@ -100,6 +100,13 @@ function safeFailure(error) {
   return reconciliationFailureCode(error) || "acceptance_operation_failed";
 }
 
+function safeProviderFailure(error) {
+  const status = Number(error?.status ?? error?.$metadata?.httpStatusCode);
+  if (Number.isInteger(status) && status >= 400 && status <= 599) return `provider_http_${status}`;
+  if (error?.name === "AbortError" || error?.name === "TimeoutError") return "provider_request_timeout";
+  return "provider_error_unknown";
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1624,8 +1631,21 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       movedDatesPreserved: true, recurrencePreserved: true,
     });
 
-    const recurringMaster = await calendar.getEvent(recurringEventId);
-    await calendar.upsertEvent({ ...recurringMaster, summary: calendarSeriesTitle }, recurringEventId);
+    let recurringMaster;
+    try {
+      recurringMaster = await calendar.getEvent(recurringEventId);
+    } catch (error) {
+      const failure = safeProviderFailure(error);
+      log("calendar_series_master_read_failed", { profile, failure });
+      throw new Error(`series_edit_calendar_master_read_failed:${failure}`);
+    }
+    try {
+      await calendar.upsertEvent({ ...recurringMaster, summary: calendarSeriesTitle }, recurringEventId);
+    } catch (error) {
+      const failure = safeProviderFailure(error);
+      log("calendar_series_metadata_write_failed", { profile, failure });
+      throw new Error(`series_edit_calendar_metadata_write_failed:${failure}`);
+    }
     let calendarSeriesPropagationState;
     let calendarSeriesEdit;
     try {
