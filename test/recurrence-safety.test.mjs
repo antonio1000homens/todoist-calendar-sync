@@ -1640,7 +1640,10 @@ test("Calendar delta worker rediscovers a weekly pair with no provider links or 
   };
   const master = {
     id: MASTER, iCalUID: SERIES, status: "confirmed", summary: task.content,
-    description: task.description, start: structuredClone(current.start), end: structuredClone(current.end),
+    // The series master keeps its original historical anchor while the task
+    // represents the exact current occurrence. Rediscovery must compare the
+    // active instance identity/effective start, not master.start to task.due.
+    description: task.description, start: { date: "2010-01-01" }, end: { date: "2010-01-02" },
     recurrence: ["RRULE:FREQ=WEEKLY"], etag: "incremental-unlinked-master",
   };
   const state = new FakeState();
