@@ -430,7 +430,7 @@ test("all-day selection uses Calendar local date at near-midnight UTC boundaries
 });
 
 for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
-  test(`Calendar recurrence reconcile fails closed on all-day ${failure} uncertainty`, async () => {
+  test(`Calendar recurrence reconcile skips on all-day ${failure} uncertainty`, async () => {
     const expired = instance("expired-day", "2026-11-03", "2026-11-04");
     const next = instance("next-day", "2026-11-10", "2026-11-11");
     const link = linkFor(expired);
@@ -450,9 +450,9 @@ for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
     assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
     assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
     assert.equal(state.mappingsByEvent.get(MASTER)?.taskId, link.taskId);
-    assert.ok(state.audits.some((entry) => entry.action === (failure === "calendarTimezone"
-      ? "calendar_recurrence_calendar_timezone_unverified" : "calendar_recurrence_todoist_timezone_mismatch")
-      || entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
+    assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+      && entry.detail.nonBlocking === true)
+      || state.audits.some((entry) => entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
   });
 }
 
@@ -483,9 +483,9 @@ for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
     assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
     assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
     assert.equal(state.mappingsByEvent.get(MASTER)?.taskId, link.taskId);
-    assert.ok(state.audits.some((entry) => entry.action === (failure === "calendarTimezone"
-      ? "calendar_recurrence_calendar_timezone_unverified" : "calendar_recurrence_todoist_timezone_mismatch")
-      || entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
+    assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+      && entry.detail.nonBlocking === true)
+      || state.audits.some((entry) => entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
   });
 }
 
@@ -663,7 +663,7 @@ test("incremental import resolves all-day Calendar resource timezone before crea
   assert.equal(state.mappingsByTask.get(clients.todoistUpserts[0].id).activeInstanceId, undefined);
 });
 
-test("incremental all-day recurrence import fails closed on Todoist timezone mismatch", async () => {
+test("incremental all-day recurrence import skips on Todoist timezone mismatch", async () => {
   const scheduled = [2, 9, 16, 23].map((day) => instance(
     `incremental-${day}`, `2099-09-${String(day).padStart(2, "0")}`, `2099-09-${String(day + 1).padStart(2, "0")}`,
   ));
@@ -681,7 +681,9 @@ test("incremental all-day recurrence import fails closed on Todoist timezone mis
   });
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(state.links.length, 0);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_timezone_mismatch"));
+  const diagnostic = state.audits.find((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic?.detail.reason, "calendar_todoist_timezone_mismatch");
+  assert.equal(diagnostic?.detail.nonBlocking, true);
 });
 
 test("incremental Google weekly WKST series creates exactly one native recurring Todoist task", async () => {

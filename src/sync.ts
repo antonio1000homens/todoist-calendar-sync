@@ -2091,22 +2091,27 @@ export class Synchronizer {
     let calendarTimeZone: string;
     try { calendarTimeZone = await resolveCalendarTimeZone(master, calendar.getTimeZone.bind(calendar)); }
     catch (error) {
-      await this.state.audit(profile, "calendar_recurrence_calendar_timezone_unverified", {
-        ...context, error: error instanceof Error ? error.message : String(error),
+      if (shouldRetryOrQuarantineProviderRead(error)) throw error;
+      await this.state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
+        ...context, reason: "calendar_timezone_unverified", outcome: "source_left_unchanged",
+        nonBlocking: true, todoistProjectionCreated: false,
       });
       return undefined;
     }
     let todoistTimeZone: string;
     try { todoistTimeZone = await todoist.getTimeZone(); }
     catch (error) {
-      await this.state.audit(profile, "calendar_recurrence_todoist_timezone_unverified", {
-        ...context, calendarTimeZone, error: error instanceof Error ? error.message : String(error),
+      if (shouldRetryOrQuarantineProviderRead(error)) throw error;
+      await this.state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
+        ...context, calendarTimeZone, reason: "todoist_timezone_unverified",
+        outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
       });
       return undefined;
     }
     if (todoistTimeZone !== calendarTimeZone) {
-      await this.state.audit(profile, "calendar_recurrence_todoist_timezone_mismatch", {
-        ...context, calendarTimeZone, todoistTimeZone,
+      await this.state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
+        ...context, calendarTimeZone, todoistTimeZone, reason: "calendar_todoist_timezone_mismatch",
+        outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
       });
       return undefined;
     }
@@ -2818,6 +2823,10 @@ export class Synchronizer {
           const timeZone = await this.verifiedCalendarRecurrenceTimeZone(profile, calendar, todoist, master, {
             seriesId: master.iCalUID || master.id, masterEventId: master.id,
           });
+          if (!timeZone) {
+            recordOutcome("unsupported", "legacy_timezone_unverified");
+            continue;
+          }
           const instances = occurrenceStart
             ? await listBoundedRecurrenceInstances(calendar, master.id, occurrenceStart) : [];
           const exactOccurrences = instances.filter(item => item.id === occurrence.id
@@ -4915,6 +4924,7 @@ export class Synchronizer {
     const zone = await this.verifiedCalendarRecurrenceTimeZone(profile, calendar, todoist, master, {
       seriesId, masterEventId: master.id, taskId: task.id,
     });
+    if (!zone) return "unsupported";
     const rule = zone && await verifiedCalendarOwnedRecurrence(master, instances, zone,
       calendar.listExplicitSeriesExceptions?.bind(calendar));
     if (!rule || !matchesCalendarOwnedRecurringRuleAtOccurrence(task, active, rule, zone!))
@@ -4997,7 +5007,7 @@ export class Synchronizer {
       calendarTimeZone = await this.verifiedCalendarRecurrenceTimeZone(delivery.profile, calendar, todoist, master, {
         seriesId, masterEventId: master.id,
       });
-      if (!calendarTimeZone) return "blocked";
+      if (!calendarTimeZone) return "unsupported";
     }
     const calendarRecurrence = (finiteWeekly || nativeRecurrence) && calendarTimeZone
       ? await verifiedCalendarOwnedRecurrence(master, instances, calendarTimeZone,
