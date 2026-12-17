@@ -57,7 +57,7 @@ async function readAuditDiagnostics(profileOnly = false) {
         for (let page = 0; page < 10; page += 1) {
           const result = await client.send(new FilterLogEventsCommand({
             logGroupName: group.name, startTime, ...(endTime === undefined ? {} : { endTime }),
-            filterPattern: profileOnly ? `{ $.profile = "${profile}" }`
+            filterPattern: profileOnly ? `{ $.profile = "${profile}" || $.delivery.profile = "${profile}" }`
               : `{ $.taskId = "${taskId}" || $.masterEventId = "${masterEventId}" }`,
             limit: 10000, nextToken,
           }));
