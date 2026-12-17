@@ -300,14 +300,22 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "Home-only acceptance must not enqueue Antonio or Work reconciliations");
   assert.match(productionReconciliation, /scope === "work" \? \["work"\]/,
     "Work-only acceptance must not enqueue Antonio or Home reconciliations");
-  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.mapped_recurring_edit_only != true && inputs\.reconciliation_only != true \}\}/,
+  assert.match(e2eWorkflow, /Run full provider journey\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.mapped_recurring_edit_only != true && inputs\.todoist_completion_local_only != true && inputs\.reconciliation_only != true \}\}/,
     "reconciliation-only acceptance must not create disposable provider fixtures");
-  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| \(inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.mapped_recurring_edit_only != true\)\) \}\}/,
+  assert.match(e2eWorkflow, /Verify two consecutive clean reconciliations for every profile\n\s+if: \$\{\{ inputs\.provider_readback_only != true && inputs\.adapter_probe_task_ids == '' && \(inputs\.reconciliation_only == true \|\| \(inputs\.correlation_recovery_only != true && inputs\.unlinked_recurring_discovery_only != true && inputs\.current_occurrence_deletion_only != true && inputs\.mapped_recurring_edit_only != true && inputs\.todoist_completion_local_only != true\)\) \}\}/,
     "the reconciliation-only path must run the existing all-profile two-pass acceptance");
   assert.match(e2eWorkflow, /mapped_recurring_edit_only:[\s\S]*?type: boolean[\s\S]*?Run targeted mapped recurring edit diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --mapped-recurring-edit-only/,
     "the mapped recurring guard must have an independently dispatchable live acceptance and targeted cleanup");
   assert.match(productionE2e, /async function runMappedRecurringEditOnly\(profile,[\s\S]*?if \(profile !== "antonio"\)[\s\S]*?Mapped recurring edit acceptance is restricted to the antonio profile/,
     "mapped recurring edit acceptance must not create disposable fixtures outside the authorized Antonio profile");
+  assert.match(e2eWorkflow, /todoist_completion_local_only:[\s\S]*?type: boolean[\s\S]*?Run targeted Todoist-local completion diagnostic[\s\S]*?node scripts\/production-e2e\.mjs --todoist-completion-local-only/,
+    "Todoist-local completion must have an independently dispatchable acceptance mode");
+  assert.match(productionE2e, /async function runTodoistCompletionLocalOnly\(profile,[\s\S]*?if \(profile !== "antonio"\)[\s\S]*?Todoist completion acceptance is restricted to the antonio profile/,
+    "completion acceptance must be restricted to the authorized Antonio profile");
+  assert.match(productionE2e, /async function runTodoistCompletionLocalOnly\([\s\S]*?completeAndVerifyLocal\(fixture\.due, 1\)[\s\S]*?completeAndVerifyLocal\(secondDue, 2\)[\s\S]*?todoist\.reopenTask\(fixture\.taskId\)[\s\S]*?ordinary_reconciliation_second_pass/,
+    "focused completion acceptance must verify two local advances, uncompletion and separate ordinary reconciliation passes");
+  assert.match(productionE2e, /async function runTodoistCompletionLocalOnly\([\s\S]*?calendarAndMappingUnchanged:[\s\S]*?todoist_completion_local_cleanup_verified/,
+    "completion acceptance must verify unchanged Calendar/mapping state and targeted cleanup");
   assert.match(productionE2e, /async function logMappedRecurringEditFailureReadback[\s\S]*?taskDueMatchesMaster:[\s\S]*?masterRecurrencePreserved:[\s\S]*?reconciliationStatus/,
     "mapped recurring guard failures must capture exact-pair due, recurrence, and reconciliation diagnostics");
   assert.match(productionE2e, /const reconcileAndCaptureFailure = async passRequester[\s\S]*?await reconcileAndCaptureFailure\(requester\)[\s\S]*?await reconcileAndCaptureFailure\(`\$\{requester\}-second-pass`\)/,
