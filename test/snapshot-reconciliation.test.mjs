@@ -832,13 +832,14 @@ test("completed recurring mappings without terminal-series proof are preserved",
 });
 
 async function runFiniteSeriesRetirementCase({ futureOccurrence = false, incompleteInventory = false,
-  ambiguousOwner = false, concurrentChange = false, recurrenceDiagnostics } = {}) {
+  ambiguousOwner = false, concurrentChange = false, recurrenceOwner, recurrenceDiagnostics } = {}) {
   const completedAt = new Date(Date.now() - 10 * 24 * 60 * 60_000).toISOString();
   const originalStart = new Date(Date.now() - 20 * 24 * 60 * 60_000).toISOString();
   const occurrenceId = `master-1_${originalStart.replace(/[-:]/g, "").replace(".000", "")}`;
   const m = { profile: "home", projectId: HOME, calendarId: profiles.home.calendarId,
     taskId: "terminal-task", eventId: occurrenceId, projectCommentId: "terminal-comment",
     mappingRevision: 7, seriesId: "finite-series-uid", masterEventId: "master-1",
+    ...(recurrenceOwner ? { recurrenceOwner } : {}),
     originalStart, updatedAt: new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString() };
   const completed = task({ id: m.taskId, is_completed: true, completed_at: completedAt,
     due: { date: originalStart.slice(0, 10), is_recurring: false } });
@@ -919,6 +920,20 @@ test("retires an expired completed task's finite Calendar correlation without de
   assert.equal(calendarEvents.get(occurrence.id).status, "confirmed");
   assert.equal(calendarEvents.get(master.id).extendedProperties.shared.taskId, undefined);
   assert.equal(calendarEvents.get(occurrence.id).extendedProperties.shared.taskId, undefined);
+});
+
+test("finite-series retirement uses exact provider evidence regardless of legacy recurrence owner label", async () => {
+  for (const recurrenceOwner of ["calendar", "todoist"]) {
+    const { result, comment, clients, calendarEvents, master, occurrence } =
+      await runFiniteSeriesRetirementCase({ recurrenceOwner });
+
+    assert.equal(result.counts.completed_retired, 1, `${recurrenceOwner}: ${JSON.stringify(result.counts)}`);
+    assert.equal(comment.is_deleted, true);
+    assert.deepEqual(clients.metrics.calendarDeletes, []);
+    assert.deepEqual(clients.metrics.todoistDeletes, []);
+    assert.equal(calendarEvents.get(master.id).status, "confirmed");
+    assert.equal(calendarEvents.get(occurrence.id).status, "confirmed");
+  }
 });
 
 test("keeps sanitized recurrence reason counters in acceptance reconciliation results", async () => {

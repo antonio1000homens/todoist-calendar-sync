@@ -1145,7 +1145,7 @@ export class SnapshotReconciler {
       || !mapping.updatedAt || !Number.isFinite(Date.parse(mapping.updatedAt)) || mapping.profile !== profile
       || mapping.projectId !== profiles[profile].todoistProjectId
       || mapping.calendarId && mapping.calendarId !== profiles[profile].calendarId
-      || mapping.recurrenceOwner === "todoist" || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion)
+      || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion)
       return mapping.eventId === mapping.masterEventId ? defer("mapping_scope_or_authority_unverified") : undefined;
     if (typeof clients.calendar.listEventInstances !== "function" || typeof clients.calendar.getTimeZone !== "function"
       || typeof clients.calendar.listLinkedEventsByTodoistTaskId !== "function"
@@ -1168,7 +1168,7 @@ export class SnapshotReconciler {
         && value.updatedAt === mapping.updatedAt
         && value.mappingRevision === mapping.mappingRevision
         && (!value.calendarId || value.calendarId === calendarId)
-        && value.recurrenceOwner !== "todoist" && !value.calendarNativeRecurring && !value.todoistPhaseBVersion;
+        && !value.calendarNativeRecurring && !value.todoistPhaseBVersion;
     };
     const identityIds = new Set([mapping.taskId, mapping.eventId, mapping.masterEventId, mapping.seriesId]);
     const readProjectEvidence = async () => {
