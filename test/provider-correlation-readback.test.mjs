@@ -26,6 +26,27 @@ test("profile-only audit readback includes sanitized recurring occurrence outcom
   assert.equal(JSON.stringify(result).includes("private-instance-id"), false);
 });
 
+test("profile-only audit readback shows DLQ disposition without message content or identities", () => {
+  const events = [{ timestamp: 4_000, message: JSON.stringify({
+    event: "delivery_failed_for_dlq", profile: "antonio",
+    delivery: { kind: "todoist", profile: "antonio", todoist: { eventName: "item:updated",
+      taskId: "private-task-id", content: "private task title" } },
+    sqs: { receiveCount: 3, messageId: "private-message-id" },
+    error: { name: "SafeProviderReplayError", status: 503, message: "private provider response" },
+    dlqPolicy: { disposition: "nonretryable_failure", action: "durable_handoff_acknowledge_source" },
+  }) }];
+
+  const result = summarizeAuditLogEvents(events, "antonio", "", "", true);
+
+  assert.deepEqual(result, [{ timestamp: "1970-01-01T00:00:04.000Z", event: "delivery_failed_for_dlq",
+    reason: null, checks: undefined,
+    deliveryKind: "todoist", todoistEvent: "item:updated", disposition: "nonretryable_failure",
+    dlqAction: "durable_handoff_acknowledge_source", receiveCount: 3, providerStatus: 503 }]);
+  const serialized = JSON.stringify(result);
+  for (const privateValue of ["private-task-id", "private-message-id", "private task title", "private provider response"])
+    assert.equal(serialized.includes(privateValue), false);
+});
+
 test("provider readback recognizes a legacy occurrence comment only when the master links are exact", () => {
   const task = { id: "task-1234", project_id: "project-1234", content: "private task title",
     due: { date: "2027-10-28", string: "every year", is_recurring: true } };

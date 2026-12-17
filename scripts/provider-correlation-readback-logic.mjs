@@ -185,6 +185,10 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
     "todoist_recurring_occurrence_reschedule_unsupported",
     "todoist_recurring_occurrence_reschedule_suppressed",
     "todoist_recurring_occurrence_rescheduled",
+    "delivery_started",
+    "delivery_completed",
+    "delivery_transient_retry_scheduled",
+    "delivery_failed_for_dlq",
   ]);
   const selected = [];
   for (const event of events) {
@@ -192,7 +196,7 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
     try { record = JSON.parse(event.message || ""); } catch { continue; }
     if (!allowed.has(record.event) || record.profile !== profile
       || !profileOnly && record.taskId !== taskId && record.masterEventId !== masterEventId) continue;
-    selected.push({
+    const summary = {
       timestamp: Number.isFinite(event.timestamp) ? new Date(event.timestamp).toISOString() : null,
       event: record.event,
       ...(!profileOnly ? {
@@ -205,7 +209,25 @@ export function summarizeAuditLogEvents(events, profile, taskId, masterEventId, 
           "validCompletionAge", "projectMatches", "mappingProfileMatches", "calendarConfirmed",
           "calendarIdentityMatches", "calendarIdentityCompatible", "retainedEvidencePresent"].includes(name)
           && typeof value === "boolean")) : undefined,
-    });
+    };
+    if (profileOnly && ["delivery_started", "delivery_completed", "delivery_transient_retry_scheduled", "delivery_failed_for_dlq"]
+      .includes(record.event)) {
+      const delivery = record.delivery && typeof record.delivery === "object" ? record.delivery : {};
+      const eventName = delivery.todoist?.eventName;
+      Object.assign(summary, {
+        deliveryKind: ["calendar", "todoist", "reconcile"].includes(delivery.kind) ? delivery.kind : null,
+        todoistEvent: typeof eventName === "string" && /^[a-z:_-]{1,80}$/.test(eventName) ? eventName : null,
+        disposition: typeof record.dlqPolicy?.disposition === "string"
+          && /^[a-z_]{1,80}$/.test(record.dlqPolicy.disposition) ? record.dlqPolicy.disposition : null,
+        dlqAction: ["durable_handoff_acknowledge_source", "native_sqs_redrive", "retain_source_until_handoff_or_redrive"]
+          .includes(record.dlqPolicy?.action) ? record.dlqPolicy.action : null,
+        receiveCount: Number.isInteger(record.receiveCount) ? record.receiveCount
+          : Number.isInteger(record.sqs?.receiveCount) ? record.sqs.receiveCount : null,
+        providerStatus: Number.isInteger(record.error?.status) && record.error.status >= 400 && record.error.status <= 599
+          ? record.error.status : null,
+      });
+    }
+    selected.push(summary);
   }
   return selected.sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "")).slice(-30);
 }
