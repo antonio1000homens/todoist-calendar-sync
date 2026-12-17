@@ -1133,6 +1133,18 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
         throw new Error(`Todoist ${label} changed Calendar schedule or provider correlation`);
       }
     };
+    const assertNoDuplicateFixture = async label => {
+      const [tasks, linkedEvents] = await Promise.all([
+        todoist.listTasks(config.todoistProjectId),
+        calendar.listLinkedEventsByTodoistTaskId(fixture.taskId),
+      ]);
+      const matchingTasks = tasks.filter(task => task.project_id === config.todoistProjectId
+        && task.content === fixture.title);
+      if (matchingTasks.length !== 1 || matchingTasks[0].id !== fixture.taskId
+        || linkedEvents.length !== 1 || linkedEvents[0].id !== fixture.eventId) {
+        throw new Error(`Todoist ${label} created a duplicate task or Calendar series`);
+      }
+    };
     const completeAndVerifyLocal = async (due, ordinal) => {
       fixtureStage = `completion_${ordinal}`;
       acceptanceCheckpoint(profile, `todoist_native_completion_${ordinal}_command`);
@@ -1167,6 +1179,7 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
         && (liveTask.due?.datetime || liveTask.due?.date) === reopenedDue
         && liveTask.due?.string === fixture.recurrenceText);
     await assertCorrelationUnchanged("uncompletion");
+    await assertNoDuplicateFixture("completion and uncompletion");
     log("todoist_native_uncompletion_local_verified", {
       profile, taskIdPreserved: reopened.id === fixture.taskId,
       recurringDuePreserved: true, calendarAndMappingUnchanged: true,
@@ -1190,10 +1203,12 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
     const firstReconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, requester);
     assertNoopReconciliation(firstReconciliation, 1);
     await assertCorrelationUnchanged("ordinary reconciliation after completion");
+    await assertNoDuplicateFixture("ordinary reconciliation after completion");
     fixtureStage = "ordinary_reconciliation_second_pass";
     const secondReconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, `${requester}-second-pass`);
     assertNoopReconciliation(secondReconciliation, 2);
     await assertCorrelationUnchanged("second ordinary reconciliation after completion");
+    await assertNoDuplicateFixture("second ordinary reconciliation after completion");
     log("todoist_completion_ordinary_reconciliation_noop_verified", {
       profile, passes: 2, taskIdPreserved: true, calendarAndMappingUnchanged: true,
     });

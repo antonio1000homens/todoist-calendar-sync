@@ -318,6 +318,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "completion acceptance must verify unchanged Calendar/mapping state and targeted cleanup");
   assert.match(productionE2e, /assertNoopReconciliation = \(result, pass\)[\s\S]*?result\.unresolved !== 0[\s\S]*?counts\.provider_mutations\) \|\| counts\.provider_mutations !== 0/,
     "completion acceptance must require clean ordinary reconciliation passes with zero provider mutations");
+  assert.match(productionE2e, /assertNoDuplicateFixture = async label[\s\S]*?todoist\.listTasks\(config\.todoistProjectId\)[\s\S]*?calendar\.listLinkedEventsByTodoistTaskId\(fixture\.taskId\)[\s\S]*?matchingTasks\.length !== 1[\s\S]*?linkedEvents\.length !== 1/,
+    "completion acceptance must use fresh exact project and Calendar inventories to reject duplicate fixtures");
   assert.match(productionE2e, /async function logMappedRecurringEditFailureReadback[\s\S]*?taskDueMatchesMaster:[\s\S]*?masterRecurrencePreserved:[\s\S]*?reconciliationStatus/,
     "mapped recurring guard failures must capture exact-pair due, recurrence, and reconciliation diagnostics");
   assert.match(productionE2e, /const reconcileAndCaptureFailure = async passRequester[\s\S]*?await reconcileAndCaptureFailure\(requester\)[\s\S]*?await reconcileAndCaptureFailure\(`\$\{requester\}-second-pass`\)/,
