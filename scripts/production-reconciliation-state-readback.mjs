@@ -143,6 +143,8 @@ async function readWorkerEvents(state) {
             taskId: record.taskId,
             eventId: record.eventId,
             seriesId: record.seriesId,
+            candidateTaskIds: record.candidateTaskIds,
+            candidateEventIds: record.candidateEventIds,
             recurrenceOwner: record.recurrenceOwner,
             detail: { mismatchCategories: record.mismatchCategories },
           }]).records;

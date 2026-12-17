@@ -54,6 +54,8 @@ export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
     const reason = typeof item.reason === "string"
       && (item.reason === action || safeReasons.has(item.reason)) ? item.reason : "unknown";
     const detail = item.detail && typeof item.detail === "object" ? item.detail : {};
+    const candidateTaskIds = Array.isArray(item.candidateTaskIds) ? item.candidateTaskIds : [];
+    const candidateEventIds = Array.isArray(item.candidateEventIds) ? item.candidateEventIds : [];
     const mismatchCategories = Array.isArray(detail.mismatchCategories)
       ? [...new Set(detail.mismatchCategories.filter(value => typeof value === "string"
         && safeMismatchCategories.has(value)))].slice(0, 20)
@@ -68,6 +70,8 @@ export function sanitizeReconciliationDiagnostics(items, hasMore = false) {
       hasTaskId: typeof item.taskId === "string",
       hasEventId: typeof item.eventId === "string",
       hasSeriesId: typeof item.seriesId === "string",
+      candidateTaskCount: Math.min(candidateTaskIds.length, 100),
+      candidateEventCount: Math.min(candidateEventIds.length, 100),
       mismatchCategories,
     };
   });
