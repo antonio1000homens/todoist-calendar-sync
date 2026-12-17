@@ -3592,4 +3592,14 @@ test("Calendar-owned recurrence edit with mismatched provider zones is nonblocki
   assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"), false);
   assert.equal(clients.calendarUpserts.length, 0);
   assert.equal(clients.todoistUpserts.length, 0);
+
+  const incompleteDelivery = { ...delivery, id: "timezone-mismatch-edit-without-intent",
+    body: JSON.stringify({ event_name: "item:updated", event_data: task, event_data_extra: {} }) };
+  await sync.applyCalendarOwnedFutureRecurrenceEdit(
+    incompleteDelivery, task, oldTask, mapping, master, clients.calendar, clients.todoist);
+  assert.equal(state.audits.some(entry => entry.action === "todoist_recurrence_unsupported_rule"
+    && entry.detail.reason === "explicit_edit_evidence_incomplete"), true);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"), false);
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
 });

@@ -5706,9 +5706,10 @@ export class Synchronizer {
   ): Promise<boolean> {
     const profile = delivery.profile;
     const decline = async (reason: string): Promise<true> => {
-      await this.state.audit(profile, "calendar_owned_todoist_recurrence_requires_review", {
-        taskId: task.id, masterEventId: master.id, taskUpdatedAt: task.updated_at,
-        calendarEtag: master.etag, reason,
+      await this.state.audit(profile, "todoist_recurrence_unsupported_rule", {
+        taskId: task.id, eventId: mapping.activeInstanceId || mapping.eventId,
+        masterEventId: master.id, reason, nonBlocking: true,
+        existingMirrorPreserved: true, outcome: "source_left_unchanged",
       });
       return true;
     };
