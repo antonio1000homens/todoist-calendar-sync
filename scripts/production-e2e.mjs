@@ -908,6 +908,15 @@ async function runMappedRecurringEditOnly(profile, { timeoutMs, runTag }) {
     const expectedSeriesId = original.mapping.seriesId;
     if (!original.event.etag || original.event.status !== "confirmed"
       || !sameProviderInstant(fixture.due, original.mapping.syncedDue)) {
+      log("mapped_recurring_edit_fixture_precondition_failed", {
+        profile,
+        masterHasEtag: Boolean(original.event.etag),
+        masterConfirmed: original.event.status === "confirmed",
+        sourceDuePresent: Boolean(fixture.due),
+        mappingDuePresent: Boolean(original.mapping.syncedDue),
+        sourceDueMatchesMappingDue: sameProviderInstant(fixture.due, original.mapping.syncedDue),
+        syncBaselinePresent: Boolean(original.mapping.syncBaseline),
+      });
       throw new Error("Mapped recurring fixture lacks exact baseline, ETag, or due readback");
     }
     const changed = await calendar.upsertEventIfUnchanged({
