@@ -149,8 +149,11 @@ test("unsupported Calendar recurrence exception inventory never creates a flatte
   assert.equal(summary.conflicts, 0, "unsupported recurrence is diagnostic, not an actionable conflict");
   assert.equal(clients.created, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some(({ action, detail }) => action === "calendar_recurrence_todoist_rule_unsupported"
-    && detail.reason === "native_rule_or_complete_exception_inventory_not_representable"));
+  const diagnostic = state.audits.find(({ action, detail }) => action === "calendar_recurrence_todoist_rule_unsupported"
+    && detail.reason === "native_rule_or_complete_exception_inventory_not_representable");
+  assert.equal(diagnostic?.detail.nonBlocking, true);
+  assert.equal(diagnostic?.detail.outcome, "source_left_unchanged");
+  assert.equal(diagnostic?.detail.todoistProjectionCreated, false);
 });
 
 test("unverifiable native recurrence is nonblocking when bounded instance inventory is unavailable", async () => {

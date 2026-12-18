@@ -754,8 +754,11 @@ export async function reconcileUnmappedCalendar(
       : undefined;
     if (!recurrence) {
       await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
-        seriesId, masterEventId: master.id, reason: boundedFiniteWeekly
+        seriesId, masterEventId: master.id,
+        existingMirrorPreserved: Boolean(existingLink),
+        reason: boundedFiniteWeekly
           ? "finite_weekly_rule_or_instance_inventory_not_representable" : nativeRecurrence ? "native_rule_or_complete_exception_inventory_not_representable" : "rrule_outside_supported_native_subset",
+        outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
       });
       // A Calendar series without a proven equivalent Todoist rule must remain
       // untouched. Creating a standalone task here would flatten the series.
