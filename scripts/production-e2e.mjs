@@ -2466,6 +2466,9 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
             ? calendarRuleMatches(readback, spec.rule) && projected.due?.is_recurring
             : spec.cadence === "finite_annual_month_list"
               ? calendarRuleMatches(readback, spec.rule) && projected.due?.is_recurring
+                && calendarRuleMatches(readback, todoistRecurrenceToRrule(projected, {
+                  start: projected.due?.date || projected.due?.datetime || "", timeZone: calendarTimeZone,
+                }) || "")
                 && projected.due.string === `every 14 Jan, 14 Apr starting 14 Jan ${spec.start.slice(0, 4)} and ending 14 Apr ${Number(spec.start.slice(0, 4)) + 1}`
             : recurrenceMatrixMatchesCalendarTask(readback,
               { ...projected, id: fixture.taskId }, spec.rule, calendarTimeZone)),

@@ -52,3 +52,16 @@ test("finite daily, monthly, and yearly Todoist rules keep their inclusive Calen
       "dropping the finite boundary must not compare equal");
   }
 });
+
+test("finite annual month-list COUNT matches the Todoist inclusive end only for the same full schedule", () => {
+  const start = "2027-01-14";
+  const finiteTask = { due: { date: start, is_recurring: true,
+    string: "every 14 Jan, 14 Apr starting 14 Jan 2027 and ending 14 Apr 2028" } };
+  const finiteMaster = { start: { date: start },
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;COUNT=4"] };
+  const translated = todoistRecurrenceToRrule(finiteTask, { start });
+  assert.equal(translated, "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;UNTIL=20280414");
+  assert.equal(calendarRuleMatches(finiteMaster, translated), true);
+  assert.equal(calendarRuleMatches({ ...finiteMaster,
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;COUNT=3"] }, translated), false);
+});
