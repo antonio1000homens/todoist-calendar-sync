@@ -62,6 +62,18 @@ test("v1 project mapping comment round-trips recurrence metadata", () => {
   assert.equal(parsed.payload.mappingRevision, 3);
 });
 
+test("legacy owner labels cannot invalidate an exact provider-native project mapping", () => {
+  const payload = JSON.parse(serializeMappingComment(mapping(), "project-home").split("\n")[1]);
+  payload.recurrenceOwner = "legacy-adapter-v3";
+  const parsed = parseMappingComment({ id: "legacy-owner", content: `${MAPPING_COMMENT_MARKER}\n${JSON.stringify(payload)}` });
+  assert.ok(parsed && !("error" in parsed));
+  const recovered = mappingFromProjectMappingComment(parsed);
+  assert.equal(recovered.taskId, "task-1");
+  assert.equal(recovered.seriesId, "series-1");
+  assert.equal(recovered.masterEventId, "master-1");
+  assert.equal(recovered.recurrenceOwner, undefined, "the owner label is ignored rather than rehydrated");
+});
+
 test("legacy active-occurrence fields are parsed for compatibility but never rehydrated as current mapping state", () => {
   const payload = JSON.parse(serializeMappingComment(mapping(), "project-home").split("\n")[1]);
   Object.assign(payload, {
