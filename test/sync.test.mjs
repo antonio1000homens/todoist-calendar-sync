@@ -193,7 +193,7 @@ function candidateSyncFixture(task, event, initialComments = []) {
       return structuredClone(value);
     },
   };
-  return { sync: new Synchronizer(state, undefined, async () => ({ calendar, todoist })), audits, comments, events, effects, calendar };
+  return { sync: new Synchronizer(state, undefined, async () => ({ calendar, todoist })), audits, comments, events, effects, calendar, todoist };
 }
 
 test("an unsupported new Todoist recurrence does not create a one-off Calendar projection", async () => {
@@ -217,6 +217,48 @@ test("an unsupported new Todoist recurrence does not create a one-off Calendar p
   assert.equal(fixture.comments.length, 0);
   assert.ok(fixture.audits.some(entry => entry.action === "todoist_recurrence_unsupported_rule"
     && entry.detail.outcome === "source_left_unchanged" && entry.detail.nonBlocking === true));
+});
+
+test("ordinary one-off creation retries a failed mapping comment against the same Calendar event", async () => {
+  const task = { id: "one-off-create-retry", project_id: profiles.home.todoistProjectId,
+    content: "Renew passport", description: "Gather documents", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-11" } };
+  const unrelated = { id: "unrelated-retry-event", status: "confirmed", summary: "Other item",
+    start: { date: "2099-01-11" }, end: { date: "2099-01-12" } };
+  const fixture = candidateSyncFixture(task, unrelated);
+  let calendarCreates = 0;
+  let failNextCommentWrite = true;
+  fixture.calendar.upsertEvent = async (event, existingId) => {
+    calendarCreates += 1;
+    assert.equal(existingId, undefined);
+    const stored = { ...structuredClone(event), id: event.id, status: "confirmed", etag: "event-v1" };
+    fixture.events.set(stored.id, stored);
+    return structuredClone(stored);
+  };
+  // Inject the failure at the provider boundary after the Calendar POST has
+  // committed; the next delivery must finish the exact same pair.
+  const upsertProjectComment = fixture.todoist.upsertProjectComment;
+  fixture.todoist.upsertProjectComment = async (...args) => {
+    if (failNextCommentWrite) {
+      failNextCommentWrite = false;
+      throw new Error("simulated mapping comment write failure");
+    }
+    return upsertProjectComment(...args);
+  };
+  const delivery = { id: "ordinary-one-off-create", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:added", event_data: task }) };
+
+  await assert.rejects(fixture.sync.process(delivery), { name: "SafeProviderReplayError" });
+  assert.equal(calendarCreates, 1);
+  assert.equal(fixture.comments.length, 0);
+  await fixture.sync.process(delivery);
+
+  assert.equal(calendarCreates, 1, "retry reuses the deterministic Calendar event");
+  assert.equal(fixture.comments.length, 1);
+  const mapping = JSON.parse(fixture.comments[0].content.split("\n")[1]);
+  assert.equal(mapping.taskId, task.id);
+  assert.equal(mapping.eventId, [...fixture.events.keys()].find(id => id !== unrelated.id));
 });
 
 test("Todoist incremental sync recovers an untagged exact Calendar counterpart", async () => {
