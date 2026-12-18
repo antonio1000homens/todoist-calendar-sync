@@ -2682,6 +2682,14 @@ export class Synchronizer {
       id: event.id, title: event.summary || fallbackTitle, recurrence: event.recurrence?.join("; "), url: calendarDiagnosticUrl(event) });
     const taskDetail = (task: TodoistTask) => ({ provider: "todoist" as const, id: task.id, title: task.content,
       recurrence: task.due?.string, url: task.url || `https://app.todoist.com/app/task/${encodeURIComponent(task.id)}` });
+    const recurrenceDetailReason = (value: string): string => ({
+      unsupported_todoist_rule: "Todoist recurrence rule is outside the supported synchronized subset",
+      legacy_one_off_rule_unsupported: "Calendar recurrence rule is outside the supported synchronized subset",
+      legacy_timezone_unverified: "Calendar recurrence timezone could not be verified",
+      completed_task: "Completed Todoist task; excluded from Calendar recovery",
+      unsupported_rule: "Recurrence rule is outside the supported synchronized subset",
+      finite_boundary: "Finite recurrence boundary could not be represented safely",
+    } as Record<string, string>)[value] || value.replace(/_/g, " ").replace(/^./, char => char.toUpperCase());
     const recordOutcome = (outcome: RecurrenceReconciliationOutcome, reason?: string,
       detail?: { provider: "todoist" | "calendar"; id: string; title?: string; recurrence?: string; url?: string }): void => {
       outcomes.total += 1;
@@ -2694,7 +2702,7 @@ export class Synchronizer {
             ...(detail.title ? { title: detail.title.slice(0, 180) } : {}),
             ...(detail.recurrence ? { recurrence: detail.recurrence.slice(0, 200) } : {}),
             ...(detail.url && detail.url.length <= 500 ? { url: detail.url } : {}),
-            reason: (reason || (pendingDiagnosticOutcome === outcome ? pendingDiagnosticReasons.join(", ") : "recurrence was excluded during reconciliation")).slice(0, 160) });
+            reason: recurrenceDetailReason(reason || (pendingDiagnosticOutcome === outcome ? pendingDiagnosticReasons.join(", ") : "recurrence was excluded during reconciliation")).slice(0, 160) });
         }
       }
       if (reason && (outcome === "unsupported" || outcome === "stale" || outcome === "unverified"))
