@@ -5333,16 +5333,20 @@ export class Synchronizer {
     // provider correlation, leave both schedules untouched, and report the
     // unsupported rule as nonblocking. Candidate text/date matching is never
     // used on this path.
+    const activeShared = active.extendedProperties?.shared || {};
     const exactUnsupportedLinkedPair = !calendarRecurrence && !existing && task?.due?.is_recurring
       && task.project_id === profiles[delivery.profile].todoistProjectId
       && !task.is_deleted && !task.is_completed && !task.completed_at
-      && (shared.taskId === task.id || shared.syncTaskId === task.id) && sharedTaskIds.includes(task.id)
+      && (shared.taskId === task.id || shared.syncTaskId === task.id
+        || activeShared.taskId === task.id || activeShared.syncTaskId === task.id)
+      && sharedTaskIds.includes(task.id)
       && !conflictingIds.length && active.status === "confirmed";
     if (exactUnsupportedLinkedPair && task) {
-      const knownSeriesId = shared.syncSeriesId;
+      const knownSeriesId = shared.syncSeriesId || activeShared.syncSeriesId;
       const seriesIdForRepair = knownSeriesId === task.id || knownSeriesId === (master.iCalUID || master.id)
         ? knownSeriesId
-        : shared.todoistPhaseBVersion === "1" ? task.id : master.iCalUID || master.id;
+        : shared.todoistPhaseBVersion === "1" || activeShared.todoistPhaseBVersion === "1"
+          ? task.id : master.iCalUID || master.id;
       const repairedMapping: Mapping = {
         profile: delivery.profile,
         calendarId: profiles[delivery.profile].calendarId,

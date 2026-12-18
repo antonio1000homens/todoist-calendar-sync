@@ -1709,18 +1709,25 @@ test("new unsupported Calendar recurrence does not create a flattened one-off mi
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"), true);
 });
 
-for (const linkedProperties of [{ taskId: true, syncTaskId: true }, { syncTaskId: true }]) {
-test(`an exact Calendar ${linkedProperties.taskId ? "taskId and syncTaskId" : "legacy syncTaskId"} link restores a missing mapping for an unsupported recurrence without a blocking conflict`, async () => {
+for (const link of [
+  { label: "taskId and syncTaskId on the master", master: { taskId: true, syncTaskId: true } },
+  { label: "legacy syncTaskId on the master", master: { syncTaskId: true } },
+  { label: "taskId on the confirmed occurrence", active: { taskId: true, syncSeriesId: true } },
+]) {
+test(`an exact Calendar ${link.label} repairs a missing mapping for unsupported recurrence without a blocking conflict`, async () => {
   const taskId = "exact-unsupported-linked-task";
   const current = instance("exact-unsupported-current", "2099-01-01", "2099-01-02");
+  current.extendedProperties = { shared: { ...(link.active?.taskId ? { taskId } : {}),
+    ...(link.active?.syncTaskId ? { syncTaskId: taskId } : {}),
+    ...(link.active?.syncSeriesId ? { syncSeriesId: taskId } : {}) } };
   const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId,
     content: current.summary, description: current.description, updated_at: "2098-12-01T12:00:00Z",
     due: { date: current.start.date, string: "every! 3 days", is_recurring: true } };
   const state = new FakeState();
   const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "unsupported-linked-master",
     summary: task.content, description: task.description, start: { date: "2098-12-31" }, end: { date: "2099-01-01" },
-    recurrence: ["RRULE:FREQ=HOURLY"], extendedProperties: { shared: { ...(linkedProperties.taskId ? { taskId } : {}),
-      ...(linkedProperties.syncTaskId ? { syncTaskId: taskId } : {}),
+    recurrence: ["RRULE:FREQ=HOURLY"], extendedProperties: { shared: { ...(link.master?.taskId ? { taskId } : {}),
+      ...(link.master?.syncTaskId ? { syncTaskId: taskId } : {}),
       syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
       syncEventId: MASTER, syncMasterEventId: MASTER, syncSeriesId: taskId } } };
   const clients = fakeClients(state, [current], new Map([[taskId, task]]), undefined, [master]);
@@ -1734,11 +1741,11 @@ test(`an exact Calendar ${linkedProperties.taskId ? "taskId and syncTaskId" : "l
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(clients.todoistDeletes.length, 0);
   assert.equal(clients.todoistRecurringUpdates.length, 0);
-  assert.equal(clients.projectComments.length, 1, "the exact task link on the master repairs the missing project link");
+  assert.equal(clients.projectComments.length, 1, "the exact task link on the Calendar series repairs the missing project link");
   const mapping = parseMappingComment(clients.projectComments[0])?.payload;
   assert.equal(mapping?.taskId, taskId);
   assert.equal(mapping?.masterEventId, master.id);
-  assert.equal(mapping?.seriesId, taskId, "the existing exact series identity is preserved");
+  assert.equal(mapping?.seriesId, taskId, "the exact provider series identity is preserved");
   assert.deepEqual({ start: clients.events.get(MASTER).start, end: clients.events.get(MASTER).end,
     recurrence: clients.events.get(MASTER).recurrence }, beforeSchedule);
   assert.equal(clients.events.get(MASTER).extendedProperties.shared.taskId
