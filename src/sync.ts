@@ -7514,23 +7514,18 @@ export class Synchronizer {
         taskDateTime(task) || task.due?.date || mapping?.activeEffectiveStart);
       active = selectTodoistCurrentInstance(instances, task);
       if (!active) {
-        let rollback = "not_attempted";
-        try {
-          if (existingEvent?.id === verifiedStored.id && verifiedStored.etag) {
-            await calendar.upsertEventIfUnchanged(existingEvent, verifiedStored.id, verifiedStored.etag);
-            rollback = "previous_event_restored";
-          } else if (!existingEvent && verifiedStored.etag) {
-            await calendar.deleteEventIfUnchanged(verifiedStored.id, verifiedStored.etag);
-            rollback = "created_event_deleted";
-          }
-          if (rollback !== "not_attempted") await this.state.recordMutation(delivery.profile);
-        } catch {
-          rollback = "failed";
-        }
         await this.state.audit(delivery.profile, "todoist_recurrence_calendar_instance_unresolved", {
-          taskId: task.id, eventId: verifiedStored.id, rollback,
+          taskId: task.id, eventId: verifiedStored.id,
+          reason: "active_instance_not_visible_after_verified_master",
+          outcome: "retryable", masterPreserved: true,
         });
-        throw new Error(`Calendar recurring projection has no matching active instance for task ${task.id}`);
+        // A confirmed master with the requested RRULE is already a valid
+        // provider write. Instance listings can lag that write, so keep the
+        // master and let the bounded delivery retry finish its mapping once
+        // Calendar exposes the current occurrence.
+        throw new SafeProviderReplayError(
+          `Calendar has not exposed a matching active instance for Todoist task ${task.id}`,
+        );
       }
     }
     if (todoistSeriesRuleEdit) {

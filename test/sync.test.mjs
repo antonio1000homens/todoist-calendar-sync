@@ -1201,14 +1201,14 @@ test("a stale due-bearing Todoist webhook uses current task state and cannot rec
   assert.ok(audits.includes("todoist_calendar_skipped_undated"));
 });
 
-test("pending cancelled annual reset creates a NEW yearly master without reusing deleted Calendar aliases",async()=>{
+test("pending cancelled annual reset preserves a verified master while its instance listing catches up",async()=>{
   const task={
     id:"task-annual-after-reset",content:"Annual celebration",description:"",
     project_id:profiles.home.todoistProjectId,is_completed:false,is_deleted:false,
     updated_at:"2026-11-07T16:00:00Z",
     due:{date:"2027-08-16",is_recurring:true,string:"every year"},
   };
-  let lease=false, mapping, link, completion=0, created=0;
+  let lease=false, mapping, link, completion=0, created=0, instanceReads=0, deletes=0;
   let receipt={profile:"home",taskId:task.id,oldEventId:"old-cancelled",
     operationId:"failed-repair",sourceUpdatedAt:task.updated_at,sourceDueDate:task.due.date,status:"pending"};
   const logs=[];
@@ -1249,6 +1249,8 @@ test("pending cancelled annual reset creates a NEW yearly master without reusing
     },
     async listInstances(id){
       assert.equal(id,"new-yearly-master");
+      instanceReads++;
+      if(instanceReads===1)return [];
       return [{
         id:"new-yearly-master_20270816",status:"confirmed",recurringEventId:id,
         summary:task.content,description:"",start:{date:task.due.date},
@@ -1258,21 +1260,32 @@ test("pending cancelled annual reset creates a NEW yearly master without reusing
     async listInstancesInWindow(id){
       return this.listInstances(id);
     },
+    async deleteEventIfUnchanged(){deletes++;},
   };
   const todoist={async listProjectComments(){return [];},async getTask(id){assert.equal(id,task.id);return structuredClone(task);}};
   const sync=new Synchronizer(state,undefined,async()=>({calendar,todoist}));
-  await sync.process({id:"annual-update",kind:"todoist",profile:"home",mode:"aws",
+  const delivery={id:"annual-update",kind:"todoist",profile:"home",mode:"aws",
     headers:{},receivedAt:"2026-11-07T16:00:01Z",
     body:JSON.stringify({event_name:"item:updated",event_data:task,
-      event_data_extra:{old_item:{...task,due:{...task.due,is_recurring:false}}}})});
+      event_data_extra:{old_item:{...task,due:{...task.due,is_recurring:false}}}})};
+  await assert.rejects(sync.process(delivery),{name:"SafeProviderReplayError"});
   assert.equal(created,1);
+  assert.equal(deletes,0,"a verified Calendar master is retained while instance visibility catches up");
+  assert.equal(master.id,"new-yearly-master");
+  assert.ok(logs.some(x=>x.action==="todoist_recurrence_calendar_instance_unresolved"
+    && x.details.masterPreserved===true && x.details.outcome==="retryable"));
+
+  await sync.process(delivery);
+  assert.equal(created,1);
+  assert.equal(instanceReads,2);
   assert.equal(completion,1);
   assert.equal(receipt,undefined);
   assert.equal(mapping.eventId,"new-yearly-master");
   assert.equal(mapping.recurrenceOwner,undefined);
   assert.equal(mapping.taskId,task.id);
   assert.equal(lease,false);
-  assert.ok(logs.some(x=>x.action==="todoist_created_calendar"));
+  assert.ok(logs.some(x=>x.action==="todoist_noop_canonical_state"),
+    "the retry completes correlation against the already-created Calendar master");
 });
 
 test("pending annual recovery refuses to recreate a Calendar event if the user changes its due date",async()=>{
