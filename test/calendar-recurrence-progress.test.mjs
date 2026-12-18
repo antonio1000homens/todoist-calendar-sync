@@ -489,7 +489,7 @@ for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
   });
 }
 
-test("unsupported finite daily re-anchor preserves its existing mirror", async () => {
+test("finite daily re-anchor remains idempotent without persisting occurrence progress", async () => {
   const earlier = instance("day-17", "2099-09-17", "2099-09-18");
   const current = instance("day-18", "2099-09-18", "2099-09-19");
   const link = linkFor(current, { calendarProgressVersion: 1 });
@@ -513,7 +513,7 @@ test("unsupported finite daily re-anchor preserves its existing mirror", async (
   assert.deepEqual(clients.todoistUpserts, []);
   assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
   assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"));
+  assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
 });
 
 test("a Home-owned recurrence mirrored to Antonio creates exactly one Todoist task", async () => {

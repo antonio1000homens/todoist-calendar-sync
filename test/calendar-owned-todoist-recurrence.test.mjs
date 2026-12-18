@@ -6,6 +6,7 @@ import {
   calendarOwnedTodoistRecurrence,
   verifiedCalendarOwnedRecurrence,
   nativeCalendarRecurrenceCandidate,
+  finiteCalendarRuleCandidate,
   matchesCalendarOwnedRecurringRule,
   matchesCalendarOwnedRecurringRuleAtOccurrence,
   matchesCalendarOwnedRecurringTask,
@@ -44,6 +45,48 @@ test("finite weekly COUNT maps to one anchored Todoist recurrence including canc
   assert.equal(payload.due.string, recurrence.dueString);
   // Finite Calendar-owned rules must not enter the generic Todoist-owned
   // Calendar projection path, which cannot preserve their inclusive end.
+});
+
+test("finite daily and monthly rules map only after complete exact instance inventories", async () => {
+  const daily = { id: "daily", summary: "Daily", start: { date: "2027-01-01" },
+    recurrence: ["RRULE:FREQ=DAILY;INTERVAL=2;COUNT=4"] };
+  const dailyInstances = [0, 2, 4, 6].map((offset, index) => {
+    const date = new Date(Date.parse("2027-01-01T00:00:00Z") + offset * 86_400_000).toISOString().slice(0, 10);
+    return { id: `daily-${index}`, recurringEventId: daily.id, status: "confirmed",
+      originalStartTime: { date }, start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) } };
+  });
+  assert.equal(finiteCalendarRuleCandidate(daily, "Europe/London"), true);
+  const dailyRule = await verifiedCalendarOwnedRecurrence(daily, dailyInstances, "Europe/London");
+  assert.equal(dailyRule.dueString, "every 2 days starting 1 Jan 2027 and ending 7 Jan 2027");
+  assert.equal(dailyRule.frequency, "daily");
+  const dailyTask = { id: "daily-task", ...calendarOwnedRecurringTaskPayload(dailyInstances[0], dailyRule, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(dailyTask, dailyInstances[0], dailyRule, "Europe/London"), true);
+  assert.equal(await verifiedCalendarOwnedRecurrence(daily, dailyInstances.slice(1), "Europe/London"), undefined,
+    "a partial finite daily inventory cannot be adopted");
+
+  const monthly = { id: "monthly", summary: "Monthly", start: { date: "2027-01-15" },
+    recurrence: ["RRULE:FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20270430"] };
+  const monthlyInstances = ["2027-01-15", "2027-02-15", "2027-03-15", "2027-04-15"].map((date, index) => ({
+    id: `monthly-${index}`, recurringEventId: monthly.id, status: "confirmed",
+    originalStartTime: { date }, start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) },
+  }));
+  const monthlyRule = await verifiedCalendarOwnedRecurrence(monthly, monthlyInstances, "Europe/London");
+  assert.equal(monthlyRule.dueString, "every month starting 15 Jan 2027 and ending 30 Apr 2027");
+  assert.equal(monthlyRule.frequency, "monthly");
+  const monthlyTask = { id: "monthly-task", ...calendarOwnedRecurringTaskPayload(monthlyInstances[0], monthlyRule, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(monthlyTask, monthlyInstances[0], monthlyRule, "Europe/London"), true);
+  assert.equal(await verifiedCalendarOwnedRecurrence(monthly, monthlyInstances.slice(0, 3), "Europe/London"), undefined);
+
+  const yearly = { id: "yearly", summary: "Yearly", start: { date: "2027-01-01" },
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;COUNT=3"] };
+  const yearlyInstances = ["2027-01-01", "2028-01-01", "2029-01-01"].map((date, index) => ({
+    id: `yearly-${index}`, recurringEventId: yearly.id, status: "confirmed",
+    originalStartTime: { date }, start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) },
+  }));
+  const yearlyRule = await verifiedCalendarOwnedRecurrence(yearly, yearlyInstances, "Europe/London");
+  assert.equal(yearlyRule.dueString, "every year starting 1 Jan 2027 and ending 1 Jan 2029");
+  const yearlyTask = { id: "yearly-task", ...calendarOwnedRecurringTaskPayload(yearlyInstances[0], yearlyRule, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(yearlyTask, yearlyInstances[0], yearlyRule, "Europe/London"), true);
 });
 
 test("finite all-day weekly UNTIL preserves its inclusive boundary after exact instance readback", async () => {

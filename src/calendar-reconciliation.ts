@@ -18,7 +18,7 @@ import {
   matchesCalendarOwnedRecurringRuleAtOccurrence,
   matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence,
   verifiedCalendarOwnedRecurrence,
-  finiteWeeklyCalendarRuleCandidate,
+  finiteCalendarRuleCandidate,
   nativeCalendarRecurrenceCandidate,
   resolveCalendarTimeZone,
 } from "./calendar-owned-todoist-recurrence.js";
@@ -649,12 +649,12 @@ export async function reconcileUnmappedCalendar(
       });
       return;
     }
-    const boundedFiniteWeekly = finiteWeeklyCalendarRuleCandidate(master);
+    const boundedFiniteRule = finiteCalendarRuleCandidate(master);
     // Upgrade an exact legacy one-off mirror in place when the provider rule
     // can now be represented natively. Unsupported schedules remain intact.
     const nativeRecurrence = nativeCalendarRecurrenceCandidate(master);
-    const finiteWeekly = boundedFiniteWeekly;
-    if (!nativeRecurrence && !finiteWeekly) {
+    const finiteRule = boundedFiniteRule;
+    if (!nativeRecurrence && !finiteRule) {
       summary.skipped += 1;
       await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id, existingMirrorPreserved: Boolean(existingLink),
@@ -663,7 +663,7 @@ export async function reconcileUnmappedCalendar(
       return;
     }
     let outstandingTask: TodoistTask | undefined;
-    if ((nativeRecurrence || finiteWeekly) && existingLink) {
+    if ((nativeRecurrence || finiteRule) && existingLink) {
       try { outstandingTask = await pair.todoist.getTask(existingLink.taskId); }
       catch (error) {
         if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
@@ -692,12 +692,12 @@ export async function reconcileUnmappedCalendar(
       });
       return;
     }
-    const instances = finiteWeekly
+    const instances = finiteRule
       ? await pair.calendar.listInstances(master.id)
       : await pair.calendar.listInstancesInWindow!(master.id, window.start, window.end);
     const hasAllDayInstances = instances.some((instance) => instance.end?.date && !instance.end.dateTime);
     let seriesTimeZone = master.start?.timeZone || calendarTimeZone;
-    if (boundedFiniteWeekly || nativeRecurrence || hasAllDayInstances) {
+    if (boundedFiniteRule || nativeRecurrence || hasAllDayInstances) {
       try { seriesTimeZone = await resolveCalendarTimeZone(master, pair.calendar.getTimeZone?.bind(pair.calendar)); }
       catch (error) {
         if (shouldRetryOrQuarantineProviderRead(error)) throw error;
@@ -714,7 +714,7 @@ export async function reconcileUnmappedCalendar(
     }
     let active = selectCalendarRecurrenceInstance(instances, undefined, now, seriesTimeZone);
     let preservedOverdue = false;
-    if ((nativeRecurrence || finiteWeekly) && existingLink && outstandingTask) {
+    if ((nativeRecurrence || finiteRule) && existingLink && outstandingTask) {
       const exact = selectMappedOutstandingOccurrence(instances, outstandingTask, existingLink, master, profile);
       if (exact) {
         active = exact;
@@ -731,7 +731,7 @@ export async function reconcileUnmappedCalendar(
       ? !Number.isFinite(Date.parse(activeOriginal)) || !Number.isFinite(Date.parse(activeEffective))
         || Date.parse(activeOriginal) !== Date.parse(activeEffective)
       : activeOriginal !== activeEffective));
-    if (finiteWeekly && activeMoved) {
+    if (finiteRule && activeMoved) {
       summary.skipped += 1;
       await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id, eventId: active.id,
@@ -748,7 +748,7 @@ export async function reconcileUnmappedCalendar(
       || await mappingSync.providerMappingByEvent(profile, master.id, pair.todoist);
     if (await completionBlocksRecovery(active.id)) return;
 
-    const recurrence = (finiteWeekly || nativeRecurrence) && seriesTimeZone
+    const recurrence = (finiteRule || nativeRecurrence) && seriesTimeZone
       ? await verifiedCalendarOwnedRecurrence(master, instances, seriesTimeZone,
         pair.calendar.listExplicitSeriesExceptions?.bind(pair.calendar))
       : undefined;
@@ -756,8 +756,8 @@ export async function reconcileUnmappedCalendar(
       await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id,
         existingMirrorPreserved: Boolean(existingLink),
-        reason: boundedFiniteWeekly
-          ? "finite_weekly_rule_or_instance_inventory_not_representable" : nativeRecurrence ? "native_rule_or_complete_exception_inventory_not_representable" : "rrule_outside_supported_native_subset",
+        reason: finiteRule
+          ? "finite_rule_or_instance_inventory_not_representable" : nativeRecurrence ? "native_rule_or_complete_exception_inventory_not_representable" : "rrule_outside_supported_native_subset",
         outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
       });
       // A Calendar series without a proven equivalent Todoist rule must remain
@@ -765,7 +765,7 @@ export async function reconcileUnmappedCalendar(
       summary.skipped += 1;
       return;
     }
-    if (finiteWeekly || nativeRecurrence || hasAllDayInstances) {
+    if (finiteRule || nativeRecurrence || hasAllDayInstances) {
       let todoistTimeZone: string;
       try { todoistTimeZone = await pair.todoist.getTimeZone(); }
       catch (error) {
@@ -839,7 +839,7 @@ export async function reconcileUnmappedCalendar(
         // durable baseline, not just the recurrence rule.
         const matchesRuleAtActive = startsMatch(active, currentTask)
           && matchesCalendarOwnedRecurringRuleAtOccurrence(currentTask, active, recurrence, seriesTimeZone);
-        const finiteBoundaryMismatch = finiteWeekly && startsMatch(active, currentTask)
+        const finiteBoundaryMismatch = finiteRule && startsMatch(active, currentTask)
           && matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(currentTask, active, recurrence, seriesTimeZone);
         if (!matchesRuleAtActive && !matchesCalendarOwnedRecurringRule(currentTask, recurrence, seriesTimeZone)
           && !finiteBoundaryMismatch) {
@@ -947,7 +947,7 @@ export async function reconcileUnmappedCalendar(
         const verifiedTask = await pair.todoist.getTask(currentTask.id);
         const verifiedMaster = await pair.calendar.getEvent(master.id);
         const verifiedActive = await pair.calendar.getEvent(active.id);
-        const verifiedFiniteBoundaryMismatch = finiteWeekly && startsMatch(verifiedActive, verifiedTask)
+        const verifiedFiniteBoundaryMismatch = finiteRule && startsMatch(verifiedActive, verifiedTask)
           && matchesCalendarOwnedFiniteWeeklyCadenceAtOccurrence(verifiedTask, verifiedActive, recurrence, seriesTimeZone);
         if (verifiedMaster.id !== master.id || verifiedMaster.status !== "confirmed"
           || JSON.stringify(verifiedMaster.recurrence) !== JSON.stringify(master.recurrence)

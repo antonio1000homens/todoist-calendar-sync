@@ -40,6 +40,7 @@ import {
   calendarOwnedTodoistRecurrence,
   type CalendarOwnedTodoistRecurrence,
   verifiedCalendarOwnedRecurrence,
+  finiteCalendarRuleCandidate,
   finiteWeeklyCalendarRuleCandidate,
   nativeCalendarRecurrenceCandidate,
   isPhaseCNativeCandidate,
@@ -1314,14 +1315,14 @@ export class Synchronizer {
     if (changes?.calendarChanged && !(oldCadenceMatches && previousDueVerified)) {
       return handled("deferred", "calendar_series_changed");
     }
-    const isFiniteWeekly = finiteWeeklyCalendarRuleCandidate(master);
-    if (isFiniteWeekly) {
+    const isFiniteRule = finiteCalendarRuleCandidate(master);
+    if (isFiniteRule) {
       const zone = await this.verifiedCalendarRecurrenceTimeZone(delivery.profile, calendar, todoist, master, {
         seriesId: mapping.seriesId || master.iCalUID || master.id, masterEventId, taskId: task.id,
       });
-      const recurrence = zone && typeof calendar.listInstances === "function" && calendar.listExplicitSeriesExceptions
+      const recurrence = zone && typeof calendar.listInstances === "function"
         ? await verifiedCalendarOwnedRecurrence(master, await calendar.listInstances(master.id), zone,
-          calendar.listExplicitSeriesExceptions.bind(calendar)) : undefined;
+          calendar.listExplicitSeriesExceptions?.bind(calendar)) : undefined;
       if (!recurrence || !matchesCalendarOwnedRecurringRule(task, recurrence, zone)) {
         return handled("unsupported", "finite_recurrence_or_active_occurrence_unverified");
       }
@@ -1717,7 +1718,7 @@ export class Synchronizer {
       reasons.push("recurrence_object_not_live");
     let recurrenceMatches = calendarRecurrenceMatchesTodoist(master, task);
     let finiteBoundaryMismatch = false;
-    if (!recurrenceMatches && (expectedRule || finiteWeeklyCalendarRuleCandidate(master)) && task.due?.is_recurring
+    if (!recurrenceMatches && (expectedRule || finiteCalendarRuleCandidate(master)) && task.due?.is_recurring
       && typeof calendar.listInstancesInWindow === "function") {
       // The task due may be the effective date of a moved Calendar exception,
       // while recurrence identity remains its historical originalStartTime.
@@ -1726,7 +1727,7 @@ export class Synchronizer {
       if (due) {
         let zone = master.start?.timeZone || task.due.timezone;
         let instances: CalendarEvent[];
-        if (finiteWeeklyCalendarRuleCandidate(master, zone) && typeof calendar.listInstances === "function")
+        if (finiteCalendarRuleCandidate(master, zone) && typeof calendar.listInstances === "function")
           instances = await calendar.listInstances(master.id);
         else instances = await listBoundedRecurrenceInstances(calendar, master.id, due);
         const candidates = instances.filter(instance => instance.status === "confirmed"
@@ -2433,7 +2434,7 @@ export class Synchronizer {
     const dueMatchesCurrent = Boolean(taskDue
       && (sameOccurrenceStart(taskDue, eventEffectiveStart(current))
         || sameOccurrenceStart(taskDue, originalStart)));
-    const instances = finiteWeeklyCalendarRuleCandidate(master)
+    const instances = finiteCalendarRuleCandidate(master)
       ? await calendar.listInstances(master.id)
       : await listBoundedRecurrenceInstances(calendar, master.id, originalStart);
     const listedCurrent = instances.find((instance) => instance.id === current.id);
@@ -2810,7 +2811,7 @@ export class Synchronizer {
             && (entry.payload.masterEventId === master.id
               || entry.payload.seriesId === (master.iCalUID || master.id))));
         if (convertibleLegacyMismatch) {
-          const recurrenceCandidate = finiteWeeklyCalendarRuleCandidate(master)
+          const recurrenceCandidate = finiteCalendarRuleCandidate(master)
             || nativeCalendarRecurrenceCandidate(master);
           if (!recurrenceCandidate) {
             await this.state.audit(profile, "calendar_recurrence_legacy_one_off_rule_unsupported", {
@@ -3247,7 +3248,7 @@ export class Synchronizer {
           routeToTodoist = recurrenceEditWinner(exactTask.updated_at, master.updated) === "todoist";
         }
         if (routeToTodoist === undefined) {
-          if (!nativeCalendarRecurrenceCandidate(master) && !finiteWeeklyCalendarRuleCandidate(master)) {
+          if (!nativeCalendarRecurrenceCandidate(master) && !finiteCalendarRuleCandidate(master)) {
             const calendarDelivery: Delivery = {
               id: `snapshot-reconcile:${profile}:calendar-series:${masterEventId}:${receivedAt}`,
               kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
@@ -4184,7 +4185,7 @@ export class Synchronizer {
           });
           if (!timeZone) return;
           verifiedTimeZone = timeZone;
-          const finiteWeekly = finiteWeeklyCalendarRuleCandidate(master);
+          const finiteRule = finiteCalendarRuleCandidate(master);
           const native = nativeCalendarRecurrenceCandidate(master);
           const anchor = recurrenceOriginalStart(event) || eventStart(event);
           if (native && !calendar.listInstancesInWindow) {
@@ -4192,10 +4193,10 @@ export class Synchronizer {
               seriesId: series, masterEventId: master.id,
             });
           }
-          const instances = finiteWeekly
+          const instances = finiteRule
             ? await calendar.listInstances(master.id)
             : await listBoundedRecurrenceInstances(calendar, master.id, anchor);
-          successorRule = finiteWeekly || native
+          successorRule = finiteRule || native
             ? await verifiedCalendarOwnedRecurrence(master, instances, timeZone,
               calendar.listExplicitSeriesExceptions?.bind(calendar))
             : undefined;
@@ -4984,6 +4985,7 @@ export class Synchronizer {
     // resolves its project-comment correlation. Keep the provider's stable
     // series identity when that happens instead of deriving a second series.
     let seriesId = existing?.seriesId || observedSeriesId;
+    const finiteRule = finiteCalendarRuleCandidate(master);
     const finiteWeekly = finiteWeeklyCalendarRuleCandidate(master);
     // Supported rules are admitted from the current provider representation,
     // including exact legacy mirrors whose Calendar master is now representable.
@@ -4998,18 +5000,18 @@ export class Synchronizer {
       });
       return "blocked";
     }
-    const instances = finiteWeekly && typeof calendar.listInstances === "function"
+    const instances = finiteRule && typeof calendar.listInstances === "function"
       ? await calendar.listInstances(master.id)
       : await listBoundedRecurrenceInstances(calendar, master.id, from);
     const hasAllDayInstances = instances.some((instance) => instance.end?.date && !instance.end.dateTime);
     let calendarTimeZone = master.start?.timeZone;
-    if (finiteWeekly || nativeRecurrence || hasAllDayInstances) {
+    if (finiteRule || nativeRecurrence || hasAllDayInstances) {
       calendarTimeZone = await this.verifiedCalendarRecurrenceTimeZone(delivery.profile, calendar, todoist, master, {
         seriesId, masterEventId: master.id,
       });
       if (!calendarTimeZone) return "unsupported";
     }
-    const calendarRecurrence = (finiteWeekly || nativeRecurrence) && calendarTimeZone
+    const calendarRecurrence = (finiteRule || nativeRecurrence) && calendarTimeZone
       ? await verifiedCalendarOwnedRecurrence(master, instances, calendarTimeZone,
         calendar.listExplicitSeriesExceptions?.bind(calendar))
       : undefined;
@@ -5025,8 +5027,8 @@ export class Synchronizer {
       : undefined;
     if (!calendarRecurrence) {
       await this.state.audit(delivery.profile, "calendar_recurrence_todoist_rule_unsupported", {
-        seriesId, masterEventId: master.id, reason: finiteWeekly
-          ? "finite_weekly_rule_or_instance_inventory_not_representable" : nativeRecurrence ? "native_rule_or_complete_exception_inventory_not_representable" : "rrule_outside_supported_native_subset",
+        seriesId, masterEventId: master.id, reason: finiteRule
+          ? "finite_rule_or_instance_inventory_not_representable" : nativeRecurrence ? "native_rule_or_complete_exception_inventory_not_representable" : "rrule_outside_supported_native_subset",
         existingMirrorPreserved: Boolean(existing || master.extendedProperties?.shared?.taskId),
         outcome: "source_left_unchanged",
       });
@@ -5105,7 +5107,7 @@ export class Synchronizer {
       });
       return "unverified";
     }
-    const outstanding = nativeRecurrence || finiteWeekly
+    const outstanding = nativeRecurrence || finiteRule
       ? selectMappedOutstandingOccurrence(instances, task, existing, master, delivery.profile) : undefined;
     if (outstanding && !expectedOccurrence) active = outstanding;
     if (active && await this.state.syncBlocked(delivery.profile, { eventId: active.id }, true)) {
@@ -5160,7 +5162,7 @@ export class Synchronizer {
       }
     }
     if (!active) {
-      const currentInstances = finiteWeekly ? instances
+      const currentInstances = finiteRule ? instances
         : await listBoundedRecurrenceInstances(calendar, master.id, new Date().toISOString());
       active = selectCalendarRecurrenceInstance(currentInstances, undefined, Date.now(), calendarTimeZone);
     }
