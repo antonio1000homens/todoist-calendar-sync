@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { ScanCommand } from "@aws-sdk/lib-dynamodb";
 import { inventoryState } from "../scripts/production-legacy-state-inventory.mjs";
 
@@ -39,12 +40,16 @@ test("legacy state inventory scans read-only and emits aggregate keys without pr
     "SYNC_CONTROL.running": 1,
     "TASK.open": 1,
   });
+  assert.deepEqual(report.unknownFamilyByProfile, {
+    [`unscoped.${createHash("sha256").update("UNEXPECTED_PREFIX").digest("hex").slice(0, 12)}`]: 1,
+  });
   assert.equal(report.readCapacityUnits, 1.5);
   assert.equal(report.complete, true);
   assert.equal(JSON.stringify(report).includes("private-control-id"), false);
   assert.equal(JSON.stringify(report).includes("private-case-id"), false);
   assert.equal(JSON.stringify(report).includes("private-task-id"), false);
   assert.equal(JSON.stringify(report).includes("secret-value"), false);
+  assert.equal(JSON.stringify(report).includes("UNEXPECTED_PREFIX"), false);
 });
 
 test("owner-identified audit and retirement prefixes stay distinct from OTHER", async () => {
