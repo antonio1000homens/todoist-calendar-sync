@@ -1099,11 +1099,12 @@ export async function reconcileUnmappedCalendar(
       && ![existingMapping, sharedTaskMapping, existingLink].some(mapping => mapping && mapping.profile === profile
         && mapping.taskId === exactSharedRecurring.id && mapping.masterEventId === master.id
         && mapping.seriesId === seriesId && [master.id, active.id].includes(mapping.eventId))) {
-      summary.conflicts += 1;
-      await state.audit(profile, "calendar_snapshot_recurring_identity_conflict", {
+      summary.skipped += 1;
+      await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id, taskId: exactSharedRecurring.id,
-        eventId: active.id, candidateTaskIds: [exactSharedRecurring.id],
-        reason: "durable_mapping_missing_or_changed",
+        eventId: active.id, reason: "existing_todoist_recurrence_not_equivalent",
+        existingMirrorPreserved: true, outcome: "source_left_unchanged",
+        nonBlocking: true, todoistProjectionCreated: false,
       });
       return;
     }
@@ -1148,6 +1149,7 @@ export async function reconcileUnmappedCalendar(
         seriesId, masterEventId: master.id, taskId: match.task.id,
         reason: "existing_todoist_recurrence_not_equivalent",
         existingMirrorPreserved: true, outcome: "source_left_unchanged",
+        nonBlocking: true, todoistProjectionCreated: false,
       });
       return;
     }

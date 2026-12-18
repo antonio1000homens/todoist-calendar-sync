@@ -1533,7 +1533,7 @@ for (const shape of ["missing-shared-task", "different-canonical-task"]) {
 
 for (const shared of [true,false]) {
   test(`snapshot refuses an unsupported recurring canonical task (shared identity: ${shared})`, async () => {
-    const master = {...futureEvent("unsupported-series",15,"Reminder"),recurrence:["RRULE:FREQ=YEARLY"]};
+    const master = {...futureEvent("unsupported-series",15,"Reminder"),recurrence:["RRULE:FREQ=DAILY"]};
     const occurrence = {...futureEvent("unsupported-occurrence",15,"Reminder"),recurringEventId:master.id,
       originalStartTime:{date:master.start.date},
       ...(shared ? {extendedProperties:{shared:{taskId:"original-task"}}} : {})};
@@ -1544,8 +1544,19 @@ for (const shared of [true,false]) {
     assert.equal(summary.conflicts + summary.skipped,1);
     assert.equal(clients.created,0);
     assert.equal(state.mappings.length,0);
+    if (shared) {
+      assert.equal(summary.conflicts, 0);
+      assert.equal(summary.skipped, 1);
+    }
     assert.ok(state.audits.some(({action}) => ["calendar_snapshot_recurring_identity_conflict",
       "calendar_recurrence_todoist_rule_unsupported", "calendar_recurrence_identity_unverified"].includes(action)));
+    if (shared) {
+      const diagnostic = state.audits.find(({ action, detail }) => action === "calendar_recurrence_todoist_rule_unsupported"
+        && detail.reason === "existing_todoist_recurrence_not_equivalent");
+      assert.equal(diagnostic?.detail.nonBlocking, true, JSON.stringify(state.audits));
+      assert.equal(diagnostic?.detail.outcome, "source_left_unchanged");
+      assert.equal(diagnostic?.detail.todoistProjectionCreated, false);
+    }
   });
 }
 
