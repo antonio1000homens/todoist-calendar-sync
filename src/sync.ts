@@ -71,6 +71,14 @@ function boundedWeeklyCadenceMaster(master: CalendarEvent): CalendarEvent | unde
   return { ...master, recurrence: [master.recurrence[0].replace(/;UNTIL=\d{8}/, "")] };
 }
 
+function invalidCalendarCorrelationFields(shared: Record<string, string>): string[] {
+  return ["taskId", "syncTaskId", "syncSchemaVersion", "syncProfile", "syncCalendarId",
+    "syncEventId", "syncMasterEventId", "syncSeriesId"].filter(field => {
+    const value = shared[field];
+    return value !== undefined && (typeof value !== "string" || value.trim().length === 0);
+  });
+}
+
 /**
  * Canonical matching deliberately excludes a recurring Todoist task when
  * considering a Calendar-owned active occurrence. That exclusion must not
@@ -2733,7 +2741,8 @@ export class Synchronizer {
           }
           const shared = master.extendedProperties?.shared || {};
           const linkedIds = [shared.taskId, shared.syncTaskId].filter((id): id is string => Boolean(id));
-          if (exactTask.id === taskId && exactTask.project_id === projectId && !exactTask.is_deleted
+          if (!invalidCalendarCorrelationFields(shared).length
+            && exactTask.id === taskId && exactTask.project_id === projectId && !exactTask.is_deleted
             && !exactTask.is_completed && !exactTask.completed_at && exactTask.due?.is_recurring
             && master.id === first.masterEventId && master.status === "confirmed" && master.etag
             && master.recurrence?.length && !master.recurringEventId
@@ -3124,7 +3133,7 @@ export class Synchronizer {
       const mapped = recurrenceMappings.filter(mapping => mapping.masterEventId === masterEventId);
       const candidateTaskIds = [...new Set(mapped.map(mapping => mapping.taskId))];
       const uniqueTaskId = shared.taskId || (candidateTaskIds.length === 1 ? candidateTaskIds[0] : undefined);
-      const correlationMismatch = linkedTaskIds.size > 1
+      const correlationMismatch = invalidCalendarCorrelationFields(shared).length > 0 || linkedTaskIds.size > 1
         || Boolean(shared.syncSchemaVersion && shared.syncSchemaVersion !== "2")
         || Boolean(shared.syncProfile && shared.syncProfile !== profile)
         || Boolean(shared.syncCalendarId && shared.syncCalendarId !== profiles[profile].calendarId)
@@ -5060,6 +5069,7 @@ export class Synchronizer {
     const linkedTaskIds = new Set([shared.taskId, shared.syncTaskId]
       .filter((id): id is string => typeof id === "string" && id.length > 0));
     const correlatedTaskId = shared.taskId || shared.syncTaskId || existing?.taskId;
+    const invalidCorrelationFields = invalidCalendarCorrelationFields(shared);
     const knownSeriesIds = new Set([correlatedTaskId, master.iCalUID || master.id].filter(Boolean));
     const identityFieldsMismatch = Boolean(shared.syncEventId && shared.syncEventId !== master.id)
       || Boolean(shared.syncMasterEventId && shared.syncMasterEventId !== master.id)
@@ -5075,7 +5085,7 @@ export class Synchronizer {
         && predecessor.masterEventId === shared.syncMasterEventId
         && predecessor.seriesId === shared.syncSeriesId);
     }
-    const correlationMismatch = linkedTaskIds.size > 1
+    const correlationMismatch = invalidCorrelationFields.length > 0 || linkedTaskIds.size > 1
       || Boolean(existing && correlatedTaskId && existing.taskId !== correlatedTaskId)
       || Boolean(shared.syncSchemaVersion && shared.syncSchemaVersion !== "2")
       || Boolean(shared.syncProfile && shared.syncProfile !== delivery.profile)

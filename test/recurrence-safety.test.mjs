@@ -1400,6 +1400,8 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
   for (const [field, value] of [
     ["syncTaskId", "different-task"], ["syncProfile", "work"], ["syncCalendarId", "different-calendar"],
     ["syncEventId", "different-event"], ["syncMasterEventId", "different-master"], ["syncSeriesId", "different-series"],
+    ["taskId", ""], ["syncTaskId", ""], ["syncSchemaVersion", ""], ["syncProfile", ""],
+    ["syncCalendarId", ""], ["syncEventId", ""], ["syncMasterEventId", ""], ["syncSeriesId", ""],
   ]) {
     const contradictoryMaster = structuredClone(master);
     contradictoryMaster.extendedProperties.shared[field] = value;
