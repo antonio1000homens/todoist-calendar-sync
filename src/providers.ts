@@ -734,6 +734,10 @@ export class GoogleCalendar {
    * an independently created duplicate series.
    */
   async listOccurrencesInWindow(start: string, end: string): Promise<CalendarEvent[]> {
+    const startMs = Date.parse(start);
+    const endMs = Date.parse(end);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs)
+      throw new Error("Calendar occurrence inventory requires a valid bounded window");
     const query = new URLSearchParams({
       singleEvents: "true",
       showDeleted: "false",
@@ -742,16 +746,28 @@ export class GoogleCalendar {
       timeMax: end,
     });
     const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
     for (let page = 0; page < 20; page += 1) {
       const response = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events?${query}`,
       );
+      if (response.items !== undefined && !Array.isArray(response.items))
+        throw new Error("Calendar occurrence inventory returned invalid items");
       for (const event of response.items || []) {
+        if (!event || typeof event.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(event.id))
+          throw new Error("Calendar occurrence inventory returned an event without an exact ID");
+        const previous = found.get(event.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(event))
+          throw new Error("Calendar occurrence inventory changed during pagination");
         found.set(event.id, event);
         if (found.size > 10000) throw new Error("Calendar duplicate discovery exceeded candidate limit");
       }
-      if (!response.nextPageToken) return [...found.values()];
-      query.set("pageToken", response.nextPageToken);
+      const next = response.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar occurrence inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
     }
     throw new Error("Calendar duplicate discovery exceeded page limit");
   }

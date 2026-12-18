@@ -32,6 +32,48 @@ function exceptionPageFetch(pages, calls = []) {
   return calls;
 }
 
+test("Calendar occurrence discovery follows every page within the requested window", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "event_20270101", status: "confirmed" };
+  const second = { id: "event_20270102", recurringEventId: "series", status: "confirmed" };
+  const calls = exceptionPageFetch([
+    { items: [first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    assert.deepEqual(await calendar.listOccurrencesInWindow("2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z"), [first, second]);
+    const requests = calls.filter(({ url }) => url.includes("/events?"));
+    assert.equal(requests.length, 2);
+    assert.equal(new URL(requests[0].url).searchParams.get("timeMin"), "2027-01-01T00:00:00.000Z");
+    assert.equal(new URL(requests[0].url).searchParams.get("timeMax"), "2027-01-03T00:00:00.000Z");
+    assert.equal(new URL(requests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["malformed items", [{ items: null }]],
+  ["event without ID", [{ items: [{ start: { date: "2027-01-01" } }] }]],
+  ["changing duplicate", [
+    { items: [{ id: "event", status: "confirmed" }], nextPageToken: "next" },
+    { items: [{ id: "event", status: "cancelled" }] },
+  ]],
+  ["repeated pagination token", [{ items: [], nextPageToken: "next" }, { items: [], nextPageToken: "next" }]],
+]) {
+  test(`Calendar occurrence discovery rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    exceptionPageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listOccurrencesInWindow("2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
 test("Calendar exception inventory follows every page and returns only exact series exceptions", async () => {
   const originalFetch = globalThis.fetch;
   const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
