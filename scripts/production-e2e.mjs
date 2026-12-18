@@ -2415,6 +2415,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       { cadence: "yearly", start: new Date(Date.UTC(new Date().getUTCFullYear() + 1, new Date().getUTCMonth(), 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=YEARLY", todoistPhrase: "every year" },
       { cadence: "annual_month_list", start: nextMatrixDate(date => date.getUTCMonth() === 0 && date.getUTCDate() === 14),
         rule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4", todoistPhrase: "every 14 Jan, 14 Apr" },
+      { cadence: "finite_annual_month_list", start: nextMatrixDate(date => date.getUTCMonth() === 0 && date.getUTCDate() === 14),
+        rule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;COUNT=4" },
       { cadence: "multi_weekday", start: nextMatrixDate(date => [1, 5].includes(date.getUTCDay())), rule: "RRULE:FREQ=WEEKLY;BYDAY=MO,FR", todoistPhrase: "every mon, fri" },
       { cadence: "alternate_weekday", start: nextMatrixDate(date => date.getUTCDay() === 5), rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", todoistPhrase: "every other Friday" },
       { cadence: "multi_month_day", start: nextMatrixDate(date => [2, 15, 27].includes(date.getUTCDate())), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27", todoistPhrase: "every 2, 15, 27" },
@@ -2462,9 +2464,32 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           && mapping.seriesId
           && (spec.cadence === "finite_weekly"
             ? calendarRuleMatches(readback, spec.rule) && projected.due?.is_recurring
+            : spec.cadence === "finite_annual_month_list"
+              ? calendarRuleMatches(readback, spec.rule) && projected.due?.is_recurring
+                && projected.due.string === `every 14 Jan, 14 Apr starting 14 Jan ${spec.start.slice(0, 4)} and ending 14 Apr ${Number(spec.start.slice(0, 4)) + 1}`
             : recurrenceMatrixMatchesCalendarTask(readback,
               { ...projected, id: fixture.taskId }, spec.rule, calendarTimeZone)),
       );
+      if (spec.cadence === "finite_annual_month_list") {
+        const year = Number(spec.start.slice(0, 4));
+        const expectedDates = [
+          `${year}-01-14`, `${year}-04-14`, `${year + 1}-01-14`, `${year + 1}-04-14`,
+        ];
+        const start = new Date(`${expectedDates[0]}T00:00:00.000Z`);
+        const end = new Date(`${expectedDates.at(-1)}T00:00:00.000Z`);
+        const instances = await calendar.listInstancesInWindow(
+          fixture.eventId,
+          new Date(start.getTime() - 24 * 60 * 60 * 1000).toISOString(),
+          new Date(end.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+        );
+        const actualDates = instances.filter(item => item.recurringEventId === fixture.eventId
+          && item.status !== "cancelled" && item.originalStartTime)
+          .map(item => item.originalStartTime.dateTime || item.originalStartTime.date).sort();
+        if (actualDates.length !== expectedDates.length
+          || expectedDates.some((date, index) => actualDates[index] !== date)) {
+          throw new Error(`Finite annual month-list expected ${expectedDates.length} exact Calendar instances; observed ${actualDates.length}`);
+        }
+      }
       if (spec.cadence === "finite_weekly") {
         const finiteWindowStart = new Date(matrixStart.getTime() - 24 * 60 * 60 * 1000).toISOString();
         const finiteWindowEnd = new Date(matrixStart.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
