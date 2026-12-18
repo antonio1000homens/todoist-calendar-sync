@@ -191,6 +191,15 @@ test("actual worker chain creates a native master for a same-day annual month li
   await f.sync.process({...f.delivery,id:"duplicate-annual-month-list"});
   assert.equal(f.writes.length,1,"repeat delivery cannot create a second master");
 }));
+test("actual worker chain leaves an annual month list containing February 29 unmirrored",()=>withGate(true,async()=>{
+  const invalid={name:"annual leap-day month list",phrase:"every 29 Jan, 29 Feb",due:"2027-01-29",
+    rrule:"RRULE:FREQ=YEARLY;BYMONTHDAY=29;BYMONTH=1,2",dates:["2027-01-29","2027-02-28"]};
+  const f=setup(invalid);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,0,"unsupported rule must not create an approximate Calendar series");
+  assert.equal(f.normal.length,0,"unsupported recurrence must not flatten into a one-off Calendar event");
+  assert.equal(f.state.mapping,undefined);
+}));
 for(const family of fixtures){
   test(`actual worker chain creates one Phase B native master for ${family.name}`,()=>withGate(true,async()=>{
     const f=setup(family);
