@@ -161,6 +161,27 @@ test("supported recurrence uses native Calendar creation without a feature flag"
   assert.equal(f.state.mapping.todoistPhaseBVersion,1);
   assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_native_calendar_created");
 }));
+test("an unverified native recurrence remains intact with a nonblocking unsupported diagnostic",()=>withGate(true,async()=>{
+  const f=setup();
+  await f.sync.process(f.delivery);
+  const masterId=f.state.mapping.masterEventId;
+  const before=structuredClone(f.events.get(masterId));
+  const mappingBefore=structuredClone(f.state.mapping);
+  f.events.get(masterId).recurrence=["RRULE:FREQ=DAILY"];
+
+  await f.sync.process({...f.delivery,id:"unsupported-native-series-rule"});
+
+  assert.equal(f.creates.length,1);
+  assert.equal(f.upserts.length,0);
+  assert.deepEqual(f.events.get(masterId),{...before,recurrence:["RRULE:FREQ=DAILY"]});
+  assert.deepEqual(f.state.mapping,mappingBefore);
+  assert.equal(f.projectComments.length,1);
+  const diagnostic=f.state.audits.at(-1);
+  assert.equal(diagnostic.action,"todoist_recurrence_unsupported_rule");
+  assert.equal(diagnostic.detail.nonBlocking,true);
+  assert.equal(diagnostic.detail.existingMirrorPreserved,true);
+  assert.equal(diagnostic.detail.outcome,"source_left_unchanged");
+}));
 test("supported recurring item:updated self-heals a missing Calendar counterpart exactly once",()=>withGate(true,async()=>{
   const repaired={...task,updated_at:"2026-11-09T11:59:30Z"};
   const f=setup({sourceTask:repaired,eventName:"item:updated"});

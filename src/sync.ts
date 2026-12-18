@@ -5618,7 +5618,7 @@ export class Synchronizer {
     try { master = await calendar.getEvent(observedMaster.id); }
     catch (error) {
       if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
-      await this.state.audit(delivery.profile, "todoist_phase_b_existing_series_requires_review", {
+      await this.state.audit(delivery.profile, "todoist_phase_b_native_write_retryable", {
         taskId: task.id, eventId: observedMaster.id, reason: "master_readback_missing",
       });
       throw new SafeProviderReplayError(`Calendar master readback is temporarily missing for Todoist task ${task.id}`, {
@@ -5631,8 +5631,9 @@ export class Synchronizer {
       || !shared?.todoistRecurrence
       || shared.todoistPhaseBVersion !== "1" && !exactSeriesMapping
       || shared.taskId !== task.id) {
-      await this.state.audit(delivery.profile, "todoist_phase_b_existing_series_requires_review", {
+      await this.state.audit(delivery.profile, "todoist_recurrence_unsupported_rule", {
         taskId: task.id, eventId: master.id, reason: "master_or_current_recurrence_unverified",
+        existingMirrorPreserved: true, outcome: "source_left_unchanged", nonBlocking: true,
       });
       return "unsupported";
     }
@@ -5644,15 +5645,17 @@ export class Synchronizer {
     });
     if (calendarTimeZone !== todoistTimeZone || candidate.candidateRrule !== master.recurrence[0]
       || shared.todoistAnchorStart !== master.start.date) {
-      await this.state.audit(delivery.profile, "todoist_phase_b_existing_series_requires_review", {
+      await this.state.audit(delivery.profile, "todoist_recurrence_unsupported_rule", {
         taskId: task.id, eventId: master.id, reason: "current_due_or_rule_drift",
+        existingMirrorPreserved: true, outcome: "source_left_unchanged", nonBlocking: true,
       });
       return "unsupported";
     }
     const due = task.due.date || "";
     if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) {
-      await this.state.audit(delivery.profile, "todoist_phase_b_existing_series_requires_review", {
+      await this.state.audit(delivery.profile, "todoist_recurrence_unsupported_rule", {
         taskId: task.id, eventId: master.id, reason: "all_day_due_unverified",
+        existingMirrorPreserved: true, outcome: "source_left_unchanged", nonBlocking: true,
       });
       return "unsupported";
     }
@@ -6959,8 +6962,9 @@ export class Synchronizer {
     const phaseBPreview = phaseBProjectionPreview(task, desiredRrule);
     if (!mapping && existingEvent?.extendedProperties?.shared?.taskId === task.id
       && existingEvent.extendedProperties.shared.syncSeriesId === task.id) {
-      return this.state.audit(delivery.profile, "todoist_phase_b_orphan_native_master_requires_review", {
-        taskId: task.id, eventId: existingEvent.id,
+      return this.state.audit(delivery.profile, "todoist_recurrence_unsupported_rule", {
+        taskId: task.id, eventId: existingEvent.id, reason: "native_master_mapping_unverified",
+        existingMirrorPreserved: true, outcome: "source_left_unchanged", nonBlocking: true,
       });
     }
     // A fresh recurring task with no counterpart enters native projection
@@ -7156,8 +7160,10 @@ export class Synchronizer {
     if (phaseBPreview.phaseBFamily && !desiredRrule && existingEvent?.recurrence?.length
       && (isTodoistNativeSeries(mapping)
         || Boolean(existingEvent.extendedProperties?.shared?.todoistRecurrence))) {
-      return this.state.audit(delivery.profile, "todoist_phase_b_existing_series_requires_review", {
+      return this.state.audit(delivery.profile, "todoist_recurrence_unsupported_rule", {
         taskId: task.id, eventId: existingEvent.id, ...phaseBPreview,
+        reason: "existing_native_series_rule_unverified",
+        existingMirrorPreserved: true, outcome: "source_left_unchanged", nonBlocking: true,
       });
     }
     if (!recurringDateEdit && isTodoistNativeSeries(mapping) && mapping?.masterEventId && existingEvent?.recurrence?.length && desiredRrule) {
