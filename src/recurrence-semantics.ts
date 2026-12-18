@@ -71,7 +71,7 @@ monthNumbers.set("sept", 9);
 
 /** Parse a Todoist projection boundary once for translation, comparison and baselines. */
 export function parseTodoistStartBoundary(value: string): TodoistStartBoundary {
-  const match = /^(.*?)\s+starting(?:\s+on)?\s+(.+?)(?=\s+(?:and\s+ending|until)\b|$)(?:\s+(?:and\s+ending|until)\b.*)?$/i.exec(value.trim());
+  const match = /^(.*?)\s+starting(?:\s+on)?\s+(.+?)(?=\s+(?:(?:and\s+)?ending|until)\b|$)(?:\s+(?:(?:and\s+)?ending|until)\b.*)?$/i.exec(value.trim());
   if (!match) return { expression: value, hasBoundary: false, invalid: false };
   const suffix = match[2].trim().replace(/,/g, "").replace(/(\d)(?:st|nd|rd|th)\b/gi, "$1");
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(suffix);
