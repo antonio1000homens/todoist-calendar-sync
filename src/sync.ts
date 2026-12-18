@@ -2644,7 +2644,7 @@ export class Synchronizer {
   private async reconcileInScope(profile: Profile, calendarSnapshot?: CalendarEvent[]): Promise<RecurrenceReconciliationSummary> {
     const outcomes: RecurrenceReconciliationSummary = {
       total: 0, converged: 0, repaired: 0, unsupported: 0, excluded: 0, blocked: 0, stale: 0, unverified: 0,
-      diagnostics: {},
+      diagnostics: {}, details: [],
     };
     const diagnosticReason = (outcome: "unsupported" | "stale" | "unverified", reason: string): string => {
       if (reason === "unclassified") return "unclassified";
@@ -2665,8 +2665,10 @@ export class Synchronizer {
       return "other";
     };
     let pendingDiagnosticOutcome: "unsupported" | "stale" | "unverified" | undefined;
+    let pendingDiagnosticReasons: string[] = [];
     const recordDiagnostic = (outcome: "unsupported" | "stale" | "unverified", reasons: string[]): void => {
       pendingDiagnosticOutcome = outcome;
+      pendingDiagnosticReasons = [...new Set(reasons)];
       for (const reason of new Set(reasons)) {
         const key = `${outcome}_${diagnosticReason(outcome, reason)}`;
         outcomes.diagnostics![key] = (outcomes.diagnostics![key] || 0) + 1;
@@ -2674,15 +2676,34 @@ export class Synchronizer {
     };
     const recordSingleDiagnostic = (outcome: "unsupported" | "stale" | "unverified", reason: string): void =>
       recordDiagnostic(outcome, [reason]);
-    const recordOutcome = (outcome: RecurrenceReconciliationOutcome, reason?: string): void => {
+    const calendarDiagnosticUrl = (event: CalendarEvent): string => event.htmlLink
+      || `https://calendar.google.com/calendar/u/0/r/event?eid=${Buffer.from(`${event.id} ${profiles[profile].calendarId}`).toString("base64url")}`;
+    const calendarDetail = (event: CalendarEvent, fallbackTitle?: string) => ({ provider: "calendar" as const,
+      id: event.id, title: event.summary || fallbackTitle, recurrence: event.recurrence?.join("; "), url: calendarDiagnosticUrl(event) });
+    const taskDetail = (task: TodoistTask) => ({ provider: "todoist" as const, id: task.id, title: task.content,
+      recurrence: task.due?.string, url: task.url || `https://app.todoist.com/app/task/${encodeURIComponent(task.id)}` });
+    const recordOutcome = (outcome: RecurrenceReconciliationOutcome, reason?: string,
+      detail?: { provider: "todoist" | "calendar"; id: string; title?: string; recurrence?: string; url?: string }): void => {
       outcomes.total += 1;
       outcomes[outcome] += 1;
+      if ((outcome === "unsupported" || outcome === "excluded") && detail) {
+        const key = `${outcome}:${detail.provider}:${detail.id}`;
+        if (!outcomes.details!.some(item => `${item.category}:${item.provider}:${item.id}` === key)
+          && outcomes.details!.length < 50) {
+          outcomes.details!.push({ category: outcome, provider: detail.provider, id: detail.id.slice(0, 200),
+            ...(detail.title ? { title: detail.title.slice(0, 180) } : {}),
+            ...(detail.recurrence ? { recurrence: detail.recurrence.slice(0, 200) } : {}),
+            ...(detail.url && detail.url.length <= 500 ? { url: detail.url } : {}),
+            reason: (reason || (pendingDiagnosticOutcome === outcome ? pendingDiagnosticReasons.join(", ") : "recurrence was excluded during reconciliation")).slice(0, 160) });
+        }
+      }
       if (reason && (outcome === "unsupported" || outcome === "stale" || outcome === "unverified"))
         recordDiagnostic(outcome, [reason]);
       else if ((outcome === "unsupported" || outcome === "stale" || outcome === "unverified")
         && pendingDiagnosticOutcome !== outcome)
         recordDiagnostic(outcome, ["unclassified"]);
       pendingDiagnosticOutcome = undefined;
+      pendingDiagnosticReasons = [];
     };
     const { calendar, todoist } = await this.clients(profile);
     const projectId = profiles[profile].todoistProjectId;
@@ -2881,7 +2902,10 @@ export class Synchronizer {
             await this.state.audit(profile, "calendar_recurrence_legacy_one_off_rule_unsupported", {
               taskId: task.id, masterEventId: master.id, reason: "rule_outside_supported_native_subset",
             });
-            recordOutcome("unsupported", "legacy_one_off_rule_unsupported");
+            recordOutcome("unsupported", "legacy_one_off_rule_unsupported", {
+              provider: "calendar", id: master.id, title: master.summary || task.content,
+              recurrence: master.recurrence?.join("; "), url: calendarDiagnosticUrl(master),
+            });
             continue;
           }
           const occurrenceStart = occurrence.start?.dateTime || occurrence.start?.date;
@@ -2889,7 +2913,10 @@ export class Synchronizer {
             seriesId: master.iCalUID || master.id, masterEventId: master.id,
           });
           if (!timeZone) {
-            recordOutcome("unsupported", "legacy_timezone_unverified");
+            recordOutcome("unsupported", "legacy_timezone_unverified", {
+              provider: "calendar", id: master.id, title: master.summary || task.content,
+              recurrence: master.recurrence?.join("; "), url: calendarDiagnosticUrl(master),
+            });
             continue;
           }
           const instances = occurrenceStart
@@ -2963,7 +2990,7 @@ export class Synchronizer {
                 body: JSON.stringify({ kind: "calendar", event: master }),
               };
               try {
-                recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic, freshOccurrence));
+                recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic, freshOccurrence), undefined, calendarDetail(master));
               } catch (error) {
                 throw new ReconciliationItemError(error, { stage: "recurrence", taskId: task.id, eventId: master.id });
               }
@@ -3103,7 +3130,7 @@ export class Synchronizer {
             body: JSON.stringify({ kind: "calendar", event: continuation }),
           };
           const outcome = await this.applyCalendarSeries(delivery, continuation, todoist, recordSingleDiagnostic);
-          recordOutcome(outcome);
+          recordOutcome(outcome, undefined, calendarDetail(continuation));
           if (outcome === "repaired") {
             providerMappings = buildProjectMappingIndex(await todoist.listProjectComments(projectId, true)).parsed
               .filter(entry => entry.payload.profile === profile && entry.payload.projectId === projectId)
@@ -3185,7 +3212,10 @@ export class Synchronizer {
           // Completion is Todoist-local. An exact linked completed task is
           // terminal evidence for this recurrence pass, not a missing task
           // that Calendar recovery should recreate.
-          recordOutcome("excluded");
+          recordOutcome("excluded", "completed_task", {
+            provider: "calendar", id: master.id, title: master.summary || exactTask?.content,
+            recurrence: master.recurrence?.join("; "), url: calendarDiagnosticUrl(master),
+          });
           continue;
         }
         if (exactTask && (exactTask.is_deleted || exactTask.is_completed || exactTask.completed_at
@@ -3224,10 +3254,11 @@ export class Synchronizer {
           const bootstrapped = await this.persistProviderMapping({
             ...exactMapping!, projectId, calendarId: profiles[profile].calendarId,
           }, todoist);
-          recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
+          const verified = await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: bootstrapped,
             onDiagnostic: recordDiagnostic,
-          }));
+          });
+          recordOutcome(verified, undefined, calendarDetail(master, exactTask.content));
           continue;
         }
         const changes = providerRecurrenceChanges(exactTask, master, exactMapping?.syncBaseline, exactMapping);
@@ -3249,7 +3280,7 @@ export class Synchronizer {
             kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
             body: JSON.stringify({ kind: "calendar", event: master }),
           };
-          try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic)); }
+          try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic), undefined, calendarDetail(master)); }
           catch (error) {
             throw new ReconciliationItemError(error, { stage: "recurrence", taskId: exactTask.id, eventId: master.id });
           }
@@ -3303,7 +3334,7 @@ export class Synchronizer {
                 kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
                 body: JSON.stringify({ kind: "calendar", event: master }),
               };
-              try { recordOutcome(await this.applyCalendarSeries(calendarDelivery, master, todoist, recordSingleDiagnostic)); }
+              try { recordOutcome(await this.applyCalendarSeries(calendarDelivery, master, todoist, recordSingleDiagnostic), undefined, calendarDetail(master)); }
               catch (error) {
                 throw new ReconciliationItemError(error, { stage: "recurrence", taskId: exactTask.id, eventId: master.id });
               }
@@ -3316,14 +3347,16 @@ export class Synchronizer {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
             onDiagnostic: recordDiagnostic,
           });
-          recordOutcome(promotedLegacyTaskIds.has(exactTask.id) && verified === "converged" ? "repaired" : verified);
+          recordOutcome(promotedLegacyTaskIds.has(exactTask.id) && verified === "converged" ? "repaired" : verified,
+            undefined, calendarDetail(master, exactTask.content));
           continue;
         }
         if (!changes && calendarRecurrenceMatchesTodoist(master, exactTask)) {
-          recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
+          const verified = await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
             onDiagnostic: recordDiagnostic,
-          }));
+          });
+          recordOutcome(verified, undefined, calendarDetail(master, exactTask.content));
           continue;
         }
         let routeToTodoist: boolean | undefined;
@@ -3341,17 +3374,18 @@ export class Synchronizer {
               kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
               body: JSON.stringify({ kind: "calendar", event: master }),
             };
-            try { recordOutcome(await this.applyCalendarSeries(calendarDelivery, master, todoist, recordSingleDiagnostic)); }
+            try { recordOutcome(await this.applyCalendarSeries(calendarDelivery, master, todoist, recordSingleDiagnostic), undefined, calendarDetail(master)); }
             catch (error) {
               throw new ReconciliationItemError(error, { stage: "recurrence", eventId: masterEventId });
             }
             continue;
           }
           if (exactTask.due?.is_recurring && !expectedRule) {
-            recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
+            const verified = await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
               taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
               onDiagnostic: recordDiagnostic,
-            }));
+            });
+            recordOutcome(verified, undefined, calendarDetail(master, exactTask.content));
             continue;
           }
           await this.state.audit(profile, "calendar_recurrence_reconciliation_unverified", {
@@ -3371,10 +3405,11 @@ export class Synchronizer {
               event_data_extra: { old_item: exactTask } }),
           };
           await this.processTodoist(delivery, { reconciliation: true });
-          recordOutcome(await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
+          const verified = await this.verifyTodoistSeriesPair(profile, exactTask.id, master.id, calendar, todoist, {
             taskUpdatedAt: exactTask.updated_at, masterUpdated: master.updated, mapping: exactMapping,
             onDiagnostic: recordDiagnostic,
-          }));
+          });
+          recordOutcome(verified, undefined, calendarDetail(master, exactTask.content));
           continue;
         }
       }
@@ -3383,7 +3418,7 @@ export class Synchronizer {
         kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
         body: JSON.stringify({ kind: "calendar", event: master }),
       };
-      try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic)); }
+      try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic), undefined, calendarDetail(master)); }
       catch (error) {
         throw new ReconciliationItemError(error, { stage: "recurrence", eventId: masterEventId });
       }
@@ -3417,7 +3452,7 @@ export class Synchronizer {
             kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
             body: JSON.stringify({ kind: "calendar", event: continuation }),
           };
-          try { recordOutcome(await this.applyCalendarSeries(delivery, continuation, todoist, recordSingleDiagnostic)); }
+          try { recordOutcome(await this.applyCalendarSeries(delivery, continuation, todoist, recordSingleDiagnostic), undefined, calendarDetail(continuation)); }
           catch (error) {
             throw new ReconciliationItemError(error, { stage: "recurrence", eventId: linkedMasterId, taskId: mapping.taskId });
           }
@@ -3465,7 +3500,10 @@ export class Synchronizer {
             await this.state.audit(profile, "todoist_recurrence_provider_correlation_missing", {
               taskId: task.id, outcome: "unsupported", reason: "unsupported_todoist_rule",
             });
-            recordOutcome("unsupported");
+            recordOutcome("unsupported", "unsupported_todoist_rule", {
+              provider: "todoist", id: task.id, title: task.content,
+              recurrence: task.due?.string, url: task.url || `https://app.todoist.com/app/task/${encodeURIComponent(task.id)}`,
+            });
             continue;
           }
           // An exact provider-ID lookup found no linked master. Re-enter the
@@ -3493,14 +3531,14 @@ export class Synchronizer {
             // This branch began with neither a project mapping nor an exact
             // Calendar task-ID link. A now-verified pair is therefore a repair
             // even if the readback helper sees only post-write timestamps.
-            recordOutcome(verified === "converged" ? "repaired" : verified);
+            recordOutcome(verified === "converged" ? "repaired" : verified, undefined, taskDetail(task));
             continue;
           }
           const outcome = await this.recurrenceControlOutcome(profile, { taskId: task.id });
           await this.state.audit(profile, "todoist_recurrence_provider_correlation_missing", {
             taskId: task.id, outcome, reason: "supported_recurrence_projection_not_verified",
           });
-          recordOutcome(outcome);
+          recordOutcome(outcome, undefined, taskDetail(task));
           continue;
         }
         if (masterIds.length > 1) {
@@ -3572,7 +3610,7 @@ export class Synchronizer {
                 kind: "calendar", profile, mode: "aws", receivedAt, headers: {},
                 body: JSON.stringify({ kind: "calendar", event: master }),
               };
-              try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic)); }
+              try { recordOutcome(await this.applyCalendarSeries(delivery, master, todoist, recordSingleDiagnostic), undefined, calendarDetail(master)); }
               catch (error) {
                 throw new ReconciliationItemError(error, { stage: "recurrence", taskId: task.id, eventId: master.id });
               }
@@ -3595,9 +3633,10 @@ export class Synchronizer {
               event_data_extra: { old_item: task } }),
           };
           await this.processTodoist(delivery, { reconciliation: true });
-          recordOutcome(await this.verifyTodoistSeriesPair(profile, task.id, master.id, calendar, todoist, {
+          const verified = await this.verifyTodoistSeriesPair(profile, task.id, master.id, calendar, todoist, {
             taskUpdatedAt: task.updated_at, masterUpdated: master.updated, onDiagnostic: recordDiagnostic,
-          }));
+          });
+          recordOutcome(verified, undefined, calendarDetail(master, task.content));
         } else {
           const delivery: Delivery = {
             id: `snapshot-reconcile:${profile}:calendar-series:${master.id}:${receivedAt}`,

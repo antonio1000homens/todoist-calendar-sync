@@ -3266,14 +3266,18 @@ export class SnapshotReconciler {
     const nextSequence = (continuation?.sequence || 0) + 1;
 
     const finishChunk = async (next: ReconciliationContinuation, budgetDeferred = false, budgetCannotFit = false): Promise<SnapshotReconciliationResult> => {
+      const auditSummary = recurrence ? (({ details: _details, ...safe }: RecurrenceReconciliationSummary) => safe)(recurrence) : recurrence;
+      const auditContinuation = next.recurrence
+        ? { ...next, recurrence: (({ details: _details, ...safe }: RecurrenceReconciliationSummary) => safe)(next.recurrence) }
+        : next;
       await this.state.audit(profile, "todoist_snapshot_reconcile_chunk_completed", {
         processedCandidates,
         candidateLimit: maxCandidates,
-        continuation: next,
+        continuation: auditContinuation,
         taskCount: tasks.length,
         mappingCount: mappings.length,
         counts,
-        recurrence,
+        recurrence: auditSummary,
       });
       return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}), ...(budgetCannotFit ? { budgetCannotFit: true } : {}) };
     };

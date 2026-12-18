@@ -35,7 +35,23 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
     ["recurrence_unverified", "Unverified recurrences"],
   ];
   for (const [key, label] of highlights) {
-    if ((counts[key] || 0) > 0) lines.push(`${label}: ${counts[key]}`);
+    if ((counts[key] || 0) > 0) {
+      lines.push(`${label}: ${counts[key]}`);
+      if (key === "recurrence_unsupported" || key === "recurrence_excluded") {
+        const category = key === "recurrence_unsupported" ? "unsupported" : "excluded";
+        const details = (run.recurrenceDetails || []).filter(item => item.category === category);
+        const shown = details.slice(0, 5);
+        for (const item of shown) {
+          const title = slackSafe(short(item.title || `${item.provider} item ${item.id}`, 120));
+          const url = safeProviderUrl(item.url, item.provider);
+          const linked = url ? `<${url}|${title}>` : title;
+          const recurrence = item.recurrence ? ` — ${slackSafe(short(item.recurrence, 90))}` : "";
+          lines.push(`• ${linked} (${item.provider} ${slackSafe(short(item.id, 80))})${recurrence}: ${slackSafe(short(item.reason, 100))}`);
+        }
+        const omitted = Math.max(0, (counts[key] || 0) - shown.length);
+        if (omitted) lines.push(`• ${omitted} additional ${category} recurrence item(s) omitted`);
+      }
+    }
   }
   const conflicts = (counts.conflict || 0) + (counts.calendar_conflicts || 0);
   const blocked = (counts.blocked || 0) + (counts.calendar_blocked || 0);
@@ -51,7 +67,19 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
   } else if (runStatus === "succeeded") {
     lines.push("*No action required for this run.*");
   }
-  return lines.join("\n");
+  const message = lines.join("\n");
+  return message.length <= 3500 ? message : `${message.slice(0, 3460)}\n• Additional summary text omitted to fit Slack message limit`;
+}
+
+function slackSafe(value: string): string { return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+function short(value: string, max: number): string { return value.length <= max ? value : `${value.slice(0, max - 1)}…`; }
+function safeProviderUrl(value: string | undefined, provider: "todoist" | "calendar"): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    const allowed = provider === "todoist" ? ["app.todoist.com", "todoist.com"] : ["calendar.google.com", "www.google.com"];
+    return url.protocol === "https:" && allowed.includes(url.hostname) ? value.replace(/[<>|]/g, "") : undefined;
+  } catch { return undefined; }
 }
 
 /** Retrying Slack delivery never starts or modifies a reconciliation run. */

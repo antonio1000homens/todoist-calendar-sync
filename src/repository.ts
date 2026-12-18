@@ -132,6 +132,7 @@ export interface ReconciliationState {
   slackDecisionId?: string;
   lastProgressAt?: string;
   result?: Record<string, number>;
+  recurrenceDetails?: Array<{ category: "unsupported" | "excluded"; provider: "todoist" | "calendar"; id: string; title?: string; recurrence?: string; reason: string; url?: string }>;
   /** Monotonic compare-and-swap token for persisted reconciliation progress. */
   progressRevision?: number;
   unresolved?: number;
@@ -1057,7 +1058,7 @@ export class StateRepository {
 
   async addReconciliationProgress(
     profile: Profile, generation: string, counts: Record<string, number>,
-    checkpoint?: ReconciliationState["progressCheckpoint"],
+    checkpoint?: ReconciliationState["progressCheckpoint"], recurrenceDetails: NonNullable<ReconciliationState["recurrenceDetails"]> = [],
   ): Promise<void> {
     // SQS may redeliver a chunk after its checkpoint was committed. Compare
     // checkpoints in delivery order and update the aggregate with a revision
@@ -1075,17 +1076,23 @@ export class StateRepository {
       }
       const aggregate = { ...(current.result || {}) };
       for (const [name, count] of Object.entries(counts)) aggregate[name] = (aggregate[name] || 0) + count;
+      const details = [...(current.recurrenceDetails || [])];
+      const detailKeys = new Set(details.map(item => `${item.category}:${item.provider}:${item.id}`));
+      for (const item of recurrenceDetails) {
+        const detailKey = `${item.category}:${item.provider}:${item.id}`;
+        if (!detailKeys.has(detailKey) && details.length < 50) { details.push(item); detailKeys.add(detailKey); }
+      }
       const revision = current.progressRevision || 0;
       const writtenAt = now();
       try {
         await client.send(new UpdateCommand({
           TableName: this.ensureTable(), Key: key(`RECONCILE#${profile}`),
-          UpdateExpression: "SET #result = :result, lastProgressAt = :now, progressRevision = :nextRevision, expiresAt = :expiresAt"
+          UpdateExpression: "SET #result = :result, recurrenceDetails = :details, lastProgressAt = :now, progressRevision = :nextRevision, expiresAt = :expiresAt"
             + (checkpoint ? ", progressCheckpoint = :checkpoint" : "") + " REMOVE lastHealthAlertAt",
           ConditionExpression: "#pending = :true AND generation = :generation AND "
             + (current.progressRevision === undefined ? "attribute_not_exists(progressRevision)" : "progressRevision = :revision"),
           ExpressionAttributeNames: { "#pending": "pending", "#result": "result" },
-          ExpressionAttributeValues: { ":result": aggregate, ":now": writtenAt, ":expiresAt": ttl(30), ":true": true, ":generation": generation,
+          ExpressionAttributeValues: { ":result": aggregate, ":details": details, ":now": writtenAt, ":expiresAt": ttl(30), ":true": true, ":generation": generation,
             ...(current.progressRevision !== undefined ? { ":revision": revision } : {}),
             ":nextRevision": revision + 1,
             ...(checkpoint ? { ":checkpoint": { ...checkpoint, observedAt: writtenAt } } : {}) },
