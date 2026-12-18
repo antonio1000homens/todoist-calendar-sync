@@ -71,7 +71,7 @@ monthNumbers.set("sept", 9);
 
 /** Parse a Todoist projection boundary once for translation, comparison and baselines. */
 export function parseTodoistStartBoundary(value: string): TodoistStartBoundary {
-  const match = /^(.*?)\s+starting(?:\s+on)?\s+(.+?)(?=\s+(?:and\s+ending|until)\b|$)(?:\s+(?:and\s+ending|until)\b.*)?$/i.exec(value.trim());
+  const match = /^(.*?)\s+starting(?:\s+on)?\s+(.+?)(?=\s+(?:(?:and\s+)?ending|until)\b|$)(?:\s+(?:(?:and\s+)?ending|until)\b.*)?$/i.exec(value.trim());
   if (!match) return { expression: value, hasBoundary: false, invalid: false };
   const suffix = match[2].trim().replace(/,/g, "").replace(/(\d)(?:st|nd|rd|th)\b/gi, "$1");
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(suffix);
@@ -118,9 +118,24 @@ const monthNames: Record<string, number> = {
 };
 /** Shared annual phrase grammar. The date-less aliases require a verified
  * provider due anchor when comparing cadence, not the other provider's date. */
-export function parseAnnualCadence(name: string): { month?: number; dayOfMonth?: number } | undefined {
+export function parseAnnualCadence(name: string): { month?: number; months?: number[]; dayOfMonth?: number } | undefined {
   const value = name.trim().toLowerCase();
   if (["year", "yearly", "annual", "annually"].includes(value)) return {};
+  const listed = value.split(/\s*,\s*/);
+  if (listed.length > 1) {
+    const dates = listed.map((part) => {
+      const match = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)$|^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?$/.exec(part);
+      if (!match) return undefined;
+      const monthName = match[2] || match[3];
+      const month = monthNames[monthName] || Object.entries(monthNames).find(([key]) => key.slice(0, 3) === monthName)?.[1];
+      const dayOfMonth = Number(match[1] || match[4]);
+      return month && dayOfMonth >= 1 && dayOfMonth <= new Date(Date.UTC(2000, month, 0)).getUTCDate()
+        ? { month, dayOfMonth } : undefined;
+    });
+    if (dates.some((date) => !date) || new Set(dates.map((date) => date!.month)).size !== dates.length
+      || new Set(dates.map((date) => date!.dayOfMonth)).size !== 1) return undefined;
+    return { months: dates.map((date) => date!.month).sort((a, b) => a - b), dayOfMonth: dates[0]!.dayOfMonth };
+  }
   const match = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)$|^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?$/.exec(value);
   if (!match) return undefined;
   const monthName = match[2] || match[3];
@@ -362,7 +377,7 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
   if (["day", "daily"].includes(every)) frequency = "DAILY";
   else if (["week", "weekly"].includes(every)) frequency = "WEEKLY";
   else if (["month", "monthly"].includes(every)) frequency = "MONTHLY";
-  else if (annual && annual.month === undefined) frequency = "YEARLY";
+  else if (annual && annual.month === undefined && annual.months === undefined) frequency = "YEARLY";
   else if (["quarter", "quarterly"].includes(every)) { frequency = "MONTHLY"; interval = 3; }
   else if (["weekday", "workday", "weekdays"].includes(every)) {
     frequency = "WEEKLY"; byDay = ["MO", "TU", "WE", "TH", "FR"];
@@ -380,6 +395,10 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
     if (Number(anchor.date.slice(5, 7)) !== month
       || Number(anchor.date.slice(8, 10)) !== day) return decline("invalid_component");
     frequency = "YEARLY"; byMonth = [month]; byMonthDay = [day];
+  } else if (annual?.months && annual.dayOfMonth !== undefined) {
+    if (!annual.months.includes(Number(anchor.date.slice(5, 7)))
+      || Number(anchor.date.slice(8, 10)) !== annual.dayOfMonth) return decline("invalid_component");
+    frequency = "YEARLY"; byMonth = annual.months; byMonthDay = [annual.dayOfMonth];
   } else if (ordinalWeekday) {
     const weekday = dayNames[ordinalWeekday[2]];
     const position = ordinalWeekday[1] === "last" ? -1
@@ -500,10 +519,31 @@ export function compareOccurrenceSemantics(left: RecurrenceSemantics, right: Rec
   const exactFinite = Boolean(left.until && right.until && left.until === right.until
     && !left.count && !right.count && left.startDate === right.startDate
     && cadenceFields(left) === cadenceFields(right));
-  const equivalent = (fullWindow || exactFinite) && left.localTime === right.localTime && left.timeZone === right.timeZone
+  // Calendar COUNT and Todoist's inclusive ending date can encode the same
+  // finite schedule. Treat them as equivalent only when the COUNT side was
+  // fully expanded below the cap and the UNTIL side produced exactly that
+  // many same-cadence occurrences. If the count reaches the cap, or bounded
+  // expansion cannot prove every date, retain the conservative mismatch.
+  const countUntilFinite = (counted: RecurrenceSemantics, untilBounded: RecurrenceSemantics,
+    countedDates: string[], untilDates: string[]): boolean => {
+    if (!counted.count || counted.until || !untilBounded.until || untilBounded.count
+      || counted.count >= limit || counted.startDate !== untilBounded.startDate
+      || cadenceFields(counted) !== cadenceFields(untilBounded)
+      || countedDates.length !== counted.count || untilDates.length !== counted.count) return false;
+    // The bounded expander has a 160-year hard horizon. Prove that it found
+    // the first occurrence after UNTIL too; otherwise a very sparse rule
+    // could appear complete merely because its next date is beyond the cap.
+    const withNext = occurrenceDates({ ...untilBounded, until: undefined }, counted.count + 1);
+    const untilDate = untilBounded.until.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+    return withNext.length === counted.count + 1 && withNext[counted.count] > untilDate;
+  };
+  const equivalentFiniteBoundary = countUntilFinite(left, right, leftDates, rightDates)
+    || countUntilFinite(right, left, rightDates, leftDates);
+  const terminalEquivalent = fullWindow && left.count === right.count && left.until === right.until
+    || exactFinite || equivalentFiniteBoundary;
+  const equivalent = terminalEquivalent && left.localTime === right.localTime && left.timeZone === right.timeZone
     && leftDates.length === rightDates.length
-    && leftDates.every((value, index) => value === rightDates[index])
-    && left.count === right.count && left.until === right.until;
+    && leftDates.every((value, index) => value === rightDates[index]);
   return { equivalent, reason: equivalent ? "verified_equivalent" : "occurrence_mismatch", leftDates, rightDates };
 }
 

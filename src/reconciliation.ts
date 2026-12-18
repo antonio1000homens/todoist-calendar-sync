@@ -19,7 +19,7 @@ import { logEvent } from "./observability.js";
 import { hasLegacyRawMetadata, mirroredMetadataMatches, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { historicalOccurrenceCompletionIdentityFailure } from "./historical-occurrence-completion.js";
 import { COMPLETED_TASK_GRACE_MS, terminalCompletionDecision } from "./completed-history-policy.js";
-import { finiteSeriesHasNoFutureLiveInstances } from "./terminal-series-retirement.js";
+import { finiteSeriesHasNoFutureLiveInstances, hasFiniteCalendarRecurrence } from "./terminal-series-retirement.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, ProviderSyncBaseline, ReconciliationContinuation,
   CompletedCalendarProjection, RecurrenceReconciliationSummary, TodoistTask } from "./types.js";
 
@@ -99,6 +99,7 @@ type ReconcileOutcome =
   | "created"
   | "blocked"
   | "conflict"
+  | "unverified"
   | "completed_retained"
   | "completed_retired"
   | "orphan_retired"
@@ -299,6 +300,7 @@ function emptyCounts(): Record<ReconcileOutcome, number> {
     created: 0,
     blocked: 0,
     conflict: 0,
+    unverified: 0,
     completed_retained: 0,
     completed_retired: 0,
     orphan_retired: 0,
@@ -1213,9 +1215,12 @@ export class SnapshotReconciler {
       return true;
     };
     const readProviderEvidence = async () => {
-      const [liveTask, master, mappedEvent, instances, timeZone, linkedEvents, project] = await Promise.all([
+      // Terminal retention applies only to finite schedules. Avoid expanding an
+      // open-ended recurrence just to prove that it is not terminal.
+      const master = await this.currentEvent(clients.calendar, mapping.masterEventId!);
+      if (!master || !hasFiniteCalendarRecurrence(master)) return undefined;
+      const [liveTask, mappedEvent, instances, timeZone, linkedEvents, project] = await Promise.all([
         this.currentTask(clients.todoist, mapping.taskId),
-        this.currentEvent(clients.calendar, mapping.masterEventId!),
         this.currentEvent(clients.calendar, mapping.eventId),
         clients.calendar.listEventInstances(mapping.masterEventId!),
         clients.calendar.getTimeZone(),
@@ -2972,7 +2977,7 @@ export class SnapshotReconciler {
         taskId: task.id,
         candidateEventIds: error.eventIds,
       });
-      return "conflict";
+      return "unverified";
     }
     // A native linked series is reconciled by the recurrence pass. Never
     // compare its historical DTSTART to today's outstanding Todoist due
@@ -2993,7 +2998,7 @@ export class SnapshotReconciler {
           taskId: task.id, candidateEventIds: compatible.map(candidate => candidate.master.id).sort(),
           reason: "multiple_exact_compatible_calendar_events",
         });
-        return "conflict";
+        return "unverified";
       }
       if (compatible.length === 1) {
         discoveredCandidate = compatible[0];
@@ -3054,7 +3059,7 @@ export class SnapshotReconciler {
           await this.state.audit(profile, "todoist_snapshot_reconcile_candidate_changed", {
             taskId: task.id, candidateEventIds: [discoveredCandidate.master.id, discoveredCandidate.event.id],
           });
-          return "conflict";
+          return "unverified";
         }
         discoveredCandidate = refreshed[0];
         existing = discoveredCandidate.master;

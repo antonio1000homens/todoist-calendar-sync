@@ -5,7 +5,9 @@ import { googleCredentials, profileForTodoistProject, profiles, todoistToken } f
 import { deleteMappingComments } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
-import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
+import { SafeProviderReplayError } from "./safe-provider-replay.js";
+import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer,
+  todoistStandaloneCalendarEventId, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
 import { hasGuardedRecoveryDispatchCandidate } from "./guarded-recovery-dispatch.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { executePhaseBNativeMove } from "./todoist-phase-b-native-move-executor.js";
@@ -14,7 +16,6 @@ import {
   calendarRecurrenceMatchesTodoist,
   recurrenceEffectiveStart,
   recurrenceOriginalStart,
-  selectTodoistCurrentInstance,
   todoistRecurrenceToRrule,
 } from "./todoist-recurrence.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, TodoistTask, TodoistWebhookPayload } from "./types.js";
@@ -93,6 +94,32 @@ function matchingRecurringInstance(instances: CalendarEvent[], task: TodoistTask
   const matches = active.filter((instance) => normalizedOccurrenceStart(eventStart(instance)) === desired
     || normalizedOccurrenceStart(eventEffectiveStart(instance)) === desired);
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+function taskOccurrenceWindow(task: TodoistTask): { start: string; end: string } {
+  const due = task.due?.datetime || task.due?.date;
+  const dueMs = due ? Date.parse(due) : Number.NaN;
+  const startMs = dueMs - 24 * 60 * 60_000;
+  const endMs = dueMs + 3 * 366 * 24 * 60 * 60_000;
+  const start = new Date(startMs);
+  const end = new Date(endMs);
+  if (!Number.isFinite(dueMs) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()))
+    throw new Error(`Cannot establish a bounded Calendar occurrence window for Todoist task ${task.id}`);
+  return {
+    start: start.toISOString(),
+    end: end.toISOString(),
+  };
+}
+
+async function listCurrentTaskOccurrences(
+  calendar: GoogleCalendar,
+  masterId: string,
+  task: TodoistTask,
+): Promise<CalendarEvent[]> {
+  if (typeof calendar.listInstancesInWindow !== "function")
+    throw new Error(`Bounded Calendar occurrence inventory is unavailable for Todoist task ${task.id}`);
+  const window = taskOccurrenceWindow(task);
+  return calendar.listInstancesInWindow(masterId, window.start, window.end);
 }
 
 function calendarSeriesProjection(master: CalendarEvent, task: TodoistTask): CalendarEvent {
@@ -796,11 +823,33 @@ export class ProjectAwareSynchronizer {
     // Project moves preflight destination ambiguity before deleting the source.
     // Reuse that result instead of doing a second identity lookup after deletion.
     const approved = destinationCandidate?.approvedExisting;
+    const deterministicStandaloneId = !todoistRecurring && !approved && !destinationCandidate?.linkedEvent
+      ? todoistStandaloneCalendarEventId(destinationProfile, task.id) : undefined;
     let existingEvent = approved
       ? await clients.calendar.getEvent(approved.id)
       : destinationCandidate
         ? destinationCandidate.linkedEvent
-        : await clients.calendar.findByTodoistTaskId(task.id);
+        : undefined;
+    // Prefer the exact ID used by normal Todoist projection creation. This
+    // recovers a Calendar POST whose mapping-comment write was interrupted,
+    // even if an older cancelled alias makes the task-ID lookup ambiguous.
+    if (!approved && !destinationCandidate && deterministicStandaloneId) {
+      try {
+        const exact = await clients.calendar.getEvent(deterministicStandaloneId);
+        if (exact.id !== deterministicStandaloneId || exact.status !== "confirmed"
+          || exact.recurrence?.length || exact.recurringEventId
+          || exact.extendedProperties?.shared?.taskId !== task.id
+          || !hasCanonicalState(exact, task)) {
+          throw new Error("Deterministic Calendar event ID is owned by a different or changed object");
+        }
+        existingEvent = exact;
+      } catch (error) {
+        if (Number((error as { status?: number }).status) !== 404) throw error;
+        existingEvent = await clients.calendar.findByTodoistTaskId(task.id);
+      }
+    } else if (!approved && !destinationCandidate) {
+      existingEvent = await clients.calendar.findByTodoistTaskId(task.id);
+    }
     if (await this.state.syncBlocked(destinationProfile, { taskId: task.id, eventId: existingEvent?.id || approved?.id })) {
       await this.state.audit(destinationProfile, "todoist_project_create_sync_control_blocked", { taskId: task.id, eventId: existingEvent?.id });
       return undefined;
@@ -824,13 +873,28 @@ export class ProjectAwareSynchronizer {
     if (!approved && existingEvent?.status === "cancelled") existingEvent = undefined;
     const calendarWriteRequired = !existingEvent || !hasCanonicalState(existingEvent, task)
       || Boolean(requestedRrule && !calendarRuleMatches(existingEvent, requestedRrule));
-    const stored = existingEvent && !calendarWriteRequired
-      ? existingEvent
-      : approved
-        ? await clients.calendar.upsertEventIfUnchanged(
-          toCalendarEvent(task, existingEvent), approved.id, approved.etag,
-        )
-        : await clients.calendar.upsertEvent(toCalendarEvent(task, existingEvent), existingEvent?.id);
+    const desiredEvent = toCalendarEvent(task, existingEvent);
+    if (deterministicStandaloneId && !existingEvent) desiredEvent.id = deterministicStandaloneId;
+    let stored: CalendarEvent;
+    if (existingEvent && !calendarWriteRequired) stored = existingEvent;
+    else if (approved) stored = await clients.calendar.upsertEventIfUnchanged(
+      desiredEvent, approved.id, approved.etag,
+    );
+    else {
+      try {
+        stored = await clients.calendar.upsertEvent(desiredEvent, existingEvent?.id);
+      } catch (error) {
+        if (!deterministicStandaloneId || Number((error as { status?: number }).status) !== 409) throw error;
+        const exact = await clients.calendar.getEvent(deterministicStandaloneId);
+        if (exact.id !== deterministicStandaloneId || exact.status !== "confirmed"
+          || exact.recurrence?.length || exact.recurringEventId
+          || exact.extendedProperties?.shared?.taskId !== task.id
+          || !hasCanonicalState(exact, task)) {
+          throw new Error("Deterministic Calendar event ID conflict is not owned by the current Todoist task");
+        }
+        stored = exact;
+      }
+    }
     if (calendarWriteRequired) await this.state.recordMutation(destinationProfile);
     if (requestedRrule && !calendarRuleMatches(stored, requestedRrule)) {
       let rollback = "unavailable";
@@ -866,7 +930,10 @@ export class ProjectAwareSynchronizer {
     }
     const todoistRrule = Boolean(requestedRrule);
     let active: CalendarEvent | undefined;
-    if (todoistRrule) active = selectTodoistCurrentInstance(await clients.calendar.listInstances(stored.id), task);
+    if (todoistRrule) {
+      const instances = await listCurrentTaskOccurrences(clients.calendar, stored.id, task);
+      active = matchingRecurringInstance(instances, task);
+    }
     const projectId = task.project_id || profiles[destinationProfile].todoistProjectId;
     if (todoistRrule && !active) {
       throw new Error(`Calendar recurrence ${stored.id} has no visible current instance for Todoist task ${task.id}`);
@@ -881,9 +948,18 @@ export class ProjectAwareSynchronizer {
       masterEventId: todoistRrule ? stored.id : undefined,
       updatedAt: new Date().toISOString(),
     };
-    const nextMapping = await this.delegate.persistProviderMapping(
-      draftMapping, clients.todoist, undefined, undefined, active,
-    );
+    let nextMapping: Mapping;
+    try {
+      nextMapping = await this.delegate.persistProviderMapping(
+        draftMapping, clients.todoist, undefined, undefined, active,
+      );
+    } catch (error) {
+      if (!deterministicStandaloneId) throw error;
+      throw new SafeProviderReplayError(
+        `Calendar and Todoist mapping readback needs retry for task ${task.id}`,
+        { cause: error },
+      );
+    }
     await this.state.recordMutation(destinationProfile);
     await this.state.audit(destinationProfile, "todoist_project_projection_created", {
       taskId: task.id,
@@ -957,7 +1033,7 @@ export class ProjectAwareSynchronizer {
     }
     if (!destinationMaster) destinationMaster = await destinationClients.calendar.upsertEvent(calendarSeriesProjection(sourceMaster, task));
 
-    const instances = await destinationClients.calendar.listInstances(destinationMaster.id);
+    const instances = await listCurrentTaskOccurrences(destinationClients.calendar, destinationMaster.id, task);
     const active = matchingRecurringInstance(instances, task);
     if (!active) throw new Error(`Moved Calendar recurrence ${destinationMaster.id} has no instance matching Todoist task ${task.id}`);
     return { mapping: {

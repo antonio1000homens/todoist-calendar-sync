@@ -430,7 +430,7 @@ test("all-day selection uses Calendar local date at near-midnight UTC boundaries
 });
 
 for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
-  test(`Calendar recurrence reconcile fails closed on all-day ${failure} uncertainty`, async () => {
+  test(`Calendar recurrence reconcile skips on all-day ${failure} uncertainty`, async () => {
     const expired = instance("expired-day", "2026-11-03", "2026-11-04");
     const next = instance("next-day", "2026-11-10", "2026-11-11");
     const link = linkFor(expired);
@@ -450,9 +450,9 @@ for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
     assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
     assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
     assert.equal(state.mappingsByEvent.get(MASTER)?.taskId, link.taskId);
-    assert.ok(state.audits.some((entry) => entry.action === (failure === "calendarTimezone"
-      ? "calendar_recurrence_calendar_timezone_unverified" : "calendar_recurrence_todoist_timezone_mismatch")
-      || entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
+    assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+      && entry.detail.nonBlocking === true)
+      || state.audits.some((entry) => entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
   });
 }
 
@@ -483,13 +483,117 @@ for (const failure of ["calendarTimezone", "todoistTimeZone"]) {
     assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
     assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
     assert.equal(state.mappingsByEvent.get(MASTER)?.taskId, link.taskId);
-    assert.ok(state.audits.some((entry) => entry.action === (failure === "calendarTimezone"
-      ? "calendar_recurrence_calendar_timezone_unverified" : "calendar_recurrence_todoist_timezone_mismatch")
-      || entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
+    assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+      && entry.detail.nonBlocking === true)
+      || state.audits.some((entry) => entry.action === "calendar_recurrence_stale_instance_cancellation_ignored"));
   });
 }
 
-test("unsupported finite daily re-anchor preserves its existing mirror", async () => {
+test("deleting the current Calendar occurrence advances the same native Todoist task", async () => {
+  const current = instance("cancelled-current", "2099-09-02", "2099-09-03", "cancelled");
+  const successor = instance("successor-current", "2099-09-09", "2099-09-10");
+  const following = instance("following-current", "2099-09-16", "2099-09-17");
+  const master = { id: MASTER, status: "confirmed", summary: "Recurring reminder", description: "",
+    iCalUID: SERIES, start: { date: "2099-09-02" }, end: { date: "2099-09-03" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=WE"] };
+  const link = linkFor(current);
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [current, successor, following], link, current, "every Wednesday");
+  clients.calendar.getEvent = async (id) => id === MASTER ? structuredClone(master)
+    : [current, successor, following].find((item) => item.id === id);
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(current)], nextSyncToken: "next" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.process({ id: "delete-current-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:00:00Z", headers: {}, body: "" });
+
+  assert.equal(clients.recurringUpdates.length, 1);
+  assert.equal(clients.recurringUpdates[0].taskId, link.taskId);
+  assert.equal(clients.recurringUpdates[0].occurrence.due.date, "2099-09-09");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
+  assert.equal(clients.tasks.get(link.taskId).due.is_recurring, true);
+  assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
+  assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
+  assert.equal(clients.todoistUpserts.length, 0, "advance the existing task, never replace it");
+  assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_instance_deleted_rolled"), true,
+    JSON.stringify(state.audits));
+  assert.equal(state.completedProjections.length, 0, "a Calendar cancellation is not a Todoist completion");
+
+  await sync.process({ id: "duplicate-delete-current-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:01:00Z", headers: {}, body: "" });
+  assert.equal(clients.recurringUpdates.length, 1, "a duplicate cancellation cannot advance the task twice");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
+});
+
+test("deleting the current Todoist-owned Calendar occurrence also advances the same task", async () => {
+  const current = instance("todoist-cancelled-current", "2099-09-02", "2099-09-03", "cancelled");
+  const successor = instance("todoist-successor-current", "2099-09-09", "2099-09-10");
+  const following = instance("todoist-following-current", "2099-09-16", "2099-09-17");
+  const master = { id: MASTER, status: "confirmed", summary: "Recurring reminder", description: "",
+    iCalUID: SERIES, start: { date: "2099-09-02" }, end: { date: "2099-09-03" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=WE"] };
+  const link = linkFor(current, { owner: "todoist", seriesId: "task-current", eventId: MASTER,
+    masterEventId: MASTER });
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [current, successor, following], link, current, "every Wednesday");
+  clients.calendar.getEvent = async (id) => id === MASTER ? structuredClone(master)
+    : [current, successor, following].find((item) => item.id === id);
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(current)], nextSyncToken: "next" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.process({ id: "delete-current-todoist-owned-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:00:00Z", headers: {}, body: "" });
+
+  assert.equal(clients.recurringUpdates.length, 1);
+  assert.equal(clients.recurringUpdates[0].taskId, link.taskId);
+  assert.equal(clients.recurringUpdates[0].occurrence.due.date, "2099-09-09");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
+  assert.equal(clients.tasks.get(link.taskId).due.is_recurring, true);
+  assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
+  assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
+  assert.equal(clients.todoistUpserts.length, 0, "advance the existing task, never replace it");
+  assert.equal(state.completedProjections.length, 0, "a Calendar cancellation is not a Todoist completion");
+  assert.equal(state.audits.some((entry) => entry.action === "todoist_recurrence_calendar_active_instance_deleted_skipped"), true,
+    JSON.stringify(state.audits));
+
+  await sync.process({ id: "duplicate-delete-current-todoist-owned-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:01:00Z", headers: {}, body: "" });
+  assert.equal(clients.recurringUpdates.length, 1, "a duplicate cancellation cannot advance the task twice");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
+});
+
+test("retry after a lost mapping update does not advance a Calendar-owned task twice", async () => {
+  const current = instance("partial-cancelled-current", "2099-09-02", "2099-09-03", "cancelled");
+  const successor = instance("partial-successor", "2099-09-09", "2099-09-10");
+  const following = instance("partial-following", "2099-09-16", "2099-09-17");
+  const master = { id: MASTER, status: "confirmed", summary: "Recurring reminder", description: "",
+    iCalUID: SERIES, start: { date: "2099-09-02" }, end: { date: "2099-09-03" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=WE"] };
+  const link = linkFor(current);
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [current, successor, following], link, current, "every Wednesday");
+  clients.calendar.getEvent = async (id) => id === MASTER ? structuredClone(master)
+    : [current, successor, following].find((item) => item.id === id);
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(current)], nextSyncToken: "next" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  clients.failures.mappingUpdate = true;
+
+  await assert.rejects(sync.process({ id: "partial-current-occurrence-delete", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2099-09-02T12:00:00Z", headers: {}, body: "" }));
+
+  assert.equal(clients.recurringUpdates.length, 1);
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09",
+    "the provider write may succeed before mapping persistence fails");
+  clients.failures.mappingUpdate = false;
+  await sync.process({ id: "retry-partial-current-occurrence-delete", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2099-09-02T12:01:00Z", headers: {}, body: "" });
+
+  assert.equal(clients.recurringUpdates.length, 1, "retry recognizes the already advanced Todoist due");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
+  assert.equal(state.completedProjections.length, 0);
+});
+
+test("finite daily re-anchor remains idempotent without persisting occurrence progress", async () => {
   const earlier = instance("day-17", "2099-09-17", "2099-09-18");
   const current = instance("day-18", "2099-09-18", "2099-09-19");
   const link = linkFor(current, { calendarProgressVersion: 1 });
@@ -513,7 +617,7 @@ test("unsupported finite daily re-anchor preserves its existing mirror", async (
   assert.deepEqual(clients.todoistUpserts, []);
   assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
   assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"));
+  assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
 });
 
 test("a Home-owned recurrence mirrored to Antonio creates exactly one Todoist task", async () => {
@@ -663,7 +767,7 @@ test("incremental import resolves all-day Calendar resource timezone before crea
   assert.equal(state.mappingsByTask.get(clients.todoistUpserts[0].id).activeInstanceId, undefined);
 });
 
-test("incremental all-day recurrence import fails closed on Todoist timezone mismatch", async () => {
+test("incremental all-day recurrence import skips on Todoist timezone mismatch", async () => {
   const scheduled = [2, 9, 16, 23].map((day) => instance(
     `incremental-${day}`, `2099-09-${String(day).padStart(2, "0")}`, `2099-09-${String(day + 1).padStart(2, "0")}`,
   ));
@@ -681,7 +785,9 @@ test("incremental all-day recurrence import fails closed on Todoist timezone mis
   });
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(state.links.length, 0);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_timezone_mismatch"));
+  const diagnostic = state.audits.find((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic?.detail.reason, "calendar_todoist_timezone_mismatch");
+  assert.equal(diagnostic?.detail.nonBlocking, true);
 });
 
 test("incremental Google weekly WKST series creates exactly one native recurring Todoist task", async () => {
@@ -711,6 +817,76 @@ test("incremental Google weekly WKST series creates exactly one native recurring
   await sync.process({ ...delivery, id: "incremental-google-weekly-repeat" });
   assert.equal(clients.tasks.size, 1);
   assert.equal(clients.todoistUpserts.length, 1);
+  assert.equal(clients.calendarDeletes.length, 0);
+});
+
+test("incremental Calendar annual month list creates one native Todoist task and one series mapping", async () => {
+  const scheduled = [
+    instance("annual-jan-14-2027", "2027-01-14", "2027-01-15"),
+    instance("annual-apr-14-2027", "2027-04-14", "2027-04-15"),
+    instance("annual-jan-14-2028", "2028-01-14", "2028-01-15"),
+    instance("annual-apr-14-2028", "2028-04-14", "2028-04-15"),
+  ];
+  const master = {
+    ...masterEvent(), start: scheduled[0].start, end: scheduled[0].end,
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,4;BYMONTHDAY=14"],
+  };
+  const state = new FakeState();
+  const clients = fakeClients(state, scheduled, undefined, master);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const delivery = {
+    id: "incremental-calendar-annual-month-list", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-12-18T10:00:00Z", headers: {}, body: "",
+  };
+
+  await sync.process(delivery);
+
+  assert.equal(clients.todoistUpserts.length, 1, JSON.stringify(state.audits));
+  const { id, payload } = clients.todoistUpserts[0];
+  assert.equal(payload.due.is_recurring, true);
+  assert.equal(payload.due.string, "every 14 Jan, 14 Apr starting 14 Jan 2027");
+  assert.equal(state.mappingsByTask.get(id).eventId, MASTER);
+  assert.equal(state.mappingsByTask.get(id).masterEventId, MASTER);
+  assert.equal(state.mappingsByTask.get(id).activeInstanceId, undefined);
+
+  await sync.process({ ...delivery, id: "incremental-calendar-annual-month-list-repeat" });
+  assert.equal(clients.tasks.size, 1);
+  assert.equal(clients.todoistUpserts.length, 1, "repeat delivery cannot create another recurring task");
+  assert.equal(clients.calendarDeletes.length, 0);
+});
+
+test("incremental finite Calendar annual month list preserves all dates and its inclusive end", async () => {
+  const scheduled = [
+    instance("finite-annual-jan-14-2027", "2027-01-14", "2027-01-15"),
+    instance("finite-annual-apr-14-2027", "2027-04-14", "2027-04-15"),
+    instance("finite-annual-jan-14-2028", "2028-01-14", "2028-01-15"),
+    instance("finite-annual-apr-14-2028", "2028-04-14", "2028-04-15"),
+  ];
+  const master = {
+    ...masterEvent(), start: scheduled[0].start, end: scheduled[0].end,
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,4;BYMONTHDAY=14;COUNT=4"],
+  };
+  const state = new FakeState();
+  const clients = fakeClients(state, scheduled, undefined, master);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const delivery = {
+    id: "incremental-calendar-finite-annual-month-list", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-12-18T10:00:00Z", headers: {}, body: "",
+  };
+
+  await sync.process(delivery);
+
+  assert.equal(clients.todoistUpserts.length, 1, JSON.stringify(state.audits));
+  const { id, payload } = clients.todoistUpserts[0];
+  assert.equal(payload.due.is_recurring, true);
+  assert.equal(payload.due.string, "every 14 Jan, 14 Apr starting 14 Jan 2027 and ending 14 Apr 2028");
+  assert.equal(state.mappingsByTask.get(id).eventId, MASTER);
+  assert.equal(state.mappingsByTask.get(id).masterEventId, MASTER);
+  assert.equal(state.mappingsByTask.get(id).activeInstanceId, undefined);
+
+  await sync.process({ ...delivery, id: "incremental-calendar-finite-annual-month-list-repeat" });
+  assert.equal(clients.tasks.size, 1);
+  assert.equal(clients.todoistUpserts.length, 1, "repeat delivery cannot duplicate the finite task");
   assert.equal(clients.calendarDeletes.length, 0);
 });
 

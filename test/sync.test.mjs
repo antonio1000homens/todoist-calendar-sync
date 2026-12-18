@@ -193,8 +193,113 @@ function candidateSyncFixture(task, event, initialComments = []) {
       return structuredClone(value);
     },
   };
-  return { sync: new Synchronizer(state, undefined, async () => ({ calendar, todoist })), audits, comments, events, effects, calendar };
+  return { sync: new Synchronizer(state, undefined, async () => ({ calendar, todoist })), audits, comments, events, effects, calendar, todoist };
 }
+
+test("an unsupported new Todoist recurrence does not create a one-off Calendar projection", async () => {
+  const task = { id: "unsupported-relative-task", project_id: profiles.home.todoistProjectId,
+    content: "Water plants", description: "", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-11", string: "every! 3 days", is_recurring: true } };
+  const unrelated = { id: "unrelated-event", status: "confirmed", summary: "Other item",
+    start: { date: "2099-01-11" }, end: { date: "2099-01-12" } };
+  const fixture = candidateSyncFixture(task, unrelated);
+  let calendarCreates = 0;
+  fixture.calendar.upsertEvent = async () => {
+    calendarCreates += 1;
+    return { id: "incorrect-one-off", status: "confirmed" };
+  };
+
+  await fixture.sync.process({ id: "unsupported-relative-create", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:added", event_data: task }) });
+
+  assert.equal(calendarCreates, 0);
+  assert.equal(fixture.comments.length, 0);
+  assert.ok(fixture.audits.some(entry => entry.action === "todoist_recurrence_unsupported_rule"
+    && entry.detail.outcome === "source_left_unchanged" && entry.detail.nonBlocking === true));
+});
+
+test("an unsupported recurrence update preserves its existing linked Calendar mirror", async () => {
+  const taskId = "unsupported-existing-series-task";
+  const task = { id: taskId, project_id: profiles.home.todoistProjectId,
+    content: "Water plants", description: "Keep the established mirror", updated_at: "2098-12-02T12:00:00Z",
+    due: { date: "2099-01-11", string: "every! 3 days", is_recurring: true } };
+  const master = { id: "unsupported-existing-series-master", status: "confirmed", etag: "master-v1",
+    summary: task.content, description: task.description,
+    start: { date: "2099-01-11" }, end: { date: "2099-01-12" }, recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId, syncTaskId: taskId, syncSchemaVersion: "2",
+      syncProfile: "home", syncCalendarId: profiles.home.calendarId, syncEventId: "unsupported-existing-series-master",
+      syncMasterEventId: "unsupported-existing-series-master", syncSeriesId: taskId,
+      todoistPhaseBVersion: "1" } } };
+  const priorTask = { ...task, updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-10", string: "every day", is_recurring: true } };
+  const mappingComment = { id: "existing-series-mapping", project_id: task.project_id,
+    content: serializeMappingComment({ profile: "home", projectId: task.project_id, taskId,
+      eventId: master.id, seriesId: taskId, masterEventId: master.id, todoistPhaseBVersion: 1,
+      syncedDue: "2099-01-10", mappingRevision: 1, updatedAt: "2098-12-01T12:00:00.000Z" }, task.project_id) };
+  const fixture = candidateSyncFixture(task, master, [mappingComment]);
+  fixture.calendar.upsertEvent = async () => { throw new Error("unsupported recurrence must not rewrite the existing mirror"); };
+  fixture.calendar.deleteEvent = async () => { throw new Error("unsupported recurrence must not delete the existing mirror"); };
+  const beforeMaster = structuredClone(master);
+  const beforeComment = structuredClone(mappingComment);
+
+  await fixture.sync.process({ id: "unsupported-existing-series-update", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-02T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { update_intent: "item_updated", old_item: priorTask } }) });
+
+  assert.deepEqual(fixture.events.get(master.id), beforeMaster);
+  assert.deepEqual(fixture.comments, [beforeComment]);
+  assert.equal(fixture.effects.correlationWrites, 0);
+  assert.equal(fixture.effects.commentWrites, 0);
+  assert.ok(fixture.audits.some(entry => entry.action === "todoist_recurrence_unsupported_rule"
+    && entry.detail.eventId === master.id && entry.detail.existingMirrorPreserved === true
+    && entry.detail.outcome === "source_left_unchanged" && entry.detail.nonBlocking === true));
+  assert.equal(fixture.audits.some(entry => /conflict|review/i.test(entry.action)), false);
+});
+
+test("ordinary one-off creation retries a failed mapping comment against the same Calendar event", async () => {
+  const task = { id: "one-off-create-retry", project_id: profiles.home.todoistProjectId,
+    content: "Renew passport", description: "Gather documents", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-11" } };
+  const unrelated = { id: "unrelated-retry-event", status: "confirmed", summary: "Other item",
+    start: { date: "2099-01-11" }, end: { date: "2099-01-12" } };
+  const fixture = candidateSyncFixture(task, unrelated);
+  let calendarCreates = 0;
+  let failNextCommentWrite = true;
+  fixture.calendar.upsertEvent = async (event, existingId) => {
+    calendarCreates += 1;
+    assert.equal(existingId, undefined);
+    const stored = { ...structuredClone(event), id: event.id, status: "confirmed", etag: "event-v1" };
+    fixture.events.set(stored.id, stored);
+    return structuredClone(stored);
+  };
+  // Inject the failure at the provider boundary after the Calendar POST has
+  // committed; the next delivery must finish the exact same pair.
+  const upsertProjectComment = fixture.todoist.upsertProjectComment;
+  fixture.todoist.upsertProjectComment = async (...args) => {
+    if (failNextCommentWrite) {
+      failNextCommentWrite = false;
+      await upsertProjectComment(...args);
+      throw new Error("simulated lost response after mapping comment commit");
+    }
+    return upsertProjectComment(...args);
+  };
+  const delivery = { id: "ordinary-one-off-create", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:added", event_data: task }) };
+
+  await assert.rejects(fixture.sync.process(delivery), { name: "SafeProviderReplayError" });
+  assert.equal(calendarCreates, 1);
+  assert.equal(fixture.comments.length, 1, "the mapping comment committed before its response was lost");
+  await fixture.sync.process(delivery);
+
+  assert.equal(calendarCreates, 1, "retry reuses the deterministic Calendar event");
+  assert.equal(fixture.comments.length, 1);
+  const mapping = JSON.parse(fixture.comments[0].content.split("\n")[1]);
+  assert.equal(mapping.taskId, task.id);
+  assert.equal(mapping.eventId, [...fixture.events.keys()].find(id => id !== unrelated.id));
+});
 
 test("Todoist incremental sync recovers an untagged exact Calendar counterpart", async () => {
   const task = { id: "unmapped-task", project_id: profiles.home.todoistProjectId, content: "Existing appointment",
@@ -876,7 +981,7 @@ test("preserves the original RRULE anchor when Todoist advances to its next occu
   assert.equal(hasCanonicalState(master, advanced), true);
 });
 
-test("uses rolling fallback for Todoist recurrence expressions without a lossless RRULE mapping", () => {
+test("does not translate Todoist recurrence expressions without a lossless RRULE mapping", () => {
   const completionRelative = { id: "task-relative", content: "Water plants", due: { date: "2026-09-01", string: "every! 3 days", is_recurring: true } };
   const ordinal = { id: "task-ordinal", content: "Report", due: { date: "2026-09-01", string: "every 1st monday", is_recurring: true } };
   assert.equal(todoistRecurrenceToRrule(completionRelative), undefined);
@@ -1201,14 +1306,14 @@ test("a stale due-bearing Todoist webhook uses current task state and cannot rec
   assert.ok(audits.includes("todoist_calendar_skipped_undated"));
 });
 
-test("pending cancelled annual reset creates a NEW yearly master without reusing deleted Calendar aliases",async()=>{
+test("pending cancelled annual reset preserves a verified master while its instance listing catches up",async()=>{
   const task={
     id:"task-annual-after-reset",content:"Annual celebration",description:"",
     project_id:profiles.home.todoistProjectId,is_completed:false,is_deleted:false,
     updated_at:"2026-11-07T16:00:00Z",
     due:{date:"2027-08-16",is_recurring:true,string:"every year"},
   };
-  let lease=false, mapping, link, completion=0, created=0;
+  let lease=false, mapping, link, completion=0, created=0, instanceReads=0, deletes=0;
   let receipt={profile:"home",taskId:task.id,oldEventId:"old-cancelled",
     operationId:"failed-repair",sourceUpdatedAt:task.updated_at,sourceDueDate:task.due.date,status:"pending"};
   const logs=[];
@@ -1249,6 +1354,8 @@ test("pending cancelled annual reset creates a NEW yearly master without reusing
     },
     async listInstances(id){
       assert.equal(id,"new-yearly-master");
+      instanceReads++;
+      if(instanceReads===1)return [];
       return [{
         id:"new-yearly-master_20270816",status:"confirmed",recurringEventId:id,
         summary:task.content,description:"",start:{date:task.due.date},
@@ -1258,21 +1365,32 @@ test("pending cancelled annual reset creates a NEW yearly master without reusing
     async listInstancesInWindow(id){
       return this.listInstances(id);
     },
+    async deleteEventIfUnchanged(){deletes++;},
   };
   const todoist={async listProjectComments(){return [];},async getTask(id){assert.equal(id,task.id);return structuredClone(task);}};
   const sync=new Synchronizer(state,undefined,async()=>({calendar,todoist}));
-  await sync.process({id:"annual-update",kind:"todoist",profile:"home",mode:"aws",
+  const delivery={id:"annual-update",kind:"todoist",profile:"home",mode:"aws",
     headers:{},receivedAt:"2026-11-07T16:00:01Z",
     body:JSON.stringify({event_name:"item:updated",event_data:task,
-      event_data_extra:{old_item:{...task,due:{...task.due,is_recurring:false}}}})});
+      event_data_extra:{old_item:{...task,due:{...task.due,is_recurring:false}}}})};
+  await assert.rejects(sync.process(delivery),{name:"SafeProviderReplayError"});
   assert.equal(created,1);
+  assert.equal(deletes,0,"a verified Calendar master is retained while instance visibility catches up");
+  assert.equal(master.id,"new-yearly-master");
+  assert.ok(logs.some(x=>x.action==="todoist_recurrence_calendar_instance_unresolved"
+    && x.details.masterPreserved===true && x.details.outcome==="retryable"));
+
+  await sync.process(delivery);
+  assert.equal(created,1);
+  assert.equal(instanceReads,2);
   assert.equal(completion,1);
   assert.equal(receipt,undefined);
   assert.equal(mapping.eventId,"new-yearly-master");
   assert.equal(mapping.recurrenceOwner,undefined);
   assert.equal(mapping.taskId,task.id);
   assert.equal(lease,false);
-  assert.ok(logs.some(x=>x.action==="todoist_created_calendar"));
+  assert.ok(logs.some(x=>x.action==="todoist_noop_canonical_state"),
+    "the retry completes correlation against the already-created Calendar master");
 });
 
 test("pending annual recovery refuses to recreate a Calendar event if the user changes its due date",async()=>{

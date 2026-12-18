@@ -416,6 +416,15 @@ test("explicit exclusions are reported without unresolved issues", () => {
   assert.doesNotMatch(message, /Blocked items|Action required/);
 });
 
+test("ambiguous candidate diagnostics are visible without making a reconciliation require review", () => {
+  const message = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
+    result: { unverified: 2, conflict: 0, blocked: 0 } }));
+  assert.match(message, /Preserved with unverified candidate match: 2/);
+  assert.match(message, /Unresolved issues: 0/);
+  assert.doesNotMatch(message, /Needs review|Action required|Blocked items/);
+  assert.match(message, /No action required for this run/);
+});
+
 test('expected grace and successful bounded cleanup appear in durable successful outcome without action required', async t=>{
   const calls=fakeSlack(t);
   const state=new StateRepository();

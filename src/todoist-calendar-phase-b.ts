@@ -69,7 +69,13 @@ function familyFor(semantic: RecurrenceSemantics): TodoistPhaseBFamily | undefin
     const anchoredDate = !semantic.byMonth?.length && !semantic.byMonthDay?.length;
     const explicitDate = semantic.byMonth?.length === 1 && semantic.byMonthDay?.length === 1
       && semantic.byMonth[0] === month && semantic.byMonthDay[0] === day;
-    if (!leapDay && (anchoredDate || explicitDate)) return "fixed_annual_date";
+    const listedMonths = semantic.byMonth?.length && semantic.byMonthDay?.length === 1
+      && semantic.byMonthDay[0] === day && semantic.byMonth.includes(month)
+      && new Set(semantic.byMonth).size === semantic.byMonth.length
+      && !(day === 29 && semantic.byMonth.includes(2))
+      && semantic.byMonth.every((listedMonth) => listedMonth >= 1 && listedMonth <= 12
+        && day <= new Date(Date.UTC(2000, listedMonth, 0)).getUTCDate());
+    if (!leapDay && (anchoredDate || explicitDate || listedMonths)) return "fixed_annual_date";
   }
   return undefined;
 }

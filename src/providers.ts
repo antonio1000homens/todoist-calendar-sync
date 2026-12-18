@@ -52,6 +52,13 @@ export function invalidateScopedExactState(key:string):void {
 export function todoistAccountIdentity(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
+function stableTodoistCommandUuid(value: string): string {
+  const bytes = createHash("sha256").update(value).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 const recurrenceCorrelationKeys = [
   "syncSeriesId", "syncMasterEventId", "syncActiveInstanceId", "syncOriginalStart",
   "syncActiveEffectiveStart", "syncProgressVersion", "syncCompletedThrough",
@@ -734,6 +741,10 @@ export class GoogleCalendar {
    * an independently created duplicate series.
    */
   async listOccurrencesInWindow(start: string, end: string): Promise<CalendarEvent[]> {
+    const startMs = Date.parse(start);
+    const endMs = Date.parse(end);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs)
+      throw new Error("Calendar occurrence inventory requires a valid bounded window");
     const query = new URLSearchParams({
       singleEvents: "true",
       showDeleted: "false",
@@ -742,16 +753,28 @@ export class GoogleCalendar {
       timeMax: end,
     });
     const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
     for (let page = 0; page < 20; page += 1) {
       const response = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events?${query}`,
       );
+      if (response.items !== undefined && !Array.isArray(response.items))
+        throw new Error("Calendar occurrence inventory returned invalid items");
       for (const event of response.items || []) {
+        if (!event || typeof event.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(event.id))
+          throw new Error("Calendar occurrence inventory returned an event without an exact ID");
+        const previous = found.get(event.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(event))
+          throw new Error("Calendar occurrence inventory changed during pagination");
         found.set(event.id, event);
         if (found.size > 10000) throw new Error("Calendar duplicate discovery exceeded candidate limit");
       }
-      if (!response.nextPageToken) return [...found.values()];
-      query.set("pageToken", response.nextPageToken);
+      const next = response.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar occurrence inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
     }
     throw new Error("Calendar duplicate discovery exceeded page limit");
   }
@@ -773,21 +796,36 @@ export class GoogleCalendar {
    * instances for this parent are returned.
    */
   async listExplicitSeriesExceptions(masterId: string): Promise<CalendarEvent[]> {
+    if (typeof masterId !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(masterId))
+      throw new Error("Calendar exception inventory requires an exact master ID");
     const query = new URLSearchParams({
       singleEvents: "false", showDeleted: "true", maxResults: "2500",
     });
     const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
     let examined = 0;
     for (let page = 0; page < 20; page += 1) {
       const result = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events?${query}`,
       );
+      if (result.items !== undefined && !Array.isArray(result.items))
+        throw new Error("Calendar exception inventory returned invalid items");
       for (const item of result.items || []) {
         if (++examined > 10000) throw new Error("Calendar exception inventory exceeds safe limit");
-        if (item.recurringEventId === masterId) found.set(item.id, item);
+        if (!item || typeof item.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(item.id))
+          throw new Error("Calendar exception inventory returned an event without an exact ID");
+        if (item.recurringEventId !== masterId) continue;
+        const previous = found.get(item.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(item))
+          throw new Error("Calendar exception inventory changed during pagination");
+        found.set(item.id, item);
       }
-      if (!result.nextPageToken) return [...found.values()];
-      query.set("pageToken", result.nextPageToken);
+      const next = result.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar exception inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
     }
     throw new Error("Calendar exception inventory exceeded page limit");
   }
@@ -797,17 +835,38 @@ export class GoogleCalendar {
   }
 
   async listInstances(masterEventId: string, after?: string): Promise<CalendarEvent[]> {
+    if (typeof masterEventId !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(masterEventId))
+      throw new Error("Calendar instance inventory requires an exact master ID");
+    if (after !== undefined && !Number.isFinite(Date.parse(after)))
+      throw new Error("Calendar instance inventory requires a valid lower bound");
     const query = new URLSearchParams({ showDeleted: "true", maxResults: "2500" });
     if (after) query.set("timeMin", after);
-    const items: CalendarEvent[] = [];
-    do {
+    const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
+    for (let page = 0; page < 20; page += 1) {
       const response = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(masterEventId)}/instances?${query}`,
       );
-      items.push(...(response.items || []));
-      if (response.nextPageToken) query.set("pageToken", response.nextPageToken);
-      else return items;
-    } while (true);
+      if (response.items !== undefined && !Array.isArray(response.items))
+        throw new Error("Calendar instance inventory returned invalid items");
+      for (const event of response.items || []) {
+        if (!event || typeof event.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(event.id)
+          || event.id === masterEventId || event.recurringEventId !== masterEventId)
+          throw new Error("Calendar instance inventory returned an unattributable instance");
+        const previous = found.get(event.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(event))
+          throw new Error("Calendar instance inventory changed during pagination");
+        found.set(event.id, event);
+        if (found.size > 10000) throw new Error("Calendar instance inventory exceeded the safe limit");
+      }
+      const next = response.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar instance inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
+    }
+    throw new Error("Calendar instance inventory exceeded the page limit");
   }
 
   /**
@@ -858,20 +917,37 @@ export class GoogleCalendar {
 
   /** Bounded instance read: never expand an open-ended recurrence without limits. */
   async listInstancesInWindow(masterId: string, start: string, end: string): Promise<CalendarEvent[]> {
+    const startMs = Date.parse(start);
+    const endMs = Date.parse(end);
+    if (!masterId || !Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs)
+      throw new Error("Calendar instance inventory requires an exact master ID and a valid bounded window");
     const query = new URLSearchParams({
       showDeleted: "true", maxResults: "2500", timeMin: start, timeMax: end,
     });
     const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
     for (let page = 0; page < 20; page += 1) {
       const result = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(masterId)}/instances?${query}`,
       );
+      if (result.items !== undefined && !Array.isArray(result.items))
+        throw new Error("Calendar instance inventory returned invalid items");
       for (const item of result.items || []) {
+        if (!item || typeof item.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(item.id)
+          || item.id === masterId || item.recurringEventId !== masterId)
+          throw new Error("Calendar instance inventory returned an unattributable instance");
+        const previous = found.get(item.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(item))
+          throw new Error("Calendar instance inventory changed during pagination");
         found.set(item.id, item);
         if (found.size > 10000) throw new Error("Historical instance lookup exceeded the safe limit");
       }
-      if (!result.nextPageToken) return [...found.values()];
-      query.set("pageToken", result.nextPageToken);
+      const next = result.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar instance inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
     }
     throw new Error("Historical instance lookup exceeded the page limit");
   }
@@ -1579,9 +1655,18 @@ export class Todoist {
     throw new Error("Todoist completed-task inventory exceeded the safe page limit");
   }
 
-  // sourceEventIds is a trusted, provider-read Calendar provenance hint for the
-  // replay-admission wrapper; it is never sent to Todoist's /tasks API.
+  // sourceEventIds is trusted Calendar provenance. A create uses the stable
+  // series/master ID as the Sync API command identity so a retry cannot create
+  // a second Todoist task for the same Calendar source.
   async upsertTask(task: Omit<TodoistTask, "id">, existingId?: string, sourceEventIds?: readonly string[]): Promise<TodoistTask> {
+    if (!existingId && sourceEventIds?.length) {
+      const sourceId = sourceEventIds[sourceEventIds.length - 1];
+      const projectId = task.project_id || todoistProjectForToken(this.token);
+      if (typeof sourceId !== "string" || !sourceId || !projectId)
+        throw new Error("Idempotent Todoist task creation requires exact Calendar and project identities");
+      const identity = createHash("sha256").update(JSON.stringify([projectId, sourceId])).digest("hex");
+      return this.createTaskOnce(task, `calendar-source:${identity}`, sourceEventIds);
+    }
     const path = existingId ? `/tasks/${encodeURIComponent(existingId)}` : "/tasks";
     const projectId = todoistProjectForToken(this.token);
     const payload = todoistTaskPayload(existingId ? task : { ...task, ...(task.project_id || !projectId ? {} : { project_id: projectId }) });
@@ -1597,14 +1682,52 @@ export class Todoist {
     return this.getTask(taskId);
   }
 
-  // requestKey is an idempotency token, NOT an erasure identity. The replay
-  // wrapper admits creation only when sourceEventIds are supplied and checked.
+  // Sync command UUIDs are idempotent while Todoist retains successful command
+  // records. Deterministic UUIDs and temp_id let retries recover the created ID.
   async createTaskOnce(task: Omit<TodoistTask, "id">, requestKey: string, sourceEventIds?: readonly string[]): Promise<TodoistTask> {
-    const { createHash } = await import("node:crypto");
-    const h = createHash("sha256").update(requestKey).digest("hex");
-    const uuid = `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20,32)}`;
-    return this.request<TodoistTask>("/tasks", { method: "POST", headers: { "X-Request-Id": uuid },
-      body: JSON.stringify(todoistTaskPayload({ ...task, project_id: task.project_id || todoistProjectForToken(this.token) })) });
+    if (!requestKey) throw new Error("Todoist task creation requires a stable Sync command key");
+    const projectId = task.project_id || todoistProjectForToken(this.token);
+    if (!projectId) throw new Error("Todoist task creation requires a configured project");
+    const commandUuid = stableTodoistCommandUuid(`task-add:${requestKey}`);
+    const tempId = stableTodoistCommandUuid(`task-add-temp:${requestKey}`);
+    const due = task.due ? {
+      ...(task.due.datetime || task.due.date ? { date: task.due.datetime || task.due.date } : {}),
+      ...(task.due.timezone ? { timezone: task.due.timezone } : {}),
+      ...(task.due.string ? { string: task.due.string } : {}),
+      ...(task.due.lang ? { lang: task.due.lang } : {}),
+    } : undefined;
+    const args = {
+      content: task.content,
+      description: task.description || "",
+      project_id: projectId,
+      ...(task.labels ? { labels: task.labels } : {}),
+      ...(task.priority !== undefined ? { priority: task.priority } : {}),
+      ...(due ? { due } : {}),
+    };
+    const body = new URLSearchParams({ commands: JSON.stringify([{
+      type: "item_add", uuid: commandUuid, temp_id: tempId, args,
+    }]) });
+    const result = await this.syncRequest<{
+      sync_status?: Record<string, unknown>;
+      temp_id_mapping?: Record<string, string>;
+    }>(body);
+    if (result.sync_status?.[commandUuid] !== "ok") {
+      this.invalidateScopedTaskInventories();
+      this.invalidateScopedCommentInventories();
+      throw new Error(`Todoist sync task creation failed: ${JSON.stringify(result.sync_status?.[commandUuid])}`);
+    }
+    const taskId = result.temp_id_mapping?.[tempId];
+    if (typeof taskId !== "string" || !taskId) {
+      this.invalidateScopedTaskInventories();
+      this.invalidateScopedCommentInventories();
+      throw new Error("Todoist sync task creation returned no temporary ID mapping");
+    }
+    this.invalidateScopedTaskInventories();
+    this.invalidateScopedCommentInventories();
+    const created = await this.getTask(taskId);
+    if (created.id !== taskId || created.project_id !== projectId)
+      throw new Error("Todoist sync task creation readback did not match the requested task");
+    return created;
   }
 
   async moveTask(taskId: string, projectId: string): Promise<void> {

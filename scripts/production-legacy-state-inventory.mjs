@@ -5,6 +5,7 @@
  */
 import { writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
 
@@ -40,6 +41,13 @@ function safeFamily(pk) {
   return KNOWN_FAMILIES.has(value) ? value : "OTHER";
 }
 
+function unknownFamilyDigest(pk) {
+  // The first partition-key segment identifies the schema family. Hash it so
+  // the inventory can distinguish unknown families without emitting raw keys.
+  const family = typeof pk === "string" ? pk.split("#", 1)[0] : "non-string";
+  return createHash("sha256").update(family).digest("hex").slice(0, 12);
+}
+
 function safeProfile(item, pk) {
   if (PROFILES.has(item.profile)) return item.profile;
   const segments = typeof pk === "string" ? pk.split("#") : [];
@@ -58,6 +66,7 @@ function increment(target, key, amount = 1) {
 export async function inventoryState({ client, tableName, onPage = async () => {} }) {
   if (!client || !tableName) throw new Error("DynamoDB client and explicit table name are required");
   const familyByProfile = {};
+  const unknownFamilyByProfile = {};
   const statusByFamily = {};
   let exclusiveStartKey;
   let pages = 0;
@@ -83,6 +92,7 @@ export async function inventoryState({ client, tableName, onPage = async () => {
       const family = safeFamily(item.pk);
       const profile = safeProfile(item, item.pk);
       increment(familyByProfile, `${profile}.${family}`);
+      if (family === "OTHER") increment(unknownFamilyByProfile, `${profile}.${unknownFamilyDigest(item.pk)}`);
       increment(statusByFamily, `${family}.${safeStatus(item.status)}`);
     }
     exclusiveStartKey = result.LastEvaluatedKey;
@@ -106,6 +116,7 @@ export async function inventoryState({ client, tableName, onPage = async () => {
     scanned,
     readCapacityUnits: Math.round(readCapacityUnits * 10) / 10,
     familyByProfile: Object.fromEntries(Object.entries(familyByProfile).sort(([a], [b]) => a.localeCompare(b))),
+    unknownFamilyByProfile: Object.fromEntries(Object.entries(unknownFamilyByProfile).sort(([a], [b]) => a.localeCompare(b))),
     statusByFamily: Object.fromEntries(Object.entries(statusByFamily).sort(([a], [b]) => a.localeCompare(b))),
   };
 }

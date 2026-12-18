@@ -149,8 +149,59 @@ test("unsupported Calendar recurrence exception inventory never creates a flatte
   assert.equal(summary.conflicts, 0, "unsupported recurrence is diagnostic, not an actionable conflict");
   assert.equal(clients.created, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some(({ action, detail }) => action === "calendar_recurrence_todoist_rule_unsupported"
-    && detail.reason === "native_rule_or_complete_exception_inventory_not_representable"));
+  const diagnostic = state.audits.find(({ action, detail }) => action === "calendar_recurrence_todoist_rule_unsupported"
+    && detail.reason === "native_rule_or_complete_exception_inventory_not_representable");
+  assert.equal(diagnostic?.detail.nonBlocking, true);
+  assert.equal(diagnostic?.detail.outcome, "source_left_unchanged");
+  assert.equal(diagnostic?.detail.todoistProjectionCreated, false);
+});
+
+test("unverifiable native recurrence is nonblocking when bounded instance inventory is unavailable", async () => {
+  const master = { ...futureEvent("unverifiable-inventory", 15, "Native series"),
+    recurrence: ["RRULE:FREQ=DAILY"] };
+  const state = fakeState(), clients = fakeClients([master]);
+  clients.pair.calendar.listInstancesInWindow = undefined;
+
+  const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.imported, 0);
+  assert.equal(clients.created, 0);
+  assert.equal(clients.comments, 0);
+  assert.equal(state.mappings.length, 0);
+  const finding = state.audits.find(({ action }) => action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(finding.detail.nonBlocking, true);
+  assert.equal(finding.detail.outcome, "source_left_unchanged");
+  assert.equal(finding.detail.todoistProjectionCreated, false);
+});
+
+test("native recurrence with an out-of-range anchor is skipped without throwing", async () => {
+  const master = { ...futureEvent("out-of-range-anchor", 15, "Native series"),
+    iCalUID: "out-of-range-series", recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId: "out-of-range-task", syncTaskId: "out-of-range-task" } } };
+  const task = { id: "out-of-range-task", project_id: profiles.home.todoistProjectId,
+    content: "Native series", description: "", due: { datetime: "+275760-09-13T00:00:00.000Z",
+      string: "every day", is_recurring: true } };
+  const mapping = { profile: "home", calendarId: profiles.home.calendarId,
+    projectId: profiles.home.todoistProjectId, taskId: task.id, eventId: master.id,
+    seriesId: master.iCalUID, masterEventId: master.id, updatedAt: new Date().toISOString() };
+  const state = fakeState(), clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "out-of-range-mapping", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+
+  const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.imported, 0);
+  assert.equal(clients.created, 0);
+  assert.equal(clients.comments, 0);
+  assert.equal(state.mappings.length, 0);
+  const finding = state.audits.find(({ action }) => action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(finding.detail.reason, "invalid_bounded_window", JSON.stringify(state.audits));
+  assert.equal(finding.detail.nonBlocking, true);
+  assert.equal(finding.detail.outcome, "source_left_unchanged");
 });
 
 test("Calendar snapshot defers a correlated event when active-only Todoist GET cannot prove task absence", async () => {
@@ -513,7 +564,7 @@ test("snapshot recovery retains an ending-only recurrence returned with a zone-l
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_readback_mismatch"), false);
 });
 
-test("snapshot recovery fails closed without creating a timed recurrence when Todoist and Calendar zones differ", async () => {
+test("snapshot recovery reports a timed recurrence timezone mismatch as nonblocking unsupported", async () => {
   const master = {
     id: "finite-master", iCalUID: "finite-series", status: "confirmed", summary: "Task", description: "",
     start: { dateTime: "2026-11-04T14:00:00Z", timeZone: "Europe/London" },
@@ -538,11 +589,39 @@ test("snapshot recovery fails closed without creating a timed recurrence when To
     },
   };
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(creates, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_timezone_mismatch"));
+  const diagnostic = state.audits.find((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic.detail.reason, "calendar_todoist_timezone_mismatch");
+  assert.equal(diagnostic.detail.nonBlocking, true);
+  assert.equal(diagnostic.detail.todoistProjectionCreated, false);
+});
+
+test("snapshot recovery retries a transient Todoist timezone read failure before creating a projection", async () => {
+  const master = { id: "timezone-retry-master", iCalUID: "timezone-retry-series", status: "confirmed",
+    summary: "Task", description: "", start: { dateTime: "2026-11-04T14:00:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;COUNT=4"] };
+  const occurrences = [4, 11, 18, 25].map(day => ({ id: `timezone-retry-${day}`, status: "confirmed",
+    recurringEventId: master.id, iCalUID: master.iCalUID,
+    originalStartTime: { dateTime: `2026-11-${String(day).padStart(2, "0")}T14:00:00Z`, timeZone: "Europe/London" },
+    start: { dateTime: `2026-11-${String(day).padStart(2, "0")}T14:00:00Z`, timeZone: "Europe/London" } }));
+  const state = fakeState();
+  let writes = 0;
+  const retryable = Object.assign(new Error("Todoist timezone lookup throttled"), {
+    status: 429, body: '{"error_tag":"LIMITS_REACHED"}',
+  });
+  const clients = {
+    calendar: { async listDelta() { return { items: [master] }; }, async listInstances() { return occurrences; } },
+    todoist: { async listProjectComments() { return []; }, async listTasks() { return []; },
+      async getTimeZone() { throw retryable; }, async upsertTask() { writes += 1; },
+      async findComment() { return undefined; }, async upsertComment() { writes += 1; } },
+  };
+  await assert.rejects(reconcileUnmappedCalendar("home", state, async () => clients), error => error.cause === retryable);
+  assert.equal(writes, 0);
+  assert.equal(state.mappings.length, 0);
 });
 
 test("snapshot recovery imports an all-day finite recurrence using the verified Calendar resource timezone", async () => {
@@ -766,11 +845,15 @@ test("all-day recurrence timezone mismatch fails closed before Todoist or mappin
     },
   };
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients);
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(writes, 0);
   assert.equal(state.mappings.length, 0);
-  assert.ok(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_timezone_mismatch"));
+  const diagnostic = state.audits.find((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(diagnostic.detail.reason, "calendar_todoist_timezone_mismatch");
+  assert.equal(diagnostic.detail.nonBlocking, true);
+  assert.equal(diagnostic.detail.todoistProjectionCreated, false);
 });
 
 test("historical standalone events do not consume the single-item reconciliation budget", async () => {
@@ -858,7 +941,7 @@ test("snapshot recovery rechecks completion before importing an unmapped event",
   assert.ok(state.audits.some((entry) => entry.action === "calendar_snapshot_completed_projection_ignored" && entry.detail.recheckedBeforeMutation === true));
 });
 
-test("snapshot recovery treats multiple canonical Todoist matches as a conflict without mutation", async () => {
+test("snapshot recovery treats multiple canonical Todoist matches as a nonblocking diagnostic", async () => {
   const event = futureEvent("calendar-ambiguous", 11, "Same appointment");
   const matchingTask = {
     content: "Same appointment",
@@ -874,7 +957,8 @@ test("snapshot recovery treats multiple canonical Todoist matches as a conflict 
 
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 0, "ambiguous eligible candidates do not block the profile reconciliation");
+  assert.equal(summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(summary.providerMutations, 0);
   assert.equal(clients.created, 0);
@@ -933,7 +1017,7 @@ test("snapshot recovery will not bind a canonical task already owned by another 
   assert.equal(summary.rebound, 0);
   assert.equal(clients.created, 0);
   assert.equal(state.mappings.length, 1);
-  const audit = state.audits.find((entry) => entry.action === "calendar_snapshot_unmapped_ambiguous");
+  const audit = state.audits.find((entry) => entry.action === "calendar_snapshot_unmapped_owner_conflict");
   assert.deepEqual(audit.detail.candidateTaskIds, ["task-bound"]);
   assert.deepEqual(audit.detail.eligibleCandidateTaskIds, []);
   assert.deepEqual(audit.detail.mappedCandidateTaskIds, ["task-bound"]);
@@ -1032,7 +1116,8 @@ test("ambiguous series recovery audits every canonical candidate and mapped owne
 
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 1, "a candidate already mapped to another task remains an ownership conflict");
+  assert.equal(summary.skipped, 0);
   assert.equal(summary.providerMutations, 0);
   assert.equal(clients.created, 0);
   assert.equal(clients.comments, 0);
@@ -1450,7 +1535,7 @@ for (const shape of ["missing-shared-task", "different-canonical-task"]) {
 
 for (const shared of [true,false]) {
   test(`snapshot refuses an unsupported recurring canonical task (shared identity: ${shared})`, async () => {
-    const master = {...futureEvent("unsupported-series",15,"Reminder"),recurrence:["RRULE:FREQ=YEARLY"]};
+    const master = {...futureEvent("unsupported-series",15,"Reminder"),recurrence:["RRULE:FREQ=DAILY"]};
     const occurrence = {...futureEvent("unsupported-occurrence",15,"Reminder"),recurringEventId:master.id,
       originalStartTime:{date:master.start.date},
       ...(shared ? {extendedProperties:{shared:{taskId:"original-task"}}} : {})};
@@ -1461,8 +1546,19 @@ for (const shared of [true,false]) {
     assert.equal(summary.conflicts + summary.skipped,1);
     assert.equal(clients.created,0);
     assert.equal(state.mappings.length,0);
+    if (shared) {
+      assert.equal(summary.conflicts, 0);
+      assert.equal(summary.skipped, 1);
+    }
     assert.ok(state.audits.some(({action}) => ["calendar_snapshot_recurring_identity_conflict",
       "calendar_recurrence_todoist_rule_unsupported", "calendar_recurrence_identity_unverified"].includes(action)));
+    if (shared) {
+      const diagnostic = state.audits.find(({ action, detail }) => action === "calendar_recurrence_todoist_rule_unsupported"
+        && detail.reason === "existing_todoist_recurrence_not_equivalent");
+      assert.equal(diagnostic?.detail.nonBlocking, true, JSON.stringify(state.audits));
+      assert.equal(diagnostic?.detail.outcome, "source_left_unchanged");
+      assert.equal(diagnostic?.detail.todoistProjectionCreated, false);
+    }
   });
 }
 

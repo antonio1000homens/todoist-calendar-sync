@@ -22,6 +22,7 @@ import { Todoist } from "./providers.js";
 import { todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { planFutureSeriesSplit, type FutureSeriesSplitPlan } from "./recurrence-split.js";
 import { retainedConflictIdentity } from "./audit-policy.js";
+import { hasFiniteCalendarRecurrence } from "./terminal-series-retirement.js";
 import {
   MANUAL_PENDING_LOOKUP_PREFIX,
   manualPendingLookupAttributes,
@@ -2467,13 +2468,26 @@ export class ManualInterventionService {
       }
 
       if (action === "delete_this_and_future") {
-        const instances = await pair.calendar.listInstances(mapping.masterEventId);
         const threshold = Date.parse(mapping.originalStart || mapping.activeEffectiveStart || "");
+        if (!Number.isFinite(threshold)) {
+          return this.markStale(decision, "The selected Calendar occurrence has no verified start time; no instances were deleted.", slackUserId);
+        }
+        let master: CalendarEvent;
+        try { master = await pair.calendar.getEvent(mapping.masterEventId); }
+        catch (error) {
+          if (providerNotFound(error)) return this.markStale(decision, "The Calendar recurrence master is unavailable; no instances were deleted.", slackUserId);
+          throw error;
+        }
+        if (master.id !== mapping.masterEventId || master.recurringEventId || !master.recurrence?.length
+          || !hasFiniteCalendarRecurrence(master)) {
+          return this.markStale(decision, "Delete-this-and-future requires a verified finite Calendar series; no instances were deleted.", slackUserId);
+        }
+        const instances = await pair.calendar.listInstances(mapping.masterEventId);
         const future = instances
           .filter((event) => event.status !== "cancelled")
           .filter((event) => {
             const start = Date.parse(eventStart(event) || "");
-            return !Number.isFinite(threshold) || (Number.isFinite(start) && start >= threshold);
+            return Number.isFinite(start) && start >= threshold;
           });
         if (future.length > MAX_MANUAL_BULK_MUTATIONS) {
           await this.notifier.updateResolution(
@@ -2490,30 +2504,42 @@ export class ManualInterventionService {
       }
 
       if (action === "skip_occurrence") {
-        await pair.calendar.deleteEvent(mapping.eventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
-        await this.retireProviderMapping(state, pair, mapping);
-        const instances = await pair.calendar.listInstances(mapping.masterEventId);
         const currentStart = Date.parse(mapping.originalStart || mapping.activeEffectiveStart || "");
+        if (!Number.isFinite(currentStart) || typeof pair.calendar.listInstancesInWindow !== "function") {
+          return this.markStale(decision, "The next Calendar occurrence cannot be verified with a bounded instance lookup; the occurrence was left unchanged.", slackUserId);
+        }
+        const windowStart = new Date(currentStart + 1).toISOString();
+        const windowEndDate = new Date(currentStart);
+        windowEndDate.setUTCFullYear(windowEndDate.getUTCFullYear() + 10);
+        if (!Number.isFinite(windowEndDate.getTime())) {
+          return this.markStale(decision, "The next Calendar occurrence is outside the supported bounded lookup range; the occurrence was left unchanged.", slackUserId);
+        }
+        const instances = await pair.calendar.listInstancesInWindow(
+          mapping.masterEventId, windowStart, windowEndDate.toISOString(),
+        );
         const next = instances
           .filter((event) => event.status !== "cancelled")
           .filter((event) => {
             const start = Date.parse(eventStart(event) || "");
-            return Number.isFinite(start) && (!Number.isFinite(currentStart) || start > currentStart);
+            return Number.isFinite(start) && start > currentStart;
           })
           .sort((a, b) => String(eventStart(a)).localeCompare(String(eventStart(b))))[0];
-        if (next) {
-          const nextTask = await pair.todoist.upsertTask(toTodoistTask(next), undefined, calendarReplaySourceIds(next));
-          const nextMapping: Mapping = {
-            ...mapping,
-            eventId: next.id,
-            taskId: nextTask.id,
-            activeInstanceId: next.id,
-            originalStart: eventStart(next),
-            activeEffectiveStart: next.start?.dateTime || next.start?.date,
-            updatedAt: isoNow(),
-          };
-          await this.persistProviderMapping(state, nextMapping, pair);
+        if (!next) {
+          return this.markStale(decision, "No next Calendar occurrence was found within the bounded lookup window; the current occurrence was left unchanged.", slackUserId);
         }
+        await pair.calendar.deleteEvent(mapping.eventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
+        await this.retireProviderMapping(state, pair, mapping);
+        const nextTask = await pair.todoist.upsertTask(toTodoistTask(next), undefined, calendarReplaySourceIds(next));
+        const nextMapping: Mapping = {
+          ...mapping,
+          eventId: next.id,
+          taskId: nextTask.id,
+          activeInstanceId: next.id,
+          originalStart: eventStart(next),
+          activeEffectiveStart: next.start?.dateTime || next.start?.date,
+          updatedAt: isoNow(),
+        };
+        await this.persistProviderMapping(state, nextMapping, pair);
         return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
       }
     }

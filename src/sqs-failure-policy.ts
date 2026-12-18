@@ -29,6 +29,10 @@ const THROTTLED_CANCELLATION_CODES = new Set([
   "ProvisionedThroughputExceeded", "ThrottlingError",
 ]);
 const MAX_CAUSE_DEPTH = 6;
+const TRANSIENT_PROVIDER_NETWORK_CODES = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_BODY_TIMEOUT",
+]);
 
 type ErrorFields = {
   name?: string;
@@ -94,12 +98,28 @@ export function isTransientProviderFailure(error: unknown): boolean {
     if (visited.has(current)) break;
     visited.add(current);
     const e = fields(current) as ErrorFields & { body?: unknown; providerReason?: unknown };
+    if (typeof e.code === "string" && TRANSIENT_PROVIDER_NETWORK_CODES.has(e.code)) return true;
     const status = Number(e.status);
     const transientStatus = status === 408 || status === 429 || (status >= 500 && status < 600);
     const providerResponse = hasProviderErrorBody(e.body)
       || (e.name === "ReconciliationItemError" && typeof e.providerReason === "string");
     if (transientStatus && providerResponse) return true;
     current = e.cause;
+  }
+  return false;
+}
+
+/** Re-throw provider read failures so the delivery policy can retry or quarantine them. */
+export function shouldRetryOrQuarantineProviderRead(error: unknown): boolean {
+  if (isTransientProviderFailure(error)) return true;
+  const visited = new Set<object>();
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth++) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const status = Number(fields(current).status);
+    if (Number.isInteger(status) && status >= 400 && status < 600) return true;
+    current = fields(current).cause;
   }
   return false;
 }

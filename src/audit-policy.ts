@@ -34,6 +34,15 @@ const ROUTINE_EXACT_ACTIONS = new Set([
   "calendar_recurrence_unsupported_rule",
   "calendar_recurrence_todoist_rule_unsupported",
   "todoist_recurrence_unsupported_rule",
+  // Candidate ambiguity is preserved as a diagnostic only: it must not open
+  // a manual review case or make the whole profile reconciliation fail.
+  "todoist_provider_pair_ambiguous",
+  "calendar_provider_pair_ambiguous",
+  "todoist_snapshot_reconcile_unmapped_ambiguous",
+  "todoist_snapshot_reconcile_candidate_changed",
+  "calendar_snapshot_unmapped_ambiguous",
+  "calendar_snapshot_recurring_ambiguous",
+  "calendar_recurrence_identity_unverified",
   // These are expected no-op Calendar changes, not actionable incidents.
   // Keep their structured CloudWatch telemetry without writing AUDIT# rows.
   "calendar_elapsed_standalone_event_ignored",

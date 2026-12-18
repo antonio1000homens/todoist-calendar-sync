@@ -7,6 +7,246 @@ function isGoogleOAuthUrl(value) {
   return new URL(String(value)).hostname === "oauth2.googleapis.com";
 }
 
+function instancePageFetch(pages, calls = []) {
+  let pageIndex = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (isGoogleOAuthUrl(url)) return Response.json({ access_token: "test-access-token" });
+    if (String(url).includes("/instances?")) {
+      const page = pages[pageIndex++];
+      return Response.json(page);
+    }
+    throw new Error(`Unexpected Calendar request ${url}`);
+  };
+  return calls;
+}
+
+function exceptionPageFetch(pages, calls = []) {
+  let pageIndex = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (isGoogleOAuthUrl(url)) return Response.json({ access_token: "test-access-token" });
+    if (String(url).includes("/events?")) return Response.json(pages[pageIndex++]);
+    throw new Error(`Unexpected Calendar request ${url}`);
+  };
+  return calls;
+}
+
+test("Calendar occurrence discovery follows every page within the requested window", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "event_20270101", status: "confirmed" };
+  const second = { id: "event_20270102", recurringEventId: "series", status: "confirmed" };
+  const calls = exceptionPageFetch([
+    { items: [first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    assert.deepEqual(await calendar.listOccurrencesInWindow("2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z"), [first, second]);
+    const requests = calls.filter(({ url }) => url.includes("/events?"));
+    assert.equal(requests.length, 2);
+    assert.equal(new URL(requests[0].url).searchParams.get("timeMin"), "2027-01-01T00:00:00.000Z");
+    assert.equal(new URL(requests[0].url).searchParams.get("timeMax"), "2027-01-03T00:00:00.000Z");
+    assert.equal(new URL(requests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Calendar occurrence discovery rejects invalid windows before provider access", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("invalid window must not call Google Calendar"); };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    await assert.rejects(calendar.listOccurrencesInWindow("not-a-date", "2027-01-03T00:00:00.000Z"));
+    await assert.rejects(calendar.listOccurrencesInWindow("2027-01-03T00:00:00.000Z", "2027-01-01T00:00:00.000Z"));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["malformed items", [{ items: null }]],
+  ["event without ID", [{ items: [{ start: { date: "2027-01-01" } }] }]],
+  ["changing duplicate", [
+    { items: [{ id: "event", status: "confirmed" }], nextPageToken: "next" },
+    { items: [{ id: "event", status: "cancelled" }] },
+  ]],
+  ["repeated pagination token", [{ items: [], nextPageToken: "next" }, { items: [], nextPageToken: "next" }]],
+]) {
+  test(`Calendar occurrence discovery rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    exceptionPageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listOccurrencesInWindow("2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("Calendar exception inventory follows every page and returns only exact series exceptions", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
+  const second = { id: "series_20270102", recurringEventId: "series", status: "cancelled" };
+  const calls = exceptionPageFetch([
+    { items: [{ id: "unrelated" }, first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    assert.deepEqual(await calendar.listExplicitSeriesExceptions("series"), [first, second]);
+    const requests = calls.filter(({ url }) => url.includes("/events?"));
+    assert.equal(requests.length, 2);
+    assert.equal(new URL(requests[0].url).searchParams.get("singleEvents"), "false");
+    assert.equal(new URL(requests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["malformed items", [{ items: null }]],
+  ["event without ID", [{ items: [{ recurringEventId: "series" }] }]],
+  ["changing duplicate exception", [
+    { items: [{ id: "instance", recurringEventId: "series", status: "confirmed" }], nextPageToken: "next" },
+    { items: [{ id: "instance", recurringEventId: "series", status: "cancelled" }] },
+  ]],
+  ["repeated pagination token", [{ items: [], nextPageToken: "next" }, { items: [], nextPageToken: "next" }]],
+]) {
+  test(`Calendar exception inventory rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    exceptionPageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listExplicitSeriesExceptions("series"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("bounded Calendar instance inventory follows every page and validates master identity", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
+  const second = { id: "series_20270102", recurringEventId: "series", status: "confirmed" };
+  const calls = instancePageFetch([
+    { items: [first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    const instances = await calendar.listInstancesInWindow("series", "2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z");
+    assert.deepEqual(instances, [first, second]);
+    const pageRequests = calls.filter(({ url }) => url.includes("/instances?"));
+    assert.equal(pageRequests.length, 2);
+    assert.equal(new URL(pageRequests[0].url).searchParams.get("timeMin"), "2027-01-01T00:00:00.000Z");
+    assert.equal(new URL(pageRequests[0].url).searchParams.get("timeMax"), "2027-01-03T00:00:00.000Z");
+    assert.equal(new URL(pageRequests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("full-series Calendar instance inventory follows pages and rejects incomplete evidence", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
+  const second = { id: "series_20270102", recurringEventId: "series", status: "confirmed" };
+  const calls = instancePageFetch([
+    { items: [first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    assert.deepEqual(await calendar.listInstances("series", "2027-01-01T00:00:00.000Z"), [first, second]);
+    const pageRequests = calls.filter(({ url }) => url.includes("/instances?"));
+    assert.equal(pageRequests.length, 2);
+    assert.equal(new URL(pageRequests[0].url).searchParams.get("timeMin"), "2027-01-01T00:00:00.000Z");
+    assert.equal(new URL(pageRequests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["malformed items", [{ items: null }]],
+  ["foreign recurring parent", [{ items: [{ id: "instance", recurringEventId: "different" }] }]],
+  ["master returned as instance", [{ items: [{ id: "series", recurringEventId: "series" }] }]],
+  ["changing duplicate", [
+    { items: [{ id: "instance", recurringEventId: "series", status: "confirmed" }], nextPageToken: "next" },
+    { items: [{ id: "instance", recurringEventId: "series", status: "cancelled" }] },
+  ]],
+  ["repeated pagination token", [{ items: [], nextPageToken: "next" }, { items: [], nextPageToken: "next" }]],
+]) {
+  test(`full-series Calendar instance inventory rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    instancePageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listInstances("series"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("full-series Calendar instance inventory rejects invalid bounds before provider access", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("invalid inventory must not call Google Calendar"); };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    await assert.rejects(calendar.listInstances("", undefined));
+    await assert.rejects(calendar.listInstances("series", "not-a-date"));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("bounded Calendar instance inventory rejects invalid or unbounded windows before provider access", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("invalid window must not call Google Calendar"); };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    await assert.rejects(calendar.listInstancesInWindow("series", "not-a-date", "2027-01-03T00:00:00.000Z"));
+    await assert.rejects(calendar.listInstancesInWindow("series", "2027-01-03T00:00:00.000Z", "2027-01-01T00:00:00.000Z"));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["null item list", [{ items: null }]],
+  ["foreign master identity", [{ items: [{ id: "other_20270101", recurringEventId: "other", status: "confirmed" }] }]],
+  ["changed duplicate across pages", [
+    { items: [{ id: "series_20270101", recurringEventId: "series", status: "confirmed" }], nextPageToken: "next-page" },
+    { items: [{ id: "series_20270101", recurringEventId: "series", status: "cancelled" }] },
+  ]],
+  ["repeated page token", [
+    { items: [], nextPageToken: "same-page" },
+    { items: [], nextPageToken: "same-page" },
+  ]],
+]) {
+  test(`bounded Calendar instance inventory rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    instancePageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listInstancesInWindow(
+        "series", "2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z",
+      ));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
 test("Google Calendar watch creates and stops a webhook channel", async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -146,7 +386,7 @@ test("Calendar-originated links acquire task correlation with a conditional meta
   globalThis.fetch=async(url,init={})=>{
     calls.push({url,init});
     if(isGoogleOAuthUrl(url))return Response.json({access_token:"test-access-token"});
-    if(!init.method||init.method==="GET")return Response.json({id:"event-1",etag:"etag-1",extendedProperties:{shared:{humanKey:"keep-me",syncRecurrenceOwner:"calendar"}}});
+    if(!init.method||init.method==="GET")return Response.json({id:"event-1",etag:"etag-1",extendedProperties:{shared:{humanKey:"keep-me",syncRecurrenceOwner:"calendar",syncActiveInstanceId:"event-1",syncOriginalStart:"2026-11-25",syncActiveEffectiveStart:"2026-11-26",syncProgressVersion:"1",syncCompletedThrough:"2026-11-24"}}});
     return Response.json({id:"event-1",etag:"etag-2",extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncActiveInstanceId:"event-1",syncOriginalStart:"2026-11-25",syncProgressVersion:"1",syncCompletedThrough:"2026-11-24"}}});
   };
   try{
@@ -157,7 +397,7 @@ test("Calendar-originated links acquire task correlation with a conditional meta
     const patch=calls.find(({init})=>init.method==="PATCH");
     assert.ok(patch);
     assert.equal(patch.init.headers.get("If-Match"),"etag-1");
-    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncRecurrenceOwner:null}}});
+    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncRecurrenceOwner:null,syncActiveInstanceId:null,syncOriginalStart:null,syncActiveEffectiveStart:null,syncProgressVersion:null,syncCompletedThrough:null}}});
   }finally{globalThis.fetch=originalFetch;}
 });
 

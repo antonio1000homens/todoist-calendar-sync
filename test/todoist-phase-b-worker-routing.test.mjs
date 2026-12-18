@@ -27,6 +27,9 @@ const fixtures = [
     rrule: "RRULE:FREQ=WEEKLY;BYDAY=FR",
     dates: ["2027-01-08T09:00:00Z", "2027-01-15T09:00:00Z", "2027-01-22T09:00:00Z"] },
 ];
+const annualMonthList = { name: "annual month list", phrase: "every 14 Jan, 14 Apr", due: "2027-01-14",
+  rrule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4",
+  dates: ["2027-01-14", "2027-04-14", "2028-01-14", "2028-04-14"] };
 
 class State {
   constructor() { this.mapping=undefined;this.audits=[];this.versions=[];this.links=[];this.mutations=0; }
@@ -47,7 +50,8 @@ class State {
   async audit(profile,action,detail){this.audits.push({profile,action,detail});}
 }
 function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:added", incompleteInventory=false,
-  conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false, foreignAliases=[]}={}) {
+  conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false,loseFirstCommentResponse=false,
+  foreignAliases=[]}={}) {
   const task={id:`worker-route-${family.name.replaceAll(" ","-")}`,
     content:`Verify ${family.name}`,description:"",project_id:projectId,
     updated_at:updatedAt,due:family.todoistDue || {date:family.due,string:family.phrase,is_recurring:true}};
@@ -136,6 +140,8 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
       if(index<0)projectComments.push(comment);else projectComments[index]=comment;
       const [marker,payload]=content.split("\n");
       if(marker===MAPPING_COMMENT_MARKER)state.mapping=JSON.parse(payload);
+      if(loseFirstCommentResponse&&commentWriteCount===1)
+        throw new Error("Todoist mapping comment committed but response was lost");
       return structuredClone(comment);
     },
     async updateComment(commentId,content){
@@ -178,6 +184,51 @@ async function withGate(_enabled,fn){
     else process.env.TODOIST_CALENDAR_SYNC_PHASE_B_NATIVE_ENABLED=before;
   }
 }
+test("actual worker chain creates a native master for a same-day annual month list",()=>withGate(true,async()=>{
+  const f=setup(annualMonthList);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,1,JSON.stringify(f.state.audits));
+  assert.equal(f.normal.length,0);
+  assert.deepEqual(f.writes[0].recurrence,[annualMonthList.rrule]);
+  assert.equal(f.state.mapping.todoistPhaseBVersion,1);
+  await f.sync.process({...f.delivery,id:"duplicate-annual-month-list"});
+  assert.equal(f.writes.length,1,"repeat delivery cannot create a second master");
+}));
+test("actual worker chain creates and replays a finite annual month-list master",()=>withGate(true,async()=>{
+  const finiteAnnualMonthList = {
+    name: "finite annual month list",
+    phrase: "every 14 Jan, 14 Apr ending 14 Apr 2028",
+    due: "2027-01-14",
+    rrule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;UNTIL=20280414",
+    dates: ["2027-01-14", "2027-04-14", "2028-01-14", "2028-04-14"],
+  };
+  const f=setup(finiteAnnualMonthList);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,1,JSON.stringify(f.state.audits));
+  assert.equal(f.normal.length,0,"finite native recurrence must not flatten through ordinary creation");
+  assert.deepEqual(f.writes[0].recurrence,[finiteAnnualMonthList.rrule]);
+  assert.equal(f.state.mapping.taskId,f.task.id);
+  assert.equal(f.state.mapping.eventId,f.writes[0].id);
+  assert.equal(f.state.mapping.todoistPhaseBVersion,1);
+  assert.equal(f.projectComments.length,1);
+  const persisted = JSON.parse(f.projectComments[0].content.split("\n")[1]);
+  assert.equal(persisted.taskId,f.task.id);
+  assert.equal(persisted.masterEventId,f.writes[0].id,"mapping comment must store the actual returned Calendar master ID");
+  assert.equal(persisted.eventId,f.writes[0].id);
+  assert.equal(persisted.seriesId,f.task.id,"finite native series must use one stable task-level correlation");
+  await f.sync.process({...f.delivery,id:"duplicate-finite-annual-month-list"});
+  assert.equal(f.writes.length,1,"repeat delivery cannot create another finite master");
+  assert.equal(f.projectComments.length,1,"replay retains one matching provider mapping comment");
+}));
+test("actual worker chain leaves an annual month list containing February 29 unmirrored",()=>withGate(true,async()=>{
+  const invalid={name:"annual leap-day month list",phrase:"every 29 Jan, 29 Feb",due:"2027-01-29",
+    rrule:"RRULE:FREQ=YEARLY;BYMONTHDAY=29;BYMONTH=1,2",dates:["2027-01-29","2027-02-28"]};
+  const f=setup(invalid);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,0,"unsupported rule must not create an approximate Calendar series");
+  assert.equal(f.normal.length,0,"unsupported recurrence must not flatten into a one-off Calendar event");
+  assert.equal(f.state.mapping,undefined);
+}));
 for(const family of fixtures){
   test(`actual worker chain creates one Phase B native master for ${family.name}`,()=>withGate(true,async()=>{
     const f=setup(family);
@@ -304,6 +355,25 @@ test("failed project comment persistence retries against the existing Calendar m
   assert.equal(f.projectComments.length,1);
   assert.equal(f.state.mapping.eventId,master.id);
   assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_existing_series_preserved");
+}));
+test("lost mapping-comment response retries against the committed comment and existing Calendar master",()=>withGate(true,async()=>{
+  const f=setup(fixtures[2],{eventName:"item:updated",loseFirstCommentResponse:true});
+  f.delivery.body=JSON.stringify({event_name:"item:updated",event_data:f.task,
+    event_data_extra:{old_item:structuredClone(f.task)}});
+  await assert.rejects(f.sync.process(f.delivery),/mapping readback needs retry/);
+  assert.equal(f.writes.length,1);
+  assert.equal(f.projectComments.length,1,"the provider committed exactly one mapping despite losing the response");
+  const master=[...f.events.values()].find(event=>event.recurrence?.length);
+  assert.ok(master);
+
+  await f.sync.process({...f.delivery,id:"retry-after-lost-comment-response"});
+  assert.equal(f.writes.length,1,"retry must reuse the existing Calendar master");
+  assert.equal(f.projectComments.length,1,"retry must adopt, not duplicate, the committed comment");
+  const persisted=JSON.parse(f.projectComments[0].content.split("\n")[1]);
+  assert.equal(persisted.taskId,f.task.id);
+  assert.equal(persisted.masterEventId,master.id);
+  assert.equal(persisted.eventId,master.id);
+  assert.equal(f.state.mapping.eventId,master.id);
 }));
 
 async function createNativeSeriesFixture(){

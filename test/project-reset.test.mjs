@@ -72,6 +72,7 @@ test("provider current state recreates an eligible projection without project-ex
   const state = new FakeState();
   const created = [];
   const projectComments = [];
+  let failNextMappingComment = false;
   const events = new Map([
     [CANCELLED_EVENT_ID, {
       id: CANCELLED_EVENT_ID,
@@ -87,8 +88,8 @@ test("provider current state recreates an eligible projection without project-ex
         return [...events.values()].find((event) => event.extendedProperties?.shared?.taskId === taskId);
       },
       async upsertEvent(event, existingId) {
-        const id = existingId || `home-reset-${created.length + 1}`;
-        const stored = { ...event, id, htmlLink: `https://calendar/${id}` };
+        const id = existingId || event.id || `home-reset-${created.length + 1}`;
+        const stored = { ...event, id, status: "confirmed", htmlLink: `https://calendar/${id}` };
         events.set(id, stored);
         created.push(id);
         return stored;
@@ -107,6 +108,10 @@ test("provider current state recreates an eligible projection without project-ex
       async getTask() { return currentTask.value; },
       async listProjectComments(projectId) { return projectComments.filter(comment => comment.project_id === projectId); },
       async upsertProjectComment(projectId, content, existingId) {
+        if (failNextMappingComment) {
+          failNextMappingComment = false;
+          throw new Error("simulated mapping comment write failure after Calendar creation");
+        }
         const id = existingId || `mapping-${projectComments.length + 1}`;
         const comment = { id, project_id: projectId, content };
         const index = projectComments.findIndex(value => value.id === id);
@@ -148,16 +153,22 @@ test("provider current state recreates an eligible projection without project-ex
   // cancelled event cannot be reused; an eligible live task gets one fresh
   // event without consuming or creating a persistent tombstone.
   currentTask.value = { ...mappedTask, updated_at: undefined };
-  await sync.process(delivery("unproven-create", currentTask.value));
-  assert.deepEqual(created, ["home-reset-1"]);
-  assert.equal(currentMapping()?.eventId, "home-reset-1");
+  failNextMappingComment = true;
+  const createDelivery = delivery("unproven-create", currentTask.value);
+  await assert.rejects(sync.process(createDelivery), { name: "SafeProviderReplayError" });
+  assert.equal(created.length, 1);
+  assert.equal(projectComments.length, 0, "a failed comment write must not be acknowledged as a complete pair");
+  await sync.process(createDelivery);
+  assert.equal(created.length, 1, "retry reuses the Calendar event created by the interrupted attempt");
+  assert.equal(projectComments.length, 1);
+  assert.equal(currentMapping()?.eventId, created[0]);
 
   // A duplicate/reordered project transition remains idempotent after the
   // provider pair is restored.
   currentTask.value = mappedTask;
   await sync.process(delivery("reentry-delivery", mappedTask, unmappedTask));
-  assert.deepEqual(created, ["home-reset-1"]);
-  assert.equal(currentMapping()?.eventId, "home-reset-1");
+  assert.equal(created.length, 1);
+  assert.equal(currentMapping()?.eventId, created[0]);
   assert.notEqual(currentMapping()?.eventId, CANCELLED_EVENT_ID);
   assert.equal(state.tombstones.has(`home:${TASK_ID}`), true, "legacy tombstones are not consulted by sync");
   assert.equal(state.audits.some((audit) => audit.action === "todoist_project_projection_created"), true);

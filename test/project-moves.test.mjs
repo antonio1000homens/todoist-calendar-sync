@@ -166,7 +166,14 @@ function fakeClients(currentTask, calendars, projectComments) {
         calendars[profile].created.push(id);
         return stored;
       },
-      async listInstances(masterEventId) { return calendars[profile].instances.get(masterEventId) || []; },
+      async listInstances(masterEventId) {
+        calendars[profile].instanceReads.push(masterEventId);
+        return calendars[profile].instances.get(masterEventId) || [];
+      },
+      async listInstancesInWindow(masterEventId, start, end) {
+        calendars[profile].instanceWindowReads.push({ masterEventId, start, end });
+        return calendars[profile].instances.get(masterEventId) || [];
+      },
     },
     todoist: {
       async getTask() { return currentTask.value; },
@@ -186,9 +193,9 @@ function fakeClients(currentTask, calendars, projectComments) {
 
 function calendarSet() {
   return {
-    home: { events: new Map(), instances: new Map(), created: [], deleted: [] },
-    work: { events: new Map(), instances: new Map(), created: [], deleted: [] },
-    antonio: { events: new Map(), instances: new Map(), created: [], deleted: [] },
+    home: { events: new Map(), instances: new Map(), created: [], deleted: [], instanceReads: [], instanceWindowReads: [] },
+    work: { events: new Map(), instances: new Map(), created: [], deleted: [], instanceReads: [], instanceWindowReads: [] },
+    antonio: { events: new Map(), instances: new Map(), created: [], deleted: [], instanceReads: [], instanceWindowReads: [] },
   };
 }
 
@@ -459,6 +466,12 @@ test("native Todoist RRULE move binds the destination master and current instanc
   assert.equal(state.mapping?.activeInstanceId, undefined);
   assert.equal(state.mapping?.originalStart, undefined);
   assert.equal(state.mapping?.activeEffectiveStart, undefined);
+  assert.deepEqual(calendars.work.instanceReads, [], "an indefinite recurrence must not be expanded as a full series");
+  assert.equal(calendars.work.instanceWindowReads.length, 1);
+  assert.equal(calendars.work.instanceWindowReads[0].masterEventId, "work-event-1");
+  assert.ok(Date.parse(calendars.work.instanceWindowReads[0].start) < Date.parse(task.due.date));
+  assert.ok(Date.parse(calendars.work.instanceWindowReads[0].end) - Date.parse(calendars.work.instanceWindowReads[0].start)
+    < 4 * 366 * 24 * 60 * 60_000);
   const serialized = JSON.parse(serializeMappingComment(state.mapping, WORK).split("\n")[1]);
   assert.equal(serialized.eventId, "work-event-1");
   assert.equal(serialized.activeInstanceId, undefined);

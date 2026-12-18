@@ -28,7 +28,7 @@ export interface ProjectMappingCommentPayload {
   taskId: string;
   eventId: string;
   calendarUrl?: string;
-  /** Legacy read-only field. New comments never write owner labels. */
+  /** Legacy input only; ignored because stable provider IDs define recurrence shape. */
   recurrenceOwner?: "calendar" | "todoist";
   seriesId?: string;
   masterEventId?: string;
@@ -312,7 +312,9 @@ export function parseMappingComment(comment: TodoistCommentRecord): ParsedMappin
     if (!nonEmptyString(value.eventId)) throw new Error("missing eventId");
     if (!Number.isInteger(value.mappingRevision) || Number(value.mappingRevision) < 1) throw new Error("invalid mappingRevision");
     if (!nonEmptyString(value.updatedAt) || !Number.isFinite(Date.parse(value.updatedAt))) throw new Error("invalid updatedAt");
-    if (value.recurrenceOwner !== undefined && !["calendar", "todoist"].includes(value.recurrenceOwner)) throw new Error("invalid recurrenceOwner");
+    // Old comments may carry a stale or implementation-specific owner label.
+    // It is deliberately ignored: exact task/series/master IDs establish the
+    // correlation, and new comments never persist a permanent owner field.
     if (value.calendarProgressVersion !== undefined && value.calendarProgressVersion !== 1) throw new Error("invalid calendarProgressVersion");
     if (value.calendarNativeRecurring !== undefined && value.calendarNativeRecurring !== true) throw new Error("invalid calendarNativeRecurring");
     if (value.todoistPhaseBVersion !== undefined && value.todoistPhaseBVersion !== 1) throw new Error("invalid todoistPhaseBVersion");
