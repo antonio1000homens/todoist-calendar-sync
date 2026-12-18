@@ -160,7 +160,7 @@ test("own short-lived case preview does not poison fresh proof, foreign approval
   assert.equal(differentTarget.checks.canonical_records_clear,false);
 });
 
-test("active repairs/fences block, own durable fence permitted only for this operation",()=>{
+test("active repair and erasure fences block, stale sync-control timestamps are ignored",()=>{
   const p=proof("calendar",data=>{
     data.stateRows.push({pk:"ERASURE#home",sk:"FENCE",operationId:"different-operation"});
   });
@@ -173,6 +173,14 @@ test("active repairs/fences block, own durable fence permitted only for this ope
     data.stateRows.push({pk:"SYNC_CONTROL#home:calendar:cal-1",sk:"STATE",activeRepair:"repair123"});
   });
   assert.equal(control.checks.sync_controls_clear,false);
+  const staleSyncFence=proof("calendar",data=>{
+    data.stateRows.push({pk:"SYNC_CONTROL#home:calendar:cal-1",sk:"STATE",fencedAt:"old",providerUpdatedAt:"etag-old"});
+  });
+  assert.equal(staleSyncFence.checks.sync_controls_clear,true);
+  const excluded=proof("calendar",data=>{
+    data.stateRows.push({pk:"SYNC_CONTROL#home:calendar:cal-1",sk:"STATE",excluded:true});
+  });
+  assert.equal(excluded.checks.sync_controls_clear,false);
 });
 
 test("missing, completed, changed or recurring targets never establish proof",()=>{

@@ -1450,8 +1450,8 @@ export class ReviewStore {
       await this.db.send(new TransactWriteCommand({ TransactItems: [
         ...[...new Map(releases.map(item => [entityKey(item.ref), item])).values()].map(item => ({ Update: {
           TableName:reviewTable(), Key:key(`SYNC_CONTROL#${entityKey(item.ref)}`),
-          UpdateExpression:item.preserveControlState ? "REMOVE activeRepair" : "SET fencedAt = :now, providerUpdatedAt = :version REMOVE activeRepair",
-          ConditionExpression:"activeRepair = :id", ExpressionAttributeValues:item.preserveControlState ? { ":id":operation.id } : { ":id":operation.id, ":now":now, ":version":item.providerUpdatedAt || "" },
+          UpdateExpression:"REMOVE activeRepair",
+          ConditionExpression:"activeRepair = :id", ExpressionAttributeValues:{ ":id":operation.id },
         } })),
         { Put:{ TableName:reviewTable(), Item:{ ...completed, ...key(`REPAIR#${operation.id}`),
           lookupPk:`PROFILE#${operation.preview.intent.profile}`, lookupSk:`REPAIR#NOTIFY#${operation.id}` },
@@ -1483,7 +1483,7 @@ export class ReviewStore {
     } while (cursor); return items;
   }
 }
-export interface SyncControl { excluded?: boolean; activeRepair?: string; pendingRefresh?: boolean; pendingRefreshAt?: string; fencedAt?: string; providerUpdatedAt?: string }
+export interface SyncControl { excluded?: boolean; activeRepair?: string; pendingRefresh?: boolean; pendingRefreshAt?: string }
 export class SyncControls {
   control(ref: EntityRef): Promise<SyncControl | undefined> { return new ReviewStore().get(`SYNC_CONTROL#${entityKey(ref)}`); }
   private async retireInactiveRepair(ref: EntityRef, operationId: string): Promise<boolean> {
@@ -1592,9 +1592,9 @@ export class SyncControls {
     const items = unique.map(ref => {
       const before = previous.get(entityKey(ref));
       if (!before) throw new Error(`No preview control snapshot for ${entityKey(ref)}; cannot release its repair barrier`);
-      const values: Record<string, unknown> = { ':id': operationId, ':now': new Date().toISOString() };
+      const values: Record<string, unknown> = { ':id': operationId };
       const conditions = ['activeRepair = :id'];
-      for (const name of ['excluded', 'fencedAt', 'providerUpdatedAt'] as const) {
+      for (const name of ['excluded'] as const) {
         const value = before[name];
         if (value === undefined) conditions.push(`attribute_not_exists(${name})`);
         else { values[`:${name}`] = value; conditions.push(`${name} = :${name}`); }
@@ -1611,7 +1611,7 @@ export class SyncControls {
           'attribute_not_exists(pendingRefreshAt)');
       }
       return { Update: { TableName: reviewTable(), Key: key(`SYNC_CONTROL#${entityKey(ref)}`),
-        UpdateExpression: 'SET fencedAt = :now REMOVE activeRepair',
+        UpdateExpression: 'REMOVE activeRepair',
         ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } };
     });
     // Include the terminal operation marker in the SAME transaction as lock release.
@@ -1634,19 +1634,18 @@ export class SyncControls {
     const unique = [...new Map(refs.map(ref=>[entityKey(ref),ref])).values()];
     if (unique.length !== 2 || !operationId) throw new Error("Exact two-identity Phase B release required");
     for (const ref of unique) await admitEntityRef(ref);
-    const at = new Date().toISOString();
     await client.send(new TransactWriteCommand({ TransactItems: unique.map(ref=>({ Update:{
       TableName: reviewTable(), Key:key(`SYNC_CONTROL#${entityKey(ref)}`),
-      UpdateExpression:"SET fencedAt = :now, providerUpdatedAt = :version REMOVE activeRepair",
+      UpdateExpression:"REMOVE activeRepair",
       ConditionExpression:"activeRepair = :id",
-      ExpressionAttributeValues:{":id":operationId,":now":at,":version":""},
+      ExpressionAttributeValues:{":id":operationId},
     } })) }));
   }
-  async release(ref: EntityRef, operationId: string, providerUpdatedAt?: string): Promise<void> {
+  async release(ref: EntityRef, operationId: string): Promise<void> {
     await admitEntityRef(ref);
     await client.send(new UpdateCommand({ TableName: reviewTable(), Key: key(`SYNC_CONTROL#${entityKey(ref)}`),
-      UpdateExpression: "SET fencedAt = :now, providerUpdatedAt = :version REMOVE activeRepair",
-      ConditionExpression: "activeRepair = :id", ExpressionAttributeValues: { ":id": operationId, ":now": new Date().toISOString(), ":version": providerUpdatedAt || "" } }));
+      UpdateExpression: "REMOVE activeRepair",
+      ConditionExpression: "activeRepair = :id", ExpressionAttributeValues: { ":id": operationId } }));
   }
   async pendingRefreshRefs(refs: EntityRef[]): Promise<Array<EntityRef & {pendingRefreshAt:string}>> {
     const pending: Array<EntityRef & {pendingRefreshAt:string}> = [];

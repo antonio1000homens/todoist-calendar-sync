@@ -79,6 +79,6 @@ function stableOperationValue(value: unknown): string {
     : item;
   return JSON.stringify(normalize(value)) ?? "undefined";
 }
-export interface RepairRelease { ref: EntityRef; providerUpdatedAt?: string; preserveControlState?: boolean }
+export interface RepairRelease { ref: EntityRef }
 export function entityKey(ref: EntityRef): string { return `${ref.profile}:${ref.side}:${ref.id}`; }
 export const REVIEW_PROFILES: Profile[] = ["home", "antonio", "work"];
