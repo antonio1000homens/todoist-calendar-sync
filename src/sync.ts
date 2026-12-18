@@ -5327,6 +5327,41 @@ export class Synchronizer {
     // An exact provider identity must never silently become a different task,
     // even when it belongs to another project/profile or is now a one-off.
     const conflictingIds = [...new Set(candidates.filter((id) => id !== task?.id).concat(sharedTaskIds.filter((id) => id !== task?.id)))];
+    // An exact Calendar master link can survive after its Todoist project
+    // mapping comment is lost. Unsupported recurrence is not grounds to turn
+    // that known pair into a blocking cadence conflict: restore only the
+    // provider correlation, leave both schedules untouched, and report the
+    // unsupported rule as nonblocking. Candidate text/date matching is never
+    // used on this path.
+    const exactUnsupportedLinkedPair = !calendarRecurrence && !existing && task?.due?.is_recurring
+      && task.project_id === profiles[delivery.profile].todoistProjectId
+      && !task.is_deleted && !task.is_completed && !task.completed_at
+      && shared.taskId === task.id && sharedTaskIds.includes(task.id)
+      && !conflictingIds.length && active.status === "confirmed";
+    if (exactUnsupportedLinkedPair && task) {
+      const knownSeriesId = shared.syncSeriesId;
+      const seriesIdForRepair = knownSeriesId === task.id || knownSeriesId === (master.iCalUID || master.id)
+        ? knownSeriesId
+        : shared.todoistPhaseBVersion === "1" ? task.id : master.iCalUID || master.id;
+      const repairedMapping: Mapping = {
+        profile: delivery.profile,
+        calendarId: profiles[delivery.profile].calendarId,
+        projectId: task.project_id,
+        eventId: master.id,
+        taskId: task.id,
+        seriesId: seriesIdForRepair,
+        masterEventId: master.id,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.persistProviderMapping(repairedMapping, todoist);
+      await this.state.recordMutation(delivery.profile);
+      await this.state.audit(delivery.profile, "calendar_recurrence_todoist_rule_unsupported", {
+        seriesId: seriesIdForRepair, masterEventId: master.id, eventId: active.id, taskId: task.id,
+        reason: "exact_calendar_task_link_mapping_comment_restored",
+        existingMirrorPreserved: true, outcome: "unsupported", nonBlocking: true,
+      });
+      return "unsupported";
+    }
     if (task?.due?.is_recurring && !calendarRecurrence && splitCadenceRecurrence && active
       && !conflictingIds.length && startsMatch(active, task)) {
       const stale = await this.providerMappingByTask(delivery.profile, task.id, todoist);

@@ -1709,6 +1709,42 @@ test("new unsupported Calendar recurrence does not create a flattened one-off mi
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_todoist_rule_unsupported"), true);
 });
 
+test("an exact Calendar task link restores a missing mapping for an unsupported recurrence without a blocking conflict", async () => {
+  const taskId = "exact-unsupported-linked-task";
+  const current = instance("exact-unsupported-current", "2099-01-01", "2099-01-02");
+  const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId,
+    content: current.summary, description: current.description, updated_at: "2098-12-01T12:00:00Z",
+    due: { date: current.start.date, string: "every! 3 days", is_recurring: true } };
+  const state = new FakeState();
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "unsupported-linked-master",
+    summary: task.content, description: task.description, start: { date: "2098-12-31" }, end: { date: "2099-01-01" },
+    recurrence: ["RRULE:FREQ=HOURLY"], extendedProperties: { shared: { taskId, syncTaskId: taskId,
+      syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
+      syncEventId: MASTER, syncMasterEventId: MASTER, syncSeriesId: taskId } } };
+  const clients = fakeClients(state, [current], new Map([[taskId, task]]), undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const beforeSchedule = { start: structuredClone(master.start), end: structuredClone(master.end), recurrence: [...master.recurrence] };
+
+  const outcome = await sync.applyCalendarSeries({ id: "unsupported-linked-master-delta", kind: "calendar", profile: PROFILE,
+    mode: "aws", receivedAt: "2098-12-01T12:00:01Z", headers: {}, body: "" }, master, clients.todoist);
+
+  assert.equal(outcome, "unsupported", JSON.stringify(state.audits));
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.todoistDeletes.length, 0);
+  assert.equal(clients.todoistRecurringUpdates.length, 0);
+  assert.equal(clients.projectComments.length, 1, "the exact taskId on the master repairs the missing project link");
+  const mapping = parseMappingComment(clients.projectComments[0])?.payload;
+  assert.equal(mapping?.taskId, taskId);
+  assert.equal(mapping?.masterEventId, master.id);
+  assert.equal(mapping?.seriesId, taskId, "the existing exact series identity is preserved");
+  assert.deepEqual({ start: clients.events.get(MASTER).start, end: clients.events.get(MASTER).end,
+    recurrence: clients.events.get(MASTER).recurrence }, beforeSchedule);
+  assert.equal(clients.events.get(MASTER).extendedProperties.shared.taskId, taskId);
+  assert.ok(state.audits.some(entry => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+    && entry.detail.nonBlocking === true && entry.detail.existingMirrorPreserved === true));
+  assert.equal(state.audits.some(entry => /conflict|review/i.test(entry.action)), false);
+});
+
 test("Calendar reconciliation adopts the unique unlinked recurring Todoist candidate", async () => {
   const current=instance("unlinked-current","2099-01-02","2099-01-03");
   const task={id:"existing-unlinked-task",project_id:profiles[PROFILE].todoistProjectId,
