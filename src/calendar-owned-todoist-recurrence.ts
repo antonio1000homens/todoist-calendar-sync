@@ -755,11 +755,15 @@ function finiteCalendarSemantic(master: CalendarEvent, verifiedTimeZone?: string
   try { anchor = localParts(start, verifiedTimeZone || "UTC"); } catch { return undefined; }
   const anchorDay = Number(anchor.day);
   const anchorMonth = monthLookup.get(anchor.month.toLowerCase().slice(0, 3));
+  const ordinalWeekday = semantic.frequency === "MONTHLY" && semantic.interval === 1
+    && !semantic.byMonth && !semantic.byMonthDay && semantic.byDay?.length === 1
+    ? /^(-1|[1-5])(MO|TU|WE|TH|FR)$/.exec(semantic.byDay[0]) : undefined;
   const simple = semantic.frequency === "DAILY" && !semantic.byDay && !semantic.byMonthDay && !semantic.byMonth
     || semantic.frequency === "WEEKLY" && semantic.interval === 1
       && (!semantic.byDay || semantic.byDay.length === 1 && semantic.byDay[0].length === 2)
     || semantic.frequency === "MONTHLY" && !semantic.byMonth && anchorDay <= 28
       && !semantic.byDay && (!semantic.byMonthDay || semantic.byMonthDay.length === 1 && semantic.byMonthDay[0] === anchorDay)
+    || Boolean(ordinalWeekday)
     || semantic.frequency === "YEARLY" && (!semantic.byMonth || semantic.byMonth.length === 1)
       && (!semantic.byMonthDay || semantic.byMonthDay.length === 1 && semantic.byMonthDay[0] === anchorDay)
       && (!semantic.byMonth || semantic.byMonth.length === 1 && semantic.byMonth[0] === anchorMonth)
@@ -795,6 +799,11 @@ export function calendarOwnedTodoistRecurrence(
     ? byDay?.length === 1 && weekdayCodes[byDay[0]] ? weekdayCodes[byDay[0]] : !byDay ? startWeekday : undefined
     : undefined;
   if (semantic.frequency === "WEEKLY" && (!weekday || weekday !== startWeekday)) return undefined;
+  const monthlyOrdinalMatch = semantic.frequency === "MONTHLY" && semantic.byDay?.length === 1
+    ? /^(-1|[1-5])(MO|TU|WE|TH|FR)$/.exec(semantic.byDay[0]) : undefined;
+  const monthlyOrdinal = monthlyOrdinalMatch ? Number(monthlyOrdinalMatch[1]) : undefined;
+  const monthlyWeekday = monthlyOrdinalMatch ? weekdayCodes[monthlyOrdinalMatch[2]] : undefined;
+  if (monthlyOrdinalMatch && (!monthlyWeekday || semantic.interval !== 1)) return undefined;
 
   // Google returns canceled exceptions in this inventory. They still count
   // toward COUNT and remain scheduled members of UNTIL-bounded series.
@@ -836,7 +845,9 @@ export function calendarOwnedTodoistRecurrence(
   const frequency = semantic.frequency.toLowerCase() as "daily" | "weekly" | "monthly" | "yearly";
   const startDay = Number(startParts.day);
   const startMonth = monthLookup.get(startParts.month.toLowerCase().slice(0, 3));
-  const cadence = semantic.frequency === "WEEKLY" ? `every ${weekday}`
+  const cadence = monthlyOrdinal !== undefined && monthlyWeekday
+    ? `every ${monthlyOrdinal === -1 ? "last" : ordinalLabels[monthlyOrdinal - 1]} ${monthlyWeekday}`
+    : semantic.frequency === "WEEKLY" ? `every ${weekday}`
     : semantic.frequency === "DAILY" ? `every ${semantic.interval === 1 ? "day" : `${semantic.interval} days`}`
       : semantic.frequency === "MONTHLY" ? `every ${semantic.interval === 1 ? "month" : `${semantic.interval} months`}`
         : `every ${semantic.interval === 1 ? "year" : `${semantic.interval} years`}`;
@@ -846,10 +857,12 @@ export function calendarOwnedTodoistRecurrence(
   // same, so compare the equivalent inclusive UNTIL representation on readback.
   const verifiedSemantic = semantic.frequency === "WEEKLY" || !count ? semantic
     : { ...semantic, count: undefined, until: endBoundary.replace(/-/g, "") };
-  return { dueString, endDate, ...(weekday ? { weekday } : {}), rule, semantic: verifiedSemantic,
+  return { dueString, endDate, ...(weekday ? { weekday } : {}),
+    ...(monthlyOrdinal !== undefined && monthlyWeekday ? { monthlyOrdinal, weekday: monthlyWeekday } : {}),
+    rule, semantic: verifiedSemantic,
     ...(semantic.frequency === "WEEKLY" ? {} : { frequency }),
     ...(semantic.interval > 1 ? { interval: semantic.interval } : {}),
-    ...((semantic.byMonthDay?.[0] || (semantic.frequency === "MONTHLY" || semantic.frequency === "YEARLY" ? startDay : undefined))
+    ...((semantic.byMonthDay?.[0] || (semantic.frequency === "MONTHLY" && !monthlyOrdinalMatch || semantic.frequency === "YEARLY" ? startDay : undefined))
       ? { dayOfMonth: semantic.byMonthDay?.[0] || startDay } : {}),
     ...((semantic.byMonth?.[0] || (semantic.frequency === "YEARLY" ? startMonth : undefined))
       ? { month: semantic.byMonth?.[0] || startMonth } : {}), time: timeValue,

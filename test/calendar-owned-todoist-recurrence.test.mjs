@@ -93,6 +93,22 @@ test("finite daily and monthly rules map only after complete exact instance inve
   assert.equal(matchesCalendarOwnedRecurringTask(yearlyTask, yearlyInstances[0], yearlyRule, "Europe/London"), true);
 });
 
+test("finite monthly ordinal weekdays map only when the complete inventory matches", () => {
+  const master = { id: "ordinal-monthly", summary: "Task", start: { date: "2027-01-11" },
+    recurrence: ["RRULE:FREQ=MONTHLY;BYDAY=2MO;UNTIL=20270430"] };
+  const dates = ["2027-01-11", "2027-02-08", "2027-03-08", "2027-04-12"];
+  const schedule = dates.map((date, index) => ({ id: `ordinal-${index}`, recurringEventId: master.id,
+    status: "confirmed", originalStartTime: { date }, start: { date } }));
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence.dueString, "every 2nd Monday starting 11 Jan 2027 and ending 30 Apr 2027");
+  assert.equal(recurrence.monthlyOrdinal, 2);
+  assert.equal(recurrence.weekday, "Monday");
+  const task = { id: "ordinal-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true);
+  const incomplete = schedule.slice(0, -1);
+  assert.equal(calendarOwnedTodoistRecurrence(master, incomplete, "Europe/London"), undefined);
+});
+
 test("finite all-day weekly UNTIL preserves its inclusive boundary after exact instance readback", async () => {
   const master = {
     id: "master", iCalUID: "series", summary: "Task", description: "",
