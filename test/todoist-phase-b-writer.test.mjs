@@ -37,9 +37,11 @@ class State {
 }
 function setup({exception=false, lookupExisting=false, missingVersion=false,
   changedBeforeRollback=false, rollbackFailure=false, createdConflict=false,
-  unconfirmedCreation=false, delayedInstancesOnce=false, sourceTask=task, eventName="item:added"}={}){
+  unconfirmedCreation=false, delayedInstancesOnce=false, loseFirstMappingResponse=false,
+  sourceTask=task, eventName="item:added"}={}){
   const state=new State(), instances=["2027-01-10","2027-04-10","2027-07-10"].map((d,i)=>eventInstance(`phase-b-instance-${i}`,d));
   const projectComments=[];
+  let mappingResponseLost=false;
   const master={id:"phase-b-master",etag:"etag-1",status:"confirmed",summary:task.content,description:task.description,
     start:{date:"2027-01-10"},end:{date:"2027-01-11"},recurrence:["RRULE:FREQ=MONTHLY;INTERVAL=3"],
     extendedProperties:{shared:{taskId:task.id,syncRecurrenceOwner:"todoist",todoistRecurrence:"every quarter",
@@ -106,6 +108,10 @@ function setup({exception=false, lookupExisting=false, missingVersion=false,
       if(index<0)projectComments.push(comment);else projectComments[index]=comment;
       const [marker,payload]=content.split("\n");
       if(marker===MAPPING_COMMENT_MARKER)state.mapping=JSON.parse(payload);
+      if(loseFirstMappingResponse&&!mappingResponseLost&&marker===MAPPING_COMMENT_MARKER){
+        mappingResponseLost=true;
+        throw new TypeError("connection dropped after mapping comment commit");
+      }
       return structuredClone(comment);
     },
     async updateComment(commentId,content){
@@ -175,6 +181,29 @@ test("delayed Calendar occurrence visibility preserves deterministic master and 
   assert.equal(f.state.mapping?.masterEventId,deterministicId);
   assert.equal(f.projectComments.filter(comment=>comment.content.startsWith(MAPPING_COMMENT_MARKER)).length,1);
   assert.ok(f.state.audits.some(entry=>entry.action==="todoist_phase_b_native_calendar_created"));
+}));
+
+test("recurring create retries a committed mapping comment after its response is lost",()=>withGate(true,async()=>{
+  const f=setup({loseFirstMappingResponse:true});
+  f.events.delete("phase-b-master");
+
+  await assert.rejects(f.sync.process(f.delivery),/mapping readback needs retry/);
+  const deterministicId=f.creates[0].id;
+  const machineComments=()=>f.projectComments.filter(comment=>comment.content.startsWith(MAPPING_COMMENT_MARKER));
+  assert.equal(f.events.has(deterministicId),true);
+  assert.equal(machineComments().length,1,"the first delivery committed a single machine mapping before losing its response");
+
+  await f.sync.process({...f.delivery,id:"retry-after-mapping-comment-response-loss"});
+
+  assert.ok(f.creates.every(event=>event.id===deterministicId),"redelivery must reuse the deterministic master identity");
+  assert.equal([...f.events.values()].filter(event=>event.extendedProperties?.shared?.taskId===task.id
+    &&event.extendedProperties?.shared?.todoistPhaseBVersion==="1").length,1);
+  assert.equal(machineComments().length,1,"redelivery must retain exactly one verified mapping comment");
+  const payload=JSON.parse(machineComments()[0].content.split("\n")[1]);
+  assert.equal(payload.taskId,task.id);
+  assert.equal(payload.masterEventId,deterministicId);
+  assert.ok(f.state.audits.some(entry=>entry.action==="todoist_phase_b_native_calendar_created"
+    ||entry.action==="todoist_phase_b_existing_series_preserved"));
 }));
 
 test("supported recurrence uses native Calendar creation without a feature flag",()=>withGate(false,async()=>{
