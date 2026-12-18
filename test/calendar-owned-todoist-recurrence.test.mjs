@@ -104,9 +104,25 @@ test("finite monthly ordinal weekdays map only when the complete inventory match
   assert.equal(recurrence.monthlyOrdinal, 2);
   assert.equal(recurrence.weekday, "Monday");
   const task = { id: "ordinal-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
-  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true);
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true,
+    JSON.stringify(calendarOwnedRecurringTaskReadback(task, schedule[0], recurrence, "Europe/London")));
   const incomplete = schedule.slice(0, -1);
   assert.equal(calendarOwnedTodoistRecurrence(master, incomplete, "Europe/London"), undefined);
+});
+
+test("finite multi-weekday series preserves the full weekday set and inclusive end", () => {
+  const master = { id: "finite-multiday", summary: "Task", start: { date: "2027-01-04" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=MO,FR;UNTIL=20270120"] };
+  const dates = ["2027-01-04", "2027-01-08", "2027-01-11", "2027-01-15", "2027-01-18"];
+  const schedule = dates.map((date, index) => ({ id: `multi-${index}`, recurringEventId: master.id,
+    status: "confirmed", originalStartTime: { date }, start: { date } }));
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence.dueString, "every mon, fri starting 4 Jan 2027 and ending 20 Jan 2027");
+  assert.deepEqual(recurrence.weekdays, ["Monday", "Friday"]);
+  const task = { id: "multi-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true,
+    JSON.stringify(calendarOwnedRecurringTaskReadback(task, schedule[0], recurrence, "Europe/London")));
+  assert.equal(calendarOwnedTodoistRecurrence(master, schedule.slice(1), "Europe/London"), undefined);
 });
 
 test("finite all-day weekly UNTIL preserves its inclusive boundary after exact instance readback", async () => {
