@@ -153,6 +153,22 @@ test("multi-weekday recurrence preserves its multi-week interval", async () => {
   assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence(openTask, current, openRecurrence, "Europe/London"), true);
   assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence({ ...openTask, due: { ...openTask.due,
     string: "every 2 weeks on Monday, Friday starting 4 Jan 2027" } }, current, openRecurrence, "Europe/London"), false);
+
+  const timed = { id: "timed-alternating-weekdays", summary: "Task",
+    start: { dateTime: "2027-03-08T09:00:00+00:00", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5"] };
+  const timedStarts = ["2027-03-08T09:00:00+00:00", "2027-03-10T09:00:00+00:00",
+    "2027-03-22T09:00:00+00:00", "2027-03-24T09:00:00+00:00", "2027-04-05T08:00:00+00:00"];
+  const timedSchedule = timedStarts.map((dateTime, index) => ({ id: `timed-alternating-${index}`,
+    recurringEventId: timed.id, status: "confirmed", originalStartTime: { dateTime, timeZone: "Europe/London" },
+    start: { dateTime, timeZone: "Europe/London" } }));
+  const timedRecurrence = await verifiedCalendarOwnedRecurrence(timed, timedSchedule, "Europe/London");
+  assert.equal(timedRecurrence.dueString,
+    "every 2 weeks on Monday, Wednesday at 9:00am starting 8 Mar 2027 and ending 5 Apr 2027");
+  const timedTask = { id: "timed-alternating-task",
+    ...calendarOwnedRecurringTaskPayload(timedSchedule[0], timedRecurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(timedTask, timedSchedule[0], timedRecurrence, "Europe/London"), true,
+    JSON.stringify(calendarOwnedRecurringTaskReadback(timedTask, timedSchedule[0], timedRecurrence, "Europe/London")));
 });
 
 test("finite fixed monthly day lists preserve every date and the inclusive end", () => {
