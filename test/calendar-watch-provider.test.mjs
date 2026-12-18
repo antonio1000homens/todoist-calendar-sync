@@ -53,6 +53,20 @@ test("Calendar occurrence discovery follows every page within the requested wind
   }
 });
 
+test("Calendar occurrence discovery rejects invalid windows before provider access", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("invalid window must not call Google Calendar"); };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    await assert.rejects(calendar.listOccurrencesInWindow("not-a-date", "2027-01-03T00:00:00.000Z"));
+    await assert.rejects(calendar.listOccurrencesInWindow("2027-01-03T00:00:00.000Z", "2027-01-01T00:00:00.000Z"));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 for (const [name, pages] of [
   ["malformed items", [{ items: null }]],
   ["event without ID", [{ items: [{ start: { date: "2027-01-01" } }] }]],
