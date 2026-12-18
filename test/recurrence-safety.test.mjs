@@ -1627,10 +1627,10 @@ test("an unverified legacy occurrence link remains an unverified recurrence outc
   const occurrenceId = `${MASTER}_20270902`;
   const task = { id: taskId, content: "Annual renewal", description: "",
     project_id: profiles[PROFILE].todoistProjectId,
-    due: { date: "2028-09-02", string: "every year", is_recurring: true } };
+    due: { date: "2027-09-02", string: "every year", is_recurring: true } };
   const master = { id: MASTER, iCalUID: SERIES, etag: "unverified-master-v1", status: "confirmed",
     summary: task.content, description: "", start: { date: "2026-09-02" }, end: { date: "2026-09-03" },
-    recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId } } };
+    recurrence: ["RRULE:FREQ=YEARLY"], extendedProperties: { shared: { taskId, syncTaskId: "" } } };
   const active = { ...instance(occurrenceId, "2027-09-02", "2027-09-03"), etag: "unverified-occurrence-v1",
     summary: task.content, description: "", extendedProperties: { shared: { taskId } } };
   const state = new FakeState();
@@ -1647,11 +1647,12 @@ test("an unverified legacy occurrence link remains an unverified recurrence outc
 
   assert.equal(result.total, 1);
   assert.equal(result.unverified, 1);
-  assert.equal(result.diagnostics.unverified_occurrence_mapped_occurrence_does_not_match_current_due, 1,
+  assert.equal(result.diagnostics.unverified_malformed_correlation, 1,
     JSON.stringify({ diagnostics: result.diagnostics, audits: state.audits }));
   assert.equal(result.repaired, 0);
   const mismatchAudit = state.audits.find(entry => entry.action === "calendar_recurrence_legacy_occurrence_identity_unverified");
-  assert.equal(mismatchAudit?.detail.reason, "mapped_occurrence_does_not_match_current_due");
+  assert.equal(mismatchAudit?.detail.reason, "provider_identity_or_recurrence_mismatch");
+  assert.ok(mismatchAudit?.detail.mismatchCategories?.includes("malformed_correlation"));
   assert.equal(clients.projectComments[0].content, originalComment);
   assert.equal(clients.calendarCorrelationWrites.length, 0);
   assert.equal(clients.todoistUpserts.length, 0);

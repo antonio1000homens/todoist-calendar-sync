@@ -2800,8 +2800,11 @@ export class Synchronizer {
         throw error;
       }
       const shared = master.extendedProperties?.shared || {};
+      const occurrenceShared = occurrence.extendedProperties?.shared || {};
       const linkedIds = [shared.taskId, shared.syncTaskId].filter((id): id is string => Boolean(id));
       const mismatchCategories = [
+        ...(invalidCalendarCorrelationFields(shared).length || invalidCalendarCorrelationFields(occurrenceShared).length
+          ? ["malformed_correlation"] : []),
         ...(task.id !== taskId ? ["task_identity_mismatch"] : []),
         ...(task.project_id !== projectId ? ["task_project_mismatch"] : []),
         ...(task.due?.is_recurring ? [] : ["task_due_not_recurring"]),
@@ -2832,8 +2835,8 @@ export class Synchronizer {
         // task's exact due, the content agrees, and the full Calendar rule
         // (including explicit exceptions) is supported. This preserves the
         // task ID while refusing title/date-based recovery.
-        const occurrenceShared = occurrence.extendedProperties?.shared || {};
         const legacyConversionGuardFailures = [
+          ...(invalidCalendarCorrelationFields(occurrenceShared).length ? ["legacy_occurrence_malformed_correlation"] : []),
           ...(!task.due?.is_recurring && !startsMatch(occurrence, task) ? ["legacy_task_due_mismatch"] : []),
           ...(!task.due?.is_recurring && normalizedText(occurrence.summary) !== normalizedText(task.content)
             ? ["legacy_task_content_mismatch"] : []),
@@ -2909,6 +2912,8 @@ export class Synchronizer {
             const freshParsed = parseMappingComment(freshComment);
             const freshEvidenceUnchanged = Boolean(freshTask.updated_at === task.updated_at && !freshTask.due?.is_recurring
               && sameCalendarDeltaTaskEvidence(task, freshTask)
+              && !invalidCalendarCorrelationFields(freshMaster.extendedProperties?.shared || {}).length
+              && !invalidCalendarCorrelationFields(freshOccurrence.extendedProperties?.shared || {}).length
               && freshMaster.etag === master.etag && freshMaster.status === "confirmed"
               && freshOccurrence.etag === occurrence.etag && freshOccurrence.status === "confirmed"
               && freshOccurrence.recurringEventId === master.id && startsMatch(freshOccurrence, freshTask)
@@ -2991,6 +2996,8 @@ export class Synchronizer {
       if (!occurrence.etag || active.id !== occurrence.id || active.etag !== occurrence.etag || active.status !== "confirmed"
         || active.recurringEventId !== master.id || !startsMatch(active, freshTask)
         || freshMaster.id !== master.id || freshMaster.etag !== master.etag
+        || invalidCalendarCorrelationFields(freshMaster.extendedProperties?.shared || {}).length
+        || invalidCalendarCorrelationFields(active.extendedProperties?.shared || {}).length
         || freshTask.updated_at !== task.updated_at || !freshParsed || "error" in freshParsed
         || freshComment.id !== legacy.projectCommentId || freshComment.project_id !== projectId
         || freshParsed.payload.taskId !== task.id || freshParsed.payload.eventId !== occurrence.id
