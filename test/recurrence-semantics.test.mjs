@@ -126,6 +126,24 @@ test("explicit all-day finite Todoist end dates preserve inclusive Calendar UNTI
     undefined, "a missing end year is ambiguous and stays unsupported");
 });
 
+test("finite COUNT and inclusive UNTIL compare only when the whole schedule is proven", () => {
+  const counted = classifyCalendarRule(
+    "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;COUNT=4", verified("2027-01-14"));
+  const ended = classifyTodoistRule(
+    "every 14 Jan, 14 Apr ending 14 Apr 2028", verified("2027-01-14"));
+  assert.equal(ended.semantic.until, "20280414");
+  assert.equal(compareOccurrenceSemantics(counted.semantic, ended.semantic).equivalent, true);
+
+  const earlyEnd = { ...ended.semantic, until: "20280114" };
+  assert.equal(compareOccurrenceSemantics(counted.semantic, earlyEnd).equivalent, false);
+
+  // The next date is outside the expander's 160-year horizon, so apparent
+  // equality of the single visible occurrence is not a completeness proof.
+  const sparseCount = { frequency: "YEARLY", interval: 1000, startDate: "2027-01-14", count: 1 };
+  const sparseUntil = { frequency: "YEARLY", interval: 1000, startDate: "2027-01-14", until: "30270114" };
+  assert.equal(compareOccurrenceSemantics(sparseCount, sparseUntil).equivalent, false);
+});
+
 test("strictly rejects unknown/duplicated/invalid and compound components", () => {
   for (const [rule, reason] of [
     ["RRULE:FREQ=WEEKLY;INTERVAL=1;INTERVAL=2", "duplicate_component"],
