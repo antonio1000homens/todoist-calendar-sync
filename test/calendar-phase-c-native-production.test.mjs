@@ -24,8 +24,7 @@ test("native Phase C admits proven rules by default and rejects unsupported rule
     const start = "2027-01-08";
     for (const rule of ["RRULE:FREQ=WEEKLY;BYDAY=MO,FR;COUNT=4",
       "RRULE:FREQ=WEEKLY;BYDAY=MO,FR;UNTIL=20271231",
-      "RRULE:FREQ=WEEKLY;BYDAY=MO,FR;BYMONTHDAY=8",
-      "RRULE:FREQ=WEEKLY;BYDAY=MO,FR;INTERVAL=3"])
+      "RRULE:FREQ=WEEKLY;BYDAY=MO,FR;BYMONTHDAY=8"])
       assert.equal(nativeCalendarRecurrenceCandidate(m(start, rule)), false, rule);
     const calendar = m("2027-01-08", "RRULE:FREQ=WEEKLY;BYDAY=MO,FR");
     assert.equal(nativeCalendarRecurrenceCandidate(calendar), true);
@@ -42,6 +41,23 @@ test("native Phase C admits proven rules by default and rejects unsupported rule
       [i("2027-01-08",0),i("2027-01-12",1),i("2027-01-15",2)],
       "Europe/London", async () => []), undefined);
   } finally {}
+});
+test("three-week multi-weekday recurrence requires exact anchored inventory and readback", async () => {
+  const calendar = m("2027-01-08", "RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,FR");
+  assert.equal(nativeCalendarRecurrenceCandidate(calendar), true);
+  const dates = ["2027-01-08", "2027-01-25", "2027-01-29", "2027-02-15", "2027-02-19"];
+  const instances = dates.map((date, index) => i(date, index));
+  const recurrence = await verifiedCalendarOwnedRecurrence(calendar, instances, "Europe/London", async () => []);
+  assert.equal(recurrence?.dueString, "every 3 weeks on Monday, Friday starting 8 Jan 2027");
+  const task = { id: "same-three-week-task", due: { date: dates[0], is_recurring: true,
+    string: recurrence.dueString } };
+  assert.equal(calendarOwnedRecurringTaskReadback(task, instances[0], recurrence, "Europe/London").matches, true);
+  assert.equal(matchesCalendarOwnedRecurringRule({ ...task, due: { ...task.due, date: dates[1] } },
+    recurrence, "Europe/London"), true);
+  const moved = instances.map(value => ({ ...value }));
+  moved[2] = { ...moved[2], start: { date: "2027-01-30" } };
+  assert.equal(await verifiedCalendarOwnedRecurrence(calendar, moved, "Europe/London", async () => []), undefined,
+    "an occurrence moved off the exact three-week cadence cannot be adopted");
 });
 test("multi-weekday readback accepts one recurring Todoist identity, rejects unrelated cadence", async () => {
   try {
