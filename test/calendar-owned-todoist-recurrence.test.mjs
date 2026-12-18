@@ -125,6 +125,22 @@ test("finite multi-weekday series preserves the full weekday set and inclusive e
   assert.equal(calendarOwnedTodoistRecurrence(master, schedule.slice(1), "Europe/London"), undefined);
 });
 
+test("finite fixed monthly day lists preserve every date and the inclusive end", () => {
+  const master = { id: "finite-month-days", summary: "Task", start: { date: "2027-01-02" },
+    recurrence: ["RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27;UNTIL=20270331"] };
+  const dates = ["2027-01-02", "2027-01-15", "2027-01-27", "2027-02-02", "2027-02-15", "2027-02-27",
+    "2027-03-02", "2027-03-15", "2027-03-27"];
+  const schedule = dates.map((date, index) => ({ id: `month-day-${index}`, recurringEventId: master.id,
+    status: "confirmed", originalStartTime: { date }, start: { date } }));
+  const recurrence = calendarOwnedTodoistRecurrence(master, schedule, "Europe/London");
+  assert.equal(recurrence.dueString, "every 2, 15, 27 starting 2 Jan 2027 and ending 31 Mar 2027");
+  assert.deepEqual(recurrence.monthDays, [2, 15, 27]);
+  const task = { id: "month-day-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true,
+    JSON.stringify(calendarOwnedRecurringTaskReadback(task, schedule[0], recurrence, "Europe/London")));
+  assert.equal(calendarOwnedTodoistRecurrence(master, schedule.slice(1), "Europe/London"), undefined);
+});
+
 test("finite all-day weekly UNTIL preserves its inclusive boundary after exact instance readback", async () => {
   const master = {
     id: "master", iCalUID: "series", summary: "Task", description: "",
