@@ -74,7 +74,9 @@ test("production Todoist creation paths must supply checked Calendar provenance"
     }
     for(const args of callArguments(source,"createTaskOnce",location)) {
       assert.ok(args.length>=3,"Todoist idempotent creation missing Calendar source: "+location);
-      assert.match(args[2],/calendarReplaySourceIds\s*\(|args\[2\]/,
+      // The provider's normal upsert path forwards the already-validated
+      // provenance argument into the same idempotent create helper.
+      assert.match(args[2],/calendarReplaySourceIds\s*\(|args\[2\]|sourceEventIds/,
         "Todoist idempotent creation has unverified source: "+location);
       repairs++;
     }
@@ -88,6 +90,6 @@ test("production Todoist creation paths must supply checked Calendar provenance"
     "Normal Calendar-origin task creation must bind checked provider provenance");
   assert.match(manualSource,/upsertTask\([^;]*calendarReplaySourceIds\(/s,
     "Manual Calendar-origin task creation must bind checked provider provenance");
-  assert.equal(repairs,1,
-    "only the guarded repair dispatcher retains idempotent task creation; normal sync keeps provider IDs");
+  assert.equal(repairs,2,
+    "the guarded repair dispatcher and normal upsert path use idempotent creation with checked provenance");
 });

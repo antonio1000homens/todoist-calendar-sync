@@ -45,6 +45,40 @@ test("Todoist completion rereads the exact task and issues one idempotent close 
   }finally{globalThis.fetch=originalFetch;}
 });
 
+test("Calendar task creation uses a stable Todoist Sync command and recovers its task ID on retry",async()=>{
+  const originalFetch=globalThis.fetch,calls=[];
+  globalThis.fetch=async(url,init={})=>{
+    calls.push({url,init});
+    if(url.endsWith("/sync")){
+      const form=new URLSearchParams(init.body);
+      const commands=JSON.parse(form.get("commands"));
+      assert.equal(commands.length,1);
+      assert.equal(commands[0].type,"item_add");
+      assert.equal(commands[0].args.project_id,"project-1");
+      assert.equal(commands[0].args.content,"Calendar fixture");
+      assert.equal(commands[0].args.due.date,"2099-03-04T09:30:00Z");
+      return Response.json({sync_status:{[commands[0].uuid]:"ok"},
+        temp_id_mapping:{[commands[0].temp_id]:"task-created"}});
+    }
+    if(url.endsWith("/tasks/task-created"))
+      return Response.json({id:"task-created",project_id:"project-1",content:"Calendar fixture",is_completed:false});
+    throw new Error(`Unexpected Todoist request: ${url}`);
+  };
+  try{
+    const todoist=new Todoist("test-token");
+    const task={content:"Calendar fixture",project_id:"project-1",due:{datetime:"2099-03-04T09:30:00Z"}};
+    const first=await todoist.upsertTask(task,undefined,["instance-id","calendar-master-id"]);
+    const second=await todoist.upsertTask(task,undefined,["instance-id","calendar-master-id"]);
+    assert.equal(first.id,"task-created");
+    assert.equal(second.id,"task-created");
+    const commands=calls.filter(call=>call.url.endsWith("/sync")).map(call=>JSON.parse(new URLSearchParams(call.init.body).get("commands"))[0]);
+    assert.equal(commands.length,2);
+    assert.equal(commands[0].uuid,commands[1].uuid,"retry must reuse the Sync command UUID");
+    assert.equal(commands[0].temp_id,commands[1].temp_id,"retry must reuse the temporary ID");
+    assert.equal(calls.filter(call=>call.url.endsWith("/tasks/task-created")).length,2,"each attempt verifies the recovered task by readback");
+  }finally{globalThis.fetch=originalFetch;}
+});
+
 test("Todoist completion does not advance an already completed task again",async()=>{
   const originalFetch=globalThis.fetch,calls=[];
   globalThis.fetch=async(url,init={})=>{
