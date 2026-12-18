@@ -208,6 +208,11 @@ test("actual worker chain creates and replays a finite annual month-list master"
   assert.equal(f.state.mapping.eventId,f.writes[0].id);
   assert.equal(f.state.mapping.todoistPhaseBVersion,1);
   assert.equal(f.projectComments.length,1);
+  const persisted = JSON.parse(f.projectComments[0].content.split("\n")[1]);
+  assert.equal(persisted.taskId,f.task.id);
+  assert.equal(persisted.masterEventId,f.writes[0].id,"mapping comment must store the actual returned Calendar master ID");
+  assert.equal(persisted.eventId,f.writes[0].id);
+  assert.equal(persisted.seriesId,f.task.id,"finite native series must use one stable task-level correlation");
   await f.sync.process({...f.delivery,id:"duplicate-finite-annual-month-list"});
   assert.equal(f.writes.length,1,"repeat delivery cannot create another finite master");
   assert.equal(f.projectComments.length,1,"replay retains one matching provider mapping comment");
