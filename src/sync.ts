@@ -4050,6 +4050,7 @@ export class Synchronizer {
         const liveMaster = await calendar.getEvent(event.id);
         const shared = liveMaster.extendedProperties?.shared || {};
         const malformedCorrelationFields = invalidCalendarCorrelationFields(shared);
+        const missingTaskCorrelation = shared.taskId !== mapping.taskId && shared.syncTaskId !== mapping.taskId;
         const mismatchedCorrelationFields = ([
           ["taskId", shared.taskId, mapping.taskId],
           ["syncTaskId", shared.syncTaskId, mapping.taskId],
@@ -4063,10 +4064,11 @@ export class Synchronizer {
           .map(([field]) => field);
         if (liveMaster.id !== event.id || liveMaster.status !== "cancelled" || liveMaster.recurringEventId
           || !liveMaster.recurrence?.some(rule => rule.startsWith("RRULE:"))
-          || malformedCorrelationFields.length > 0 || mismatchedCorrelationFields.length > 0) {
+          || missingTaskCorrelation || malformedCorrelationFields.length > 0 || mismatchedCorrelationFields.length > 0) {
           return this.state.audit(delivery.profile, "calendar_recurrence_master_delete_identity_conflict", {
             eventId: event.id, taskId: mapping.taskId, correlatedTaskId: shared.taskId || shared.syncTaskId,
-            liveStatus: liveMaster.status, malformedCorrelationFields, mismatchedCorrelationFields,
+            liveStatus: liveMaster.status, missingTaskCorrelation, malformedCorrelationFields,
+            mismatchedCorrelationFields,
             reason: "cancelled_master_readback_mismatch",
           });
         }

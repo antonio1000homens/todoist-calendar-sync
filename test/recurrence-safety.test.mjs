@@ -2519,6 +2519,31 @@ test("cancelled Todoist-native master with a blank correlation ID cannot delete 
   assert.deepEqual(identityAudit?.detail.mismatchedCorrelationFields, ["syncMasterEventId"]);
 });
 
+test("cancelled Todoist-native master without a task correlation cannot delete the task", async () => {
+  const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
+  const master = { ...toCalendarEvent(task), id: "todoist-master", status: "confirmed" };
+  const active = todoistInstance(master.id, task.id, "instance-6", "2026-09-06");
+  const link = todoistOwnedLink(master, active, task.id);
+  const state = new FakeState(link);
+  let purges = 0;
+  state.purgeDeletedPair = async () => { purges++; return true; };
+  const tasks = new Map([[task.id, task]]);
+  const cancelledDelta = { ...master, status: "cancelled" };
+  const clients = fakeClients(state, [active], tasks, cancelledDelta);
+  clients.events.set(master.id, { ...cancelledDelta,
+    extendedProperties: { shared: { todoistRecurrence: "every day" } } });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.process({ id: "uncorrelated-cancelled-master", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-12-16T08:05:00Z", headers: {}, body: "" });
+
+  assert.equal(tasks.has(task.id), true);
+  assert.deepEqual(clients.todoistDeletes, []);
+  assert.equal(purges, 0);
+  const identityAudit = state.audits.find(entry => entry.action === "calendar_recurrence_master_delete_identity_conflict");
+  assert.equal(identityAudit?.detail.missingTaskCorrelation, true);
+});
+
 test("Calendar series rule edit updates the Todoist-owned task without replacing either identity", async () => {
   const task = { id: "task-recurring", project_id: profiles[PROFILE].todoistProjectId,
     content: "Water plants", description: "", due: { date: "2099-01-01", string: "every day", is_recurring: true } };
