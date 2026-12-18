@@ -2496,17 +2496,29 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           throw new Error(`Finite annual month-list expected ${expectedDates.length} exact Calendar instances; observed ${actualDates.length}`);
         }
       }
-      if (spec.cadence === "finite_weekly") {
-        const finiteWindowStart = new Date(matrixStart.getTime() - 24 * 60 * 60 * 1000).toISOString();
-        const finiteWindowEnd = new Date(matrixStart.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
+      if (["finite_weekly", "finite_annual_month_list"].includes(spec.cadence)) {
+        const finiteAnnualDates = spec.cadence === "finite_annual_month_list"
+          ? [
+            `${annualMonthListYear}-01-14`, `${annualMonthListYear}-04-14`,
+            `${annualMonthListYear + 1}-01-14`, `${annualMonthListYear + 1}-04-14`,
+          ] : undefined;
+        const finiteWindowStart = new Date(finiteAnnualDates
+          ? new Date(`${finiteAnnualDates[0]}T00:00:00.000Z`).getTime() - 24 * 60 * 60 * 1000
+          : matrixStart.getTime() - 24 * 60 * 60 * 1000).toISOString();
+        const finiteWindowEnd = new Date(finiteAnnualDates
+          ? new Date(`${finiteAnnualDates.at(-1)}T00:00:00.000Z`).getTime() + 24 * 60 * 60 * 1000
+          : matrixStart.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
         const finiteOccurrences = (await calendar.listInstancesInWindow(
           fixture.eventId, finiteWindowStart, finiteWindowEnd,
         )).filter((item) => item.recurringEventId === fixture.eventId && item.status !== "cancelled"
           && item.originalStartTime);
         finiteOccurrences.sort((left, right) => Date.parse(left.originalStartTime.dateTime || left.originalStartTime.date || "")
           - Date.parse(right.originalStartTime.dateTime || right.originalStartTime.date || ""));
-        if (finiteOccurrences.length !== 4) {
-          throw new Error(`Finite weekly acceptance expected four Calendar occurrences; observed ${finiteOccurrences.length}`);
+        if (finiteOccurrences.length !== 4
+          || (finiteAnnualDates && finiteAnnualDates.some((date, index) =>
+            (finiteOccurrences[index]?.originalStartTime?.dateTime || finiteOccurrences[index]?.originalStartTime?.date)
+              !== date))) {
+          throw new Error(`Finite ${spec.cadence} acceptance expected four exact Calendar occurrences; observed ${finiteOccurrences.length}`);
         }
         let finiteTask = await todoist.getTask(fixture.taskId);
         let finiteDue = finiteTask.due?.datetime || finiteTask.due?.date;
@@ -2525,7 +2537,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           const nextOccurrence = finiteOccurrences[completedIndex + 1];
           if (nextOccurrence) {
             finiteTask = await poll(
-              `${profile} finite Todoist recurrence advances its own task ${completedIndex + 1}`,
+              `${profile} finite ${spec.cadence} Todoist recurrence advances its own task ${completedIndex + 1}`,
               timeoutMs,
               () => todoist.getTask(fixture.taskId),
               task => task.id === fixture.taskId && task.due?.is_recurring
@@ -2535,7 +2547,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
 
           } else {
             const terminal = await poll(
-              `${profile} last finite Todoist occurrence completes without changing Calendar`, timeoutMs,
+              `${profile} last finite ${spec.cadence} occurrence completes without changing Calendar`, timeoutMs,
               async () => {
                 const [tasks, master, instances] = await Promise.all([
                   todoist.listTasks(config.todoistProjectId), calendar.getEvent(fixture.eventId),
@@ -2552,7 +2564,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
             const stillActiveByTitle = terminal.tasks.filter((item) => item.content === fixture.title
               && !item.is_completed && !item.completed_at);
             if (stillActiveByTitle.length) {
-              throw new Error("Completing the last finite occurrence left an active duplicate Todoist task");
+              throw new Error(`Completing the last finite ${spec.cadence} occurrence left an active duplicate Todoist task`);
             }
           }
           const [currentMaster, currentInstances] = await Promise.all([
@@ -2561,11 +2573,11 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
           ]);
           if (calendarSchedule(currentMaster, currentInstances)
             !== calendarSchedule(finiteMasterBefore, finiteInstancesBefore)) {
-            throw new Error("Finite Todoist completion changed Calendar recurrence history");
+            throw new Error(`Finite ${spec.cadence} Todoist completion changed Calendar recurrence history`);
           }
         }
         log("finite_recurrence_terminal_completion_verified", {
-          profile, taskIdPreservedUntilTerminal: true, noCalendarMutation: true,
+          profile, cadence: spec.cadence, taskIdPreservedUntilTerminal: true, noCalendarMutation: true,
         });
       }
       if (spec.cadence === "weekly") {
