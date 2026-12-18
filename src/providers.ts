@@ -773,21 +773,36 @@ export class GoogleCalendar {
    * instances for this parent are returned.
    */
   async listExplicitSeriesExceptions(masterId: string): Promise<CalendarEvent[]> {
+    if (typeof masterId !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(masterId))
+      throw new Error("Calendar exception inventory requires an exact master ID");
     const query = new URLSearchParams({
       singleEvents: "false", showDeleted: "true", maxResults: "2500",
     });
     const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
     let examined = 0;
     for (let page = 0; page < 20; page += 1) {
       const result = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events?${query}`,
       );
+      if (result.items !== undefined && !Array.isArray(result.items))
+        throw new Error("Calendar exception inventory returned invalid items");
       for (const item of result.items || []) {
         if (++examined > 10000) throw new Error("Calendar exception inventory exceeds safe limit");
-        if (item.recurringEventId === masterId) found.set(item.id, item);
+        if (!item || typeof item.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(item.id))
+          throw new Error("Calendar exception inventory returned an event without an exact ID");
+        if (item.recurringEventId !== masterId) continue;
+        const previous = found.get(item.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(item))
+          throw new Error("Calendar exception inventory changed during pagination");
+        found.set(item.id, item);
       }
-      if (!result.nextPageToken) return [...found.values()];
-      query.set("pageToken", result.nextPageToken);
+      const next = result.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar exception inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
     }
     throw new Error("Calendar exception inventory exceeded page limit");
   }

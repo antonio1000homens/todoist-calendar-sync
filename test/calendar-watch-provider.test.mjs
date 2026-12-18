@@ -21,6 +21,58 @@ function instancePageFetch(pages, calls = []) {
   return calls;
 }
 
+function exceptionPageFetch(pages, calls = []) {
+  let pageIndex = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (isGoogleOAuthUrl(url)) return Response.json({ access_token: "test-access-token" });
+    if (String(url).includes("/events?")) return Response.json(pages[pageIndex++]);
+    throw new Error(`Unexpected Calendar request ${url}`);
+  };
+  return calls;
+}
+
+test("Calendar exception inventory follows every page and returns only exact series exceptions", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
+  const second = { id: "series_20270102", recurringEventId: "series", status: "cancelled" };
+  const calls = exceptionPageFetch([
+    { items: [{ id: "unrelated" }, first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    assert.deepEqual(await calendar.listExplicitSeriesExceptions("series"), [first, second]);
+    const requests = calls.filter(({ url }) => url.includes("/events?"));
+    assert.equal(requests.length, 2);
+    assert.equal(new URL(requests[0].url).searchParams.get("singleEvents"), "false");
+    assert.equal(new URL(requests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["malformed items", [{ items: null }]],
+  ["event without ID", [{ items: [{ recurringEventId: "series" }] }]],
+  ["changing duplicate exception", [
+    { items: [{ id: "instance", recurringEventId: "series", status: "confirmed" }], nextPageToken: "next" },
+    { items: [{ id: "instance", recurringEventId: "series", status: "cancelled" }] },
+  ]],
+  ["repeated pagination token", [{ items: [], nextPageToken: "next" }, { items: [], nextPageToken: "next" }]],
+]) {
+  test(`Calendar exception inventory rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    exceptionPageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listExplicitSeriesExceptions("series"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
 test("bounded Calendar instance inventory follows every page and validates master identity", async () => {
   const originalFetch = globalThis.fetch;
   const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
