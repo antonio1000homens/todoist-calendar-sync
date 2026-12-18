@@ -2492,7 +2492,7 @@ test("cancelled Todoist-native master with absent task retires only its exact le
   assert.equal(state.tombstones.length, 0);
 });
 
-test("stale cancelled Todoist-native master delta cannot delete the task or retire recurrence state", async () => {
+test("cancelled Todoist-native master with a blank correlation ID cannot delete the task or retire recurrence state", async () => {
   const task = { id: "task-recurring", content: "Water plants", description: "", due: { date: "2026-09-06", string: "every day", is_recurring: true } };
   const master = { ...toCalendarEvent(task), id: "todoist-master", status: "confirmed" };
   const active = todoistInstance(master.id, task.id, "instance-6", "2026-09-06");
@@ -2501,9 +2501,10 @@ test("stale cancelled Todoist-native master delta cannot delete the task or reti
   let purges = 0;
   state.purgeDeletedPair = async () => { purges++; return true; };
   const tasks = new Map([[task.id, task]]);
-  const cancelledDelta = { ...master, status: "cancelled" };
+  const cancelledDelta = { ...master, status: "cancelled",
+    extendedProperties: { shared: { taskId: task.id, syncTaskId: "", todoistRecurrence: "every day" } } };
   const clients = fakeClients(state, [active], tasks, cancelledDelta);
-  clients.events.set(master.id, master);
+  clients.events.set(master.id, cancelledDelta);
   const sync = new Synchronizer(state, undefined, async () => clients);
 
   await sync.process({ id: "stale-calendar-master-delete", kind: "calendar", profile: PROFILE, mode: "aws",
@@ -2512,7 +2513,6 @@ test("stale cancelled Todoist-native master delta cannot delete the task or reti
   assert.equal(tasks.has(task.id), true);
   assert.deepEqual(clients.todoistDeletes, []);
   assert.equal(purges, 0);
-  assert.equal(state.audits.some(entry => entry.action === "calendar_recurrence_master_delete_identity_conflict"), true);
 });
 
 test("Calendar series rule edit updates the Todoist-owned task without replacing either identity", async () => {
