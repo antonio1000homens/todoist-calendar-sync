@@ -505,7 +505,7 @@ test("mapping comment creation with a lost response is recovered without a dupli
   assert.equal(recovered.projectCommentId, persisted.id);
 });
 
-test("recreated Calendar link replaces and retires duplicate same-task mappings only", async () => {
+test("recreated Calendar link retries failed duplicate deletion without rewriting its mapping", async () => {
   const projectId = profiles.home.todoistProjectId;
   const records = new Map();
   const oldOne = { ...mapping({ projectId, eventId: "old-master", masterEventId: "old-master",
@@ -523,6 +523,8 @@ test("recreated Calendar link replaces and retires duplicate same-task mappings 
   records.set("mapping-other-task", { id: "mapping-other-task", project_id: projectId,
     content: serializeMappingComment(unrelated, projectId, undefined, unrelated.mappingRevision) });
   const deleted = [];
+  let writes = 0;
+  let failFirstDelete = true;
   const client = {
     async listProjectComments(requestedProjectId) {
       assert.equal(requestedProjectId, projectId);
@@ -530,22 +532,33 @@ test("recreated Calendar link replaces and retires duplicate same-task mappings 
     },
     async upsertProjectComment(requestedProjectId, content, existingId) {
       assert.equal(requestedProjectId, projectId);
+      writes++;
       const comment = { id: existingId, project_id: projectId, content };
       records.set(existingId, comment);
       return structuredClone(comment);
     },
     async getComment(id) { return structuredClone(records.get(id)); },
-    async deleteComment(id) { deleted.push(id); records.delete(id); },
+    async deleteComment(id) {
+      deleted.push(id);
+      if (failFirstDelete) {
+        failFirstDelete = false;
+        throw new Error("simulated project comment deletion failure");
+      }
+      records.delete(id);
+    },
   };
   const recreated = { ...oldOne, eventId: "new-master", masterEventId: "new-master",
     seriesId: "new-series", mappingRevision: undefined, projectCommentId: undefined,
     updatedAt: "2026-09-09T10:00:00.000Z" };
 
+  await assert.rejects(upsertProjectMappingComment(client, recreated, projectId), /simulated project comment deletion failure/);
+  assert.equal(records.size, 4, "a failed duplicate deletion leaves all provider evidence intact for retry");
   const result = await upsertProjectMappingComment(client, recreated, projectId);
 
   assert.equal(result.eventId, "new-master");
   assert.equal(records.size, 3, "retain the replacement, human note, and unrelated task mapping");
-  assert.deepEqual(deleted, ["mapping-older"]);
+  assert.deepEqual(deleted, ["mapping-older", "mapping-older"]);
+  assert.equal(writes, 1, "retry cleans the duplicate without another mapping write");
   assert.equal(records.has(human.id), true);
   assert.equal(records.has("mapping-other-task"), true);
   const current = [...records.values()].map(parseMappingComment).filter(parsed => parsed && !("error" in parsed));
