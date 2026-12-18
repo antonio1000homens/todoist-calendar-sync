@@ -5336,7 +5336,7 @@ export class Synchronizer {
     const exactUnsupportedLinkedPair = !calendarRecurrence && !existing && task?.due?.is_recurring
       && task.project_id === profiles[delivery.profile].todoistProjectId
       && !task.is_deleted && !task.is_completed && !task.completed_at
-      && shared.taskId === task.id && sharedTaskIds.includes(task.id)
+      && (shared.taskId === task.id || shared.syncTaskId === task.id) && sharedTaskIds.includes(task.id)
       && !conflictingIds.length && active.status === "confirmed";
     if (exactUnsupportedLinkedPair && task) {
       const knownSeriesId = shared.syncSeriesId;
