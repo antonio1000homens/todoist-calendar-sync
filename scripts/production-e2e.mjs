@@ -9,6 +9,9 @@ import { StateRepository } from "../dist/repository.js";
 import { SyncControls } from "../dist/review-store.js";
 import { normalizedDescription } from "../dist/security.js";
 import { requestReconciliation } from "../dist/queue.js";
+import { calendarPhaseCCandidate, matchesCalendarPhaseCTask } from "../dist/calendar-todoist-phase-c.js";
+import { todoistPhaseBCandidate } from "../dist/todoist-calendar-phase-b.js";
+import { calendarRuleMatches, todoistRecurrenceToRrule } from "../dist/todoist-recurrence.js";
 import {
   uniqueProjectEventMapping,
   calendarResourceAbsent,
@@ -191,6 +194,24 @@ function futureWindow() {
   start.setUTCMinutes(0, 0, 0);
   const end = new Date(start.getTime() + 30 * 60 * 1000);
   return { start, end };
+}
+
+function recurrenceMatrixMatchesCalendarTask(master, task, expectedRule, timeZone) {
+  const start = master.start?.dateTime || master.start?.date;
+  if (!start || !calendarRuleMatches(master, expectedRule)) return false;
+  const translated = todoistRecurrenceToRrule(task, { start, timeZone });
+  if (translated) return calendarRuleMatches(master, translated);
+  const phaseC = calendarPhaseCCandidate(master, timeZone);
+  return matchesCalendarPhaseCTask(task, phaseC, start, timeZone);
+}
+
+function recurrenceMatrixTaskRule(task, timeZone) {
+  const start = task.due?.datetime || task.due?.date;
+  if (!start) return undefined;
+  const candidate = todoistPhaseBCandidate(task, {
+    start, source: "verified_current_schedule", timeZone,
+  });
+  return candidate.reason === "provider_readback_required" ? candidate.candidateRrule : undefined;
 }
 
 function timestampsMatch(left, right) {
@@ -2377,10 +2398,25 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     });
     log("current_occurrence_deletion_verified", { profile, taskIdPreserved: true, successorMapped: true });
 
+    const nextMatrixDate = predicate => {
+      const date = new Date(recurringStart);
+      date.setUTCHours(0, 0, 0, 0);
+      date.setUTCDate(date.getUTCDate() + 2);
+      for (let offset = 0; offset < 370; offset += 1) {
+        if (predicate(date)) return date.toISOString().slice(0, 10);
+        date.setUTCDate(date.getUTCDate() + 1);
+      }
+      throw new Error("Unable to find a future recurrence matrix anchor");
+    };
     const recurrenceMatrix = [
-      { cadence: "weekly", start: new Date(recurringStart.getTime() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), rule: "RRULE:FREQ=WEEKLY" },
-      { cadence: "monthly", start: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=15" },
-      { cadence: "yearly", start: new Date(Date.UTC(new Date().getUTCFullYear() + 1, new Date().getUTCMonth(), 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=YEARLY" },
+      { cadence: "daily", start: nextMatrixDate(() => true), rule: "RRULE:FREQ=DAILY", todoistPhrase: "every day" },
+      { cadence: "weekly", start: new Date(recurringStart.getTime() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), rule: "RRULE:FREQ=WEEKLY", todoistPhrase: "every week" },
+      { cadence: "monthly", start: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=15", todoistPhrase: "every month" },
+      { cadence: "yearly", start: new Date(Date.UTC(new Date().getUTCFullYear() + 1, new Date().getUTCMonth(), 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=YEARLY", todoistPhrase: "every year" },
+      { cadence: "multi_weekday", start: nextMatrixDate(date => [1, 5].includes(date.getUTCDay())), rule: "RRULE:FREQ=WEEKLY;BYDAY=MO,FR", todoistPhrase: "every mon, fri" },
+      { cadence: "alternate_weekday", start: nextMatrixDate(date => date.getUTCDay() === 5), rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", todoistPhrase: "every other Friday" },
+      { cadence: "multi_month_day", start: nextMatrixDate(date => [2, 15, 27].includes(date.getUTCDate())), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27", todoistPhrase: "every 2, 15, 27" },
+      { cadence: "monthly_interval", start: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=MONTHLY;INTERVAL=2" },
       { cadence: "finite_weekly", start: new Date(recurringStart.getTime() + 10 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), rule: "RRULE:FREQ=WEEKLY;COUNT=4" },
     ];
     for (const spec of recurrenceMatrix) {
@@ -2421,7 +2457,11 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         ({ readback, mapping }) => readback.recurrence?.length === 1
           && readback.extendedProperties?.shared?.taskId === fixture.taskId
           && mapping?.taskId === fixture.taskId && mapping.masterEventId === fixture.eventId
-          && mapping.seriesId,
+          && mapping.seriesId
+          && (spec.cadence === "finite_weekly"
+            ? calendarRuleMatches(readback, spec.rule) && projected.due?.is_recurring
+            : recurrenceMatrixMatchesCalendarTask(readback,
+              { ...projected, id: fixture.taskId }, spec.rule, calendarTimeZone)),
       );
       if (spec.cadence === "finite_weekly") {
         const finiteWindowStart = new Date(matrixStart.getTime() - 24 * 60 * 60 * 1000).toISOString();
@@ -2578,7 +2618,7 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       }
       log("recurrence_matrix_case_verified", { profile, cadence: spec.cadence, nativeTaskPreserved: true });
     }
-    for (const spec of recurrenceMatrix.filter((candidate) => candidate.cadence !== "finite_weekly")) {
+    for (const spec of recurrenceMatrix.filter((candidate) => candidate.todoistPhrase)) {
       const fixture = {
         cadence: `todoist_${spec.cadence}`,
         title: `[E2E ${token}] Todoist ${spec.cadence} recurrence`,
@@ -2586,20 +2626,22 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         taskId: undefined,
       };
       recurrenceMatrixFixtures.push(fixture);
-      const phrase = spec.cadence === "weekly" ? "every week"
-        : spec.cadence === "monthly" ? "every month" : "every year";
       const task = await todoist.upsertTask({
         content: fixture.title,
         description: "Disposable recurrence matrix fixture for production acceptance. Safe to delete.",
         project_id: config.todoistProjectId,
-        due: { string: phrase, is_recurring: true },
+        due: { string: spec.todoistPhrase, is_recurring: true },
       });
       fixture.taskId = task.id;
       if (!fixture.taskId || !task.due?.is_recurring) throw new Error(`Todoist ${spec.cadence} fixture is not a native recurring task`);
+      const todoistTimeZone = await todoist.getTimeZone();
+      const expectedRule = recurrenceMatrixTaskRule(task, todoistTimeZone);
+      if (!expectedRule) throw new Error(`Todoist ${spec.cadence} fixture did not produce a verified recurrence candidate`);
       const master = await poll(
         `${profile} Todoist ${spec.cadence} recurrence becomes one Calendar master`, timeoutMs,
         () => calendar.findByTodoistTaskId(fixture.taskId),
-        (candidate) => Boolean(candidate?.recurrence?.length),
+        (candidate) => Boolean(candidate?.recurrence?.length
+          && calendarRuleMatches(candidate, expectedRule)),
       );
       fixture.eventId = master.id;
       if (!fixture.eventId) throw new Error(`Todoist ${spec.cadence} recurrence did not expose a Calendar master ID`);
