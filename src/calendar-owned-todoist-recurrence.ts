@@ -328,9 +328,10 @@ function localIsoDate(value: string, timeZone: string): string {
   return `${parts.year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
-/** Expand the constrained interval-one weekly finite subset. */
+/** Expand a bounded weekly finite subset with an exact native Todoist cadence. */
 function finiteWeeklyDates(semantic: RecurrenceSemantics): string[] | undefined {
-  if (semantic.frequency !== "WEEKLY" || semantic.interval !== 1
+  if (semantic.frequency !== "WEEKLY" || !Number.isInteger(semantic.interval)
+    || semantic.interval < 1 || semantic.interval > 999
     || semantic.byDay && (!semantic.byDay.length || semantic.byDay.some(day => day.length !== 2)
       || new Set(semantic.byDay).size !== semantic.byDay.length)) return undefined;
   const start = Date.parse(`${semantic.startDate}T00:00:00Z`);
@@ -366,7 +367,8 @@ export function nativeCalendarRecurrenceCandidate(master: CalendarEvent, verifie
   if (!semantic || semantic.count || semantic.until) return false;
   if (semantic.frequency === "DAILY") return semantic.interval <= 999;
   if (semantic.frequency === "WEEKLY") return !semantic.byMonthDay && !semantic.byMonth
-    && (semantic.interval === 1 || !semantic.byDay || semantic.byDay.length === 1)
+    && (semantic.interval === 1 || !semantic.byDay || semantic.byDay.length === 1
+      || semantic.interval === 2 && semantic.byDay.length > 1)
     && !semantic.byDay?.some((day) => day.length > 2);
   if (semantic.frequency === "MONTHLY") return !semantic.byMonth && (
     semantic.byDay?.length === 1 && /^(?:-1|[1-5])(?:MO|TU|WE|TH|FR)$/.test(semantic.byDay[0])
@@ -483,9 +485,12 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
     if (fields.BYMONTH || fields.BYMONTHDAY || weekdays.some((value) => !value)
       || !weekdays.includes(weekday)) return undefined;
     const weekdayPhrase = weekdays.join(", ");
-    if (interval > 1 && weekdays.length !== 1) return undefined;
+    const intervalPhrase = interval > 1
+      ? `${interval} weeks${weekdays.length > 1 ? ` on ${weekdayPhrase}` : ""}`
+      : weekdayPhrase;
     return { ...base, frequency: "weekly", ...(weekdays.length === 1 ? { weekday } : {}),
-      dueString: `every ${interval > 1 ? `${interval} weeks` : weekdayPhrase}${timePhrase} starting ${startPhrase}` };
+      ...(weekdays.length > 1 ? { weekdays } : {}),
+      dueString: `every ${intervalPhrase}${timePhrase} starting ${startPhrase}` };
   }
   if (fields.FREQ === "MONTHLY") {
     if (position !== undefined) {
@@ -777,7 +782,7 @@ function finiteCalendarSemantic(master: CalendarEvent, verifiedTimeZone?: string
     && byMonthDays.every(day => day >= 1 && day <= 28)
     && byMonthDays.includes(anchorDay);
   const simple = semantic.frequency === "DAILY" && !semantic.byDay && !semantic.byMonthDay && !semantic.byMonth
-    || semantic.frequency === "WEEKLY" && semantic.interval === 1
+    || semantic.frequency === "WEEKLY" && semantic.interval >= 1 && semantic.interval <= 999
       && (!semantic.byDay || semantic.byDay.length > 0 && semantic.byDay.every(day => day.length === 2
         && Boolean(weekdayCodes[day])) && new Set(semantic.byDay).size === semantic.byDay.length)
     || semantic.frequency === "MONTHLY" && !semantic.byMonth && anchorDay <= 28
@@ -873,7 +878,9 @@ export function calendarOwnedTodoistRecurrence(
   const startDay = Number(startParts.day);
   const startMonth = monthLookup.get(startParts.month.toLowerCase().slice(0, 3));
   const cadence = weeklyDays && weeklyDays.length > 1
-    ? `every ${weeklyDays.map(day => day.slice(0, 3).toLowerCase()).join(", ")}`
+    ? semantic.interval > 1
+      ? `every ${semantic.interval} weeks on ${weeklyDays.join(", ")}`
+      : `every ${weeklyDays.map(day => day.slice(0, 3).toLowerCase()).join(", ")}`
     : monthlyOrdinal !== undefined && monthlyWeekday
     ? `every ${monthlyOrdinal === -1 ? "last" : ordinalLabels[monthlyOrdinal - 1]} ${monthlyWeekday}`
     : semantic.frequency === "WEEKLY" ? `every ${weekday}`
@@ -885,7 +892,8 @@ export function calendarOwnedTodoistRecurrence(
   // Todoist exposes a finite natural-language end date, not Calendar's COUNT.
   // The complete instance inventory proves that the final included date is the
   // same, so compare the equivalent inclusive UNTIL representation on readback.
-  const verifiedSemantic = semantic.frequency === "WEEKLY" || !count ? semantic
+  const verifiedSemantic = !count || semantic.frequency === "WEEKLY" && (semantic.byDay?.length || 0) <= 1
+    ? semantic
     : { ...semantic, count: undefined, until: endBoundary.replace(/-/g, "") };
   return { dueString, endDate, ...(weekday ? { weekday } : {}),
     ...(weeklyDays && weeklyDays.length > 1 ? { weekdays: weeklyDays } : {}),

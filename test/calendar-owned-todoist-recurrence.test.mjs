@@ -125,6 +125,36 @@ test("finite multi-weekday series preserves the full weekday set and inclusive e
   assert.equal(calendarOwnedTodoistRecurrence(master, schedule.slice(1), "Europe/London"), undefined);
 });
 
+test("multi-weekday recurrence preserves its multi-week interval", async () => {
+  const finite = { id: "finite-alternating-weekdays", summary: "Task", start: { date: "2027-01-04" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5"] };
+  const dates = ["2027-01-04", "2027-01-06", "2027-01-18", "2027-01-20", "2027-02-01"];
+  const schedule = dates.map((date, index) => ({ id: `alternating-${index}`, recurringEventId: finite.id,
+    status: "confirmed", originalStartTime: { date }, start: { date } }));
+  const recurrence = await verifiedCalendarOwnedRecurrence(finite, schedule, "Europe/London");
+  assert.equal(recurrence.dueString,
+    "every 2 weeks on Monday, Wednesday starting 4 Jan 2027 and ending 1 Feb 2027");
+  assert.deepEqual(recurrence.weekdays, ["Monday", "Wednesday"]);
+  const task = { id: "alternating-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true,
+    JSON.stringify(calendarOwnedRecurringTaskReadback(task, schedule[0], recurrence, "Europe/London")));
+  assert.equal(await verifiedCalendarOwnedRecurrence(finite, schedule.slice(1), "Europe/London"), undefined,
+    "an incomplete finite multi-week inventory cannot be adopted");
+
+  const open = { ...finite, id: "open-alternating-weekdays",
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"] };
+  const openSchedule = schedule.slice(0, 4).map((instance) => ({ ...instance, recurringEventId: open.id }));
+  const openRecurrence = calendarOwnedTodoistRecurrence(open, openSchedule, "Europe/London");
+  assert.equal(openRecurrence.dueString,
+    "every 2 weeks on Monday, Wednesday starting 4 Jan 2027");
+  const current = openSchedule[1];
+  const openTask = { id: "open-alternating-task", due: { date: current.start.date,
+    is_recurring: true, string: openRecurrence.dueString } };
+  assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence(openTask, current, openRecurrence, "Europe/London"), true);
+  assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence({ ...openTask, due: { ...openTask.due,
+    string: "every 2 weeks on Monday, Friday starting 4 Jan 2027" } }, current, openRecurrence, "Europe/London"), false);
+});
+
 test("finite fixed monthly day lists preserve every date and the inclusive end", () => {
   const master = { id: "finite-month-days", summary: "Task", start: { date: "2027-01-02" },
     recurrence: ["RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27;UNTIL=20270331"] };
