@@ -1409,6 +1409,10 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
   await contradictorySync.reconcile(PROFILE);
   assert.equal(contradictoryClients.projectComments.filter(comment => comment.is_deleted !== true).length, 3,
     "contradictory provider correlation must leave both machine mappings and the human comment untouched");
+  assert.equal(contradictoryClients.calendarUpserts.length, 0);
+  assert.equal(contradictoryClients.calendarCorrelationWrites.length, 0);
+  assert.equal(contradictoryClients.todoistUpserts.length, 0,
+    "contradictory provider correlation must not mutate either side of the pair");
 });
 
 test("scheduled reconciliation promotes a legacy occurrence comment to its verified native master once", async () => {
