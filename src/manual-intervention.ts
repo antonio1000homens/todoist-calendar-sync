@@ -2510,21 +2510,22 @@ export class ManualInterventionService {
             return Number.isFinite(start) && start > currentStart;
           })
           .sort((a, b) => String(eventStart(a)).localeCompare(String(eventStart(b))))[0];
+        if (!next) {
+          return this.markStale(decision, "No next Calendar occurrence was found within the bounded lookup window; the current occurrence was left unchanged.", slackUserId);
+        }
         await pair.calendar.deleteEvent(mapping.eventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
         await this.retireProviderMapping(state, pair, mapping);
-        if (next) {
-          const nextTask = await pair.todoist.upsertTask(toTodoistTask(next), undefined, calendarReplaySourceIds(next));
-          const nextMapping: Mapping = {
-            ...mapping,
-            eventId: next.id,
-            taskId: nextTask.id,
-            activeInstanceId: next.id,
-            originalStart: eventStart(next),
-            activeEffectiveStart: next.start?.dateTime || next.start?.date,
-            updatedAt: isoNow(),
-          };
-          await this.persistProviderMapping(state, nextMapping, pair);
-        }
+        const nextTask = await pair.todoist.upsertTask(toTodoistTask(next), undefined, calendarReplaySourceIds(next));
+        const nextMapping: Mapping = {
+          ...mapping,
+          eventId: next.id,
+          taskId: nextTask.id,
+          activeInstanceId: next.id,
+          originalStart: eventStart(next),
+          activeEffectiveStart: next.start?.dateTime || next.start?.date,
+          updatedAt: isoNow(),
+        };
+        await this.persistProviderMapping(state, nextMapping, pair);
         return this.finishResolutionWithoutReconciliation(decision, state, action, slackUserId);
       }
     }
