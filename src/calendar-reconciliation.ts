@@ -61,12 +61,11 @@ function sameBaselineEvidence(left: ReturnType<typeof providerSyncBaseline>, rig
 function boundedRecurrenceWindow(anchor: string | undefined, nowMs: number): { start: string; end: string } | undefined {
   const anchorMs = anchor ? Date.parse(anchor) : Number.NaN;
   const pivot = Number.isFinite(anchorMs) ? anchorMs : nowMs;
-  return Number.isFinite(pivot) && Number.isFinite(nowMs)
-    ? {
-      start: new Date(pivot - 24 * 60 * 60_000).toISOString(),
-      end: new Date(Math.max(pivot, nowMs) + 3 * 366 * 24 * 60 * 60_000).toISOString(),
-    }
-    : undefined;
+  if (!Number.isFinite(pivot) || !Number.isFinite(nowMs)) return undefined;
+  const start = new Date(pivot - 24 * 60 * 60_000);
+  const end = new Date(Math.max(pivot, nowMs) + 3 * 366 * 24 * 60 * 60_000);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return undefined;
+  return { start: start.toISOString(), end: end.toISOString() };
 }
 
 export interface CalendarRecoverySummary {

@@ -173,6 +173,34 @@ test("unverifiable native recurrence is nonblocking when bounded instance invent
   assert.equal(finding.detail.todoistProjectionCreated, false);
 });
 
+test("native recurrence with an out-of-range anchor is skipped without throwing", async () => {
+  const master = { ...futureEvent("out-of-range-anchor", 15, "Native series"),
+    iCalUID: "out-of-range-series", recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId: "out-of-range-task", syncTaskId: "out-of-range-task" } } };
+  const task = { id: "out-of-range-task", project_id: profiles.home.todoistProjectId,
+    content: "Native series", description: "", due: { datetime: "+275760-09-13T00:00:00.000Z",
+      string: "every day", is_recurring: true } };
+  const mapping = { profile: "home", calendarId: profiles.home.calendarId,
+    projectId: profiles.home.todoistProjectId, taskId: task.id, eventId: master.id,
+    seriesId: master.iCalUID, masterEventId: master.id, updatedAt: new Date().toISOString() };
+  const state = fakeState(), clients = fakeClients([master], [task]);
+  clients.projectComments.push({ id: "out-of-range-mapping", project_id: mapping.projectId,
+    content: serializeMappingComment(mapping, mapping.projectId) });
+
+  const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.imported, 0);
+  assert.equal(clients.created, 0);
+  assert.equal(clients.comments, 0);
+  assert.equal(state.mappings.length, 0);
+  const finding = state.audits.find(({ action }) => action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(finding.detail.reason, "invalid_bounded_window", JSON.stringify(state.audits));
+  assert.equal(finding.detail.nonBlocking, true);
+  assert.equal(finding.detail.outcome, "source_left_unchanged");
+});
+
 test("Calendar snapshot defers a correlated event when active-only Todoist GET cannot prove task absence", async () => {
   const event = { ...futureEvent("erased-calendar-event", 10, "Erased appointment"),
     extendedProperties: { shared: { taskId: "erased-todoist-task" } } };
