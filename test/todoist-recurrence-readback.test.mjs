@@ -64,4 +64,10 @@ test("finite annual month-list COUNT matches the Todoist inclusive end only for 
   assert.equal(calendarRuleMatches(finiteMaster, translated), true);
   assert.equal(calendarRuleMatches({ ...finiteMaster,
     recurrence: ["RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;COUNT=3"] }, translated), false);
+
+  const todoistOriginTask = { due: { date: start, is_recurring: true,
+    string: "every 14 Jan, 14 Apr ending 14 Apr 2028" } };
+  const todoistOriginRule = todoistRecurrenceToRrule(todoistOriginTask, { start });
+  assert.equal(todoistOriginRule, translated);
+  assert.equal(calendarRuleMatches(finiteMaster, todoistOriginRule), true);
 });
