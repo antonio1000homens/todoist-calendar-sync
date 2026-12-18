@@ -32,6 +32,19 @@ test("weekday list order canonicalizes and remains an anchored single weekly sch
     ["2027-01-01", "2027-01-04", "2027-01-08", "2027-01-11", "2027-01-15"]);
 });
 
+test("six-week abbreviated and full weekday phrases preserve the historical phase", () => {
+  for (const weekday of ["Wed", "Wednesday"]) {
+    const todoist = classifyTodoistRule(`every 6 weeks ${weekday}`, { start: "2026-12-09" });
+    assert.equal(todoist.canonicalRrule, "RRULE:FREQ=WEEKLY;INTERVAL=6;BYDAY=WE");
+    const calendar = classifyCalendarRule(todoist.canonicalRrule, { start: "2026-10-28" });
+    assert.equal(recurrenceCadenceMatchesAtDate(calendar.semantic, todoist.semantic, "2026-12-09"), true);
+    assert.deepEqual(occurrenceDates(calendar.semantic, 4),
+      ["2026-10-28", "2026-12-09", "2027-01-20", "2027-03-03"]);
+    const wrongPhase = classifyCalendarRule(todoist.canonicalRrule, { start: "2026-11-04" });
+    assert.equal(recurrenceCadenceMatchesAtDate(wrongPhase.semantic, todoist.semantic, "2026-12-09"), false);
+  }
+});
+
 test("alternate Friday phase comes from DTSTART, not today's week number", () => {
   const a = classifyTodoistRule("every other Friday", verified("2027-01-08"));
   const b = classifyCalendarRule("RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", verified("2027-01-08"));

@@ -330,6 +330,15 @@ function fakeClients(state, instances, tasks = new Map(), deltaEvent, extraEvent
       calendarUpserts.push({ id, payload: structuredClone(payload), existingId });
       return structuredClone(stored);
     },
+    async upsertEventIfUnchanged(payload, existingId, etag) {
+      const current = events.get(existingId);
+      if (!current || current.etag !== etag) throw Object.assign(new Error("stale event"), { status: 412 });
+      const stored = { ...current, ...structuredClone(payload), id: existingId,
+        etag: `etag-${calendarUpserts.length + 1}`, status: "confirmed" };
+      events.set(existingId, stored);
+      calendarUpserts.push({ id: existingId, payload: structuredClone(payload), existingId, ifMatch: etag });
+      return structuredClone(stored);
+    },
     async findByTodoistTaskId(taskId) {
       return [...events.values()].find((event) => event.extendedProperties?.shared?.taskId === taskId);
     },
@@ -458,6 +467,40 @@ function linkFor(active, taskId = "task-current") {
     updatedAt: "2026-09-06T00:00:00Z",
   };
 }
+
+test("reconciliation restores a missing six-week Calendar rule on its verified mapped event", async () => {
+  const taskId = "six-week-wednesday-task";
+  const task = {
+    id: taskId, project_id: profiles[PROFILE].todoistProjectId, content: "Change beds and towels", description: "",
+    due: { date: "2026-12-09", string: "every 6 weeks Wed", is_recurring: true },
+    updated_at: "2026-12-18T09:00:00Z",
+  };
+  const master = {
+    id: MASTER, iCalUID: SERIES, etag: "missing-rule-v1", status: "confirmed",
+    summary: task.content, description: "", start: { date: "2026-10-28" }, end: { date: "2026-10-29" },
+    extendedProperties: { shared: {
+      syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
+      taskId, syncTaskId: taskId, syncEventId: MASTER, syncMasterEventId: MASTER, syncSeriesId: taskId,
+    } },
+  };
+  const state = new FakeState({ profile: PROFILE, taskId, eventId: MASTER, seriesId: taskId,
+    masterEventId: MASTER, owner: "todoist", updatedAt: "2026-12-18T09:00:00Z" });
+  const clients = fakeClients(state, [], new Map([[taskId, task]]), undefined, [master]);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  const first = await sync.reconcile(PROFILE);
+  assert.equal(first.repaired, 1, JSON.stringify({ first, audits: state.audits }));
+  assert.deepEqual(clients.events.get(MASTER).recurrence,
+    ["RRULE:FREQ=WEEKLY;INTERVAL=6;BYDAY=WE"]);
+  assert.equal(clients.calendarUpserts.length, 1);
+  assert.equal(clients.events.get(MASTER).start.date, "2026-10-28");
+
+  const second = await sync.reconcile(PROFILE);
+  assert.equal(second.repaired, 0);
+  assert.equal(second.converged, 1);
+  assert.equal(clients.calendarUpserts.length, 1, "a repeated reconciliation does not rewrite the rule");
+  assert.equal(clients.events.get(MASTER).recurrence[0], "RRULE:FREQ=WEEKLY;INTERVAL=6;BYDAY=WE");
+});
 
 function todoistOwnedLink(master, active, taskId = "task-recurring") {
   return {
