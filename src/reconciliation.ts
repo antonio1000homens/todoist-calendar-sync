@@ -99,6 +99,7 @@ type ReconcileOutcome =
   | "created"
   | "blocked"
   | "conflict"
+  | "unverified"
   | "completed_retained"
   | "completed_retired"
   | "orphan_retired"
@@ -299,6 +300,7 @@ function emptyCounts(): Record<ReconcileOutcome, number> {
     created: 0,
     blocked: 0,
     conflict: 0,
+    unverified: 0,
     completed_retained: 0,
     completed_retired: 0,
     orphan_retired: 0,
@@ -2975,7 +2977,7 @@ export class SnapshotReconciler {
         taskId: task.id,
         candidateEventIds: error.eventIds,
       });
-      return "conflict";
+      return "unverified";
     }
     // A native linked series is reconciled by the recurrence pass. Never
     // compare its historical DTSTART to today's outstanding Todoist due
@@ -2996,7 +2998,7 @@ export class SnapshotReconciler {
           taskId: task.id, candidateEventIds: compatible.map(candidate => candidate.master.id).sort(),
           reason: "multiple_exact_compatible_calendar_events",
         });
-        return "conflict";
+        return "unverified";
       }
       if (compatible.length === 1) {
         discoveredCandidate = compatible[0];
@@ -3057,7 +3059,7 @@ export class SnapshotReconciler {
           await this.state.audit(profile, "todoist_snapshot_reconcile_candidate_changed", {
             taskId: task.id, candidateEventIds: [discoveredCandidate.master.id, discoveredCandidate.event.id],
           });
-          return "conflict";
+          return "unverified";
         }
         discoveredCandidate = refreshed[0];
         existing = discoveredCandidate.master;

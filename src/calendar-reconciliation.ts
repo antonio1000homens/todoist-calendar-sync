@@ -387,8 +387,12 @@ export async function reconcileUnmappedCalendar(
       return;
     }
     if (match.ambiguous) {
-      summary.conflicts += 1;
-      await state.audit(profile, "calendar_snapshot_unmapped_ambiguous", {
+      const explicitOwnerConflict = match.eligibleCandidateTaskIds.length === 0
+        && match.mappedCandidateTaskIds.length > 0;
+      if (explicitOwnerConflict) summary.conflicts += 1;
+      else summary.skipped += 1;
+      await state.audit(profile, explicitOwnerConflict
+        ? "calendar_snapshot_unmapped_owner_conflict" : "calendar_snapshot_unmapped_ambiguous", {
         eventId: event.id,
         candidateTaskIds: match.candidateTaskIds,
         eligibleCandidateTaskIds: match.eligibleCandidateTaskIds,
@@ -1076,8 +1080,8 @@ export async function reconcileUnmappedCalendar(
         if (guarded.blocked) return;
         const ownershipConflict = guarded.eligibleCandidateTaskIds.length > 1
           || (guarded.mappedCandidateTaskIds.length > 0 && guarded.eligibleCandidateTaskIds.length > 0);
-        summary.conflicts += ownershipConflict ? 1 : 0;
-        summary.skipped += ownershipConflict ? 0 : 1;
+        if (ownershipConflict) summary.conflicts += 1;
+        else summary.skipped += 1;
         await state.audit(profile, ownershipConflict
           ? "calendar_snapshot_recurring_ambiguous" : "calendar_recurrence_identity_unverified", {
           seriesId, masterEventId: master.id, eventId: active.id,
@@ -1130,8 +1134,11 @@ export async function reconcileUnmappedCalendar(
       return;
     }
     if (match.ambiguous) {
-      summary.conflicts += 1;
-      await state.audit(profile, "calendar_snapshot_recurring_ambiguous", {
+      const explicitOwnerConflict = match.mappedCandidateTaskIds.length > 0;
+      if (explicitOwnerConflict) summary.conflicts += 1;
+      else summary.skipped += 1;
+      await state.audit(profile, explicitOwnerConflict
+        ? "calendar_snapshot_recurring_identity_conflict" : "calendar_snapshot_recurring_ambiguous", {
         seriesId,
         masterEventId: master.id,
         eventId: active.id,

@@ -22,6 +22,7 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
     ["calendar_rebound", "Calendar links restored"],
     ["converged", "Items brought into sync"],
     ["repaired", "Items repaired"],
+    ["unverified", "Preserved with unverified candidate match"],
     ["moved", "Items moved"],
     ["removed", "Items removed"],
     ["deleted_retired", "Obsolete links retired"],

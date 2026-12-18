@@ -20,7 +20,12 @@ test("routine and significant audit classifications are deterministic", () => {
   assert.equal(classifyAuditAction("calendar_unreviewed_history_ignored"), "significant",
     "new ignored events are not silently classified as routine");
   assert.equal(classifyAuditAction("todoist_snapshot_reconcile_conflict_both_sides_changed"), "significant");
-  assert.equal(classifyAuditAction("calendar_snapshot_unmapped_ambiguous"), "significant");
+  assert.equal(classifyAuditAction("calendar_snapshot_unmapped_ambiguous"), "routine",
+    "ambiguous candidates are preserved as nonblocking diagnostics rather than review cases");
+  assert.equal(classifyAuditAction("calendar_snapshot_recurring_ambiguous"), "routine");
+  assert.equal(classifyAuditAction("todoist_snapshot_reconcile_unmapped_ambiguous"), "routine");
+  assert.equal(classifyAuditAction("calendar_snapshot_unmapped_owner_conflict"), "significant",
+    "an explicit foreign owner remains a safety conflict");
   assert.equal(classifyAuditAction("future_unreviewed_action"), "significant");
 });
 

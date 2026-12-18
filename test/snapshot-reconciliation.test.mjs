@@ -209,7 +209,7 @@ class FakeStore {
   async deleteBaseline(profile, taskId) { this.baselines.delete(`${profile}:${taskId}`); }
 }
 
-function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, projectComment, syncChanges }) {
+function fakeClients({ listedTasks, taskById, calendarEvents, calendarInventory, upsertTaskError, projectComment, syncChanges }) {
   const todoistUpdates = [];
   const calendarUpdates = [];
   const calendarDeletes = [];
@@ -284,6 +284,7 @@ function fakeClients({ listedTasks, taskById, calendarEvents, upsertTaskError, p
           async listInstancesInWindow(masterId) {
             return [...calendarEvents.values()].filter(value => value.recurringEventId === masterId);
           },
+          ...(calendarInventory ? { async listDelta() { return { items: calendarInventory, nextSyncToken: "snapshot-token" }; } } : {}),
         },
       };
     },
@@ -310,6 +311,26 @@ function makeReconciler({ state, store, clients, repairs = [], reconcileRecurren
     reconcileRecurrence || (async () => {}),
   );
 }
+
+test("ambiguous exact Calendar candidates are reported as unverified without blocking the reconciliation", async () => {
+  const source = task({ id: "ambiguous-source", content: "Shared appointment", description: "Same details",
+    due: { date: "2099-04-15" } });
+  const candidate = (id) => event({ id, summary: source.content, description: source.description,
+    start: { date: source.due.date }, end: { date: "2099-04-16" }, extendedProperties: undefined });
+  const candidates = [candidate("calendar-candidate-a"), candidate("calendar-candidate-b")];
+  const state = new FakeState();
+  const clients = fakeClients({ listedTasks: [source], taskById: new Map([[source.id, source]]),
+    calendarEvents: new Map(candidates.map(value => [value.id, value])), calendarInventory: candidates });
+  const result = await makeReconciler({ state, clients }).reconcile("home");
+
+  assert.equal(result.counts.unverified, 1);
+  assert.equal(result.counts.conflict, 0);
+  assert.equal(result.counts.blocked, 0);
+  assert.equal(result.counts.created, 0);
+  assert.equal(clients.metrics.calendarUpdates.length, 0);
+  assert.equal(clients.metrics.comments.length, 0);
+  assert.ok(state.audits.some(entry => entry.action === "todoist_snapshot_reconcile_unmapped_ambiguous"));
+});
 
 test("ordinary snapshot reconciliation retires a deleted one-off task's exact Calendar occurrence", async () => {
   const due = "2027-01-05";

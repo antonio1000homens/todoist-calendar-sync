@@ -941,7 +941,7 @@ test("snapshot recovery rechecks completion before importing an unmapped event",
   assert.ok(state.audits.some((entry) => entry.action === "calendar_snapshot_completed_projection_ignored" && entry.detail.recheckedBeforeMutation === true));
 });
 
-test("snapshot recovery treats multiple canonical Todoist matches as a conflict without mutation", async () => {
+test("snapshot recovery treats multiple canonical Todoist matches as a nonblocking diagnostic", async () => {
   const event = futureEvent("calendar-ambiguous", 11, "Same appointment");
   const matchingTask = {
     content: "Same appointment",
@@ -957,7 +957,8 @@ test("snapshot recovery treats multiple canonical Todoist matches as a conflict 
 
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 0, "ambiguous eligible candidates do not block the profile reconciliation");
+  assert.equal(summary.skipped, 1);
   assert.equal(summary.imported, 0);
   assert.equal(summary.providerMutations, 0);
   assert.equal(clients.created, 0);
@@ -1016,7 +1017,7 @@ test("snapshot recovery will not bind a canonical task already owned by another 
   assert.equal(summary.rebound, 0);
   assert.equal(clients.created, 0);
   assert.equal(state.mappings.length, 1);
-  const audit = state.audits.find((entry) => entry.action === "calendar_snapshot_unmapped_ambiguous");
+  const audit = state.audits.find((entry) => entry.action === "calendar_snapshot_unmapped_owner_conflict");
   assert.deepEqual(audit.detail.candidateTaskIds, ["task-bound"]);
   assert.deepEqual(audit.detail.eligibleCandidateTaskIds, []);
   assert.deepEqual(audit.detail.mappedCandidateTaskIds, ["task-bound"]);
@@ -1115,7 +1116,8 @@ test("ambiguous series recovery audits every canonical candidate and mapped owne
 
   const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
 
-  assert.equal(summary.conflicts, 1);
+  assert.equal(summary.conflicts, 1, "a candidate already mapped to another task remains an ownership conflict");
+  assert.equal(summary.skipped, 0);
   assert.equal(summary.providerMutations, 0);
   assert.equal(clients.created, 0);
   assert.equal(clients.comments, 0);
