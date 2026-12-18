@@ -5,7 +5,8 @@ import { googleCredentials, profileForTodoistProject, profiles, todoistToken } f
 import { deleteMappingComments } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
-import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
+import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer,
+  todoistStandaloneCalendarEventId, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
 import { hasGuardedRecoveryDispatchCandidate } from "./guarded-recovery-dispatch.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { executePhaseBNativeMove } from "./todoist-phase-b-native-move-executor.js";
@@ -821,11 +822,33 @@ export class ProjectAwareSynchronizer {
     // Project moves preflight destination ambiguity before deleting the source.
     // Reuse that result instead of doing a second identity lookup after deletion.
     const approved = destinationCandidate?.approvedExisting;
+    const deterministicStandaloneId = !todoistRecurring && !approved && !destinationCandidate?.linkedEvent
+      ? todoistStandaloneCalendarEventId(destinationProfile, task.id) : undefined;
     let existingEvent = approved
       ? await clients.calendar.getEvent(approved.id)
       : destinationCandidate
         ? destinationCandidate.linkedEvent
-        : await clients.calendar.findByTodoistTaskId(task.id);
+        : undefined;
+    // Prefer the exact ID used by normal Todoist projection creation. This
+    // recovers a Calendar POST whose mapping-comment write was interrupted,
+    // even if an older cancelled alias makes the task-ID lookup ambiguous.
+    if (!approved && !destinationCandidate && deterministicStandaloneId) {
+      try {
+        const exact = await clients.calendar.getEvent(deterministicStandaloneId);
+        if (exact.id !== deterministicStandaloneId || exact.status !== "confirmed"
+          || exact.recurrence?.length || exact.recurringEventId
+          || exact.extendedProperties?.shared?.taskId !== task.id
+          || !hasCanonicalState(exact, task)) {
+          throw new Error("Deterministic Calendar event ID is owned by a different or changed object");
+        }
+        existingEvent = exact;
+      } catch (error) {
+        if (Number((error as { status?: number }).status) !== 404) throw error;
+        existingEvent = await clients.calendar.findByTodoistTaskId(task.id);
+      }
+    } else if (!approved && !destinationCandidate) {
+      existingEvent = await clients.calendar.findByTodoistTaskId(task.id);
+    }
     if (await this.state.syncBlocked(destinationProfile, { taskId: task.id, eventId: existingEvent?.id || approved?.id })) {
       await this.state.audit(destinationProfile, "todoist_project_create_sync_control_blocked", { taskId: task.id, eventId: existingEvent?.id });
       return undefined;
@@ -849,13 +872,28 @@ export class ProjectAwareSynchronizer {
     if (!approved && existingEvent?.status === "cancelled") existingEvent = undefined;
     const calendarWriteRequired = !existingEvent || !hasCanonicalState(existingEvent, task)
       || Boolean(requestedRrule && !calendarRuleMatches(existingEvent, requestedRrule));
-    const stored = existingEvent && !calendarWriteRequired
-      ? existingEvent
-      : approved
-        ? await clients.calendar.upsertEventIfUnchanged(
-          toCalendarEvent(task, existingEvent), approved.id, approved.etag,
-        )
-        : await clients.calendar.upsertEvent(toCalendarEvent(task, existingEvent), existingEvent?.id);
+    const desiredEvent = toCalendarEvent(task, existingEvent);
+    if (deterministicStandaloneId && !existingEvent) desiredEvent.id = deterministicStandaloneId;
+    let stored: CalendarEvent;
+    if (existingEvent && !calendarWriteRequired) stored = existingEvent;
+    else if (approved) stored = await clients.calendar.upsertEventIfUnchanged(
+      desiredEvent, approved.id, approved.etag,
+    );
+    else {
+      try {
+        stored = await clients.calendar.upsertEvent(desiredEvent, existingEvent?.id);
+      } catch (error) {
+        if (!deterministicStandaloneId || Number((error as { status?: number }).status) !== 409) throw error;
+        const exact = await clients.calendar.getEvent(deterministicStandaloneId);
+        if (exact.id !== deterministicStandaloneId || exact.status !== "confirmed"
+          || exact.recurrence?.length || exact.recurringEventId
+          || exact.extendedProperties?.shared?.taskId !== task.id
+          || !hasCanonicalState(exact, task)) {
+          throw new Error("Deterministic Calendar event ID conflict is not owned by the current Todoist task");
+        }
+        stored = exact;
+      }
+    }
     if (calendarWriteRequired) await this.state.recordMutation(destinationProfile);
     if (requestedRrule && !calendarRuleMatches(stored, requestedRrule)) {
       let rollback = "unavailable";

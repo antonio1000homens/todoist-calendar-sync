@@ -1040,7 +1040,7 @@ function todoistOwnedMapping(mapping: Mapping, masterEventId: string, taskId: st
 type ClientPair = { calendar: GoogleCalendar; todoist: Todoist };
 type ClientFactory = (profile: Profile) => Promise<ClientPair>;
 
-function todoistStandaloneCalendarEventId(profile: Profile, taskId: string): string {
+export function todoistStandaloneCalendarEventId(profile: Profile, taskId: string): string {
   return createHash("sha256")
     .update(`todoist-standalone:${profile}:${taskId}`)
     .digest("hex").slice(0, 32);
