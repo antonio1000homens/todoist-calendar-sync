@@ -2701,6 +2701,7 @@ export class Synchronizer {
       recordOutcome("unverified", `legacy_occurrence_${reason}`);
     };
     const mappingsByTask = new Map<string, typeof providerMappings>();
+    const preRepairedMasterIds = new Set<string>();
     for (const entry of providerMappings) {
       const group = mappingsByTask.get(entry.payload.taskId) || [];
       group.push(entry);
@@ -2712,6 +2713,54 @@ export class Synchronizer {
           && !entry.payload.seriesId && !entry.payload.masterEventId);
         if (occurrenceClaim)
           await markLegacyOccurrenceUnverified(taskId, occurrenceClaim.payload.eventId, "multiple_project_mapping_claims");
+        const claims = entries.map(entry => entry.payload);
+        const first = claims[0];
+        const exactClaimSet = Boolean(first?.masterEventId && first.seriesId
+          && claims.every(value => value.profile === profile && value.projectId === projectId
+            && value.taskId === taskId && value.masterEventId === first.masterEventId
+            && value.seriesId === first.seriesId
+            && (!value.calendarId || value.calendarId === profiles[profile].calendarId)));
+        if (exactClaimSet) {
+          let exactTask: TodoistTask;
+          let master: CalendarEvent;
+          try {
+            [exactTask, master] = await Promise.all([
+              todoist.getTask(taskId), calendar.getEvent(first.masterEventId!),
+            ]);
+          } catch (error) {
+            if ([404, 410].includes(Number((error as { status?: number }).status))) continue;
+            throw error;
+          }
+          const shared = master.extendedProperties?.shared || {};
+          const linkedIds = [shared.taskId, shared.syncTaskId].filter((id): id is string => Boolean(id));
+          if (exactTask.id === taskId && exactTask.project_id === projectId && !exactTask.is_deleted
+            && !exactTask.is_completed && !exactTask.completed_at && exactTask.due?.is_recurring
+            && master.id === first.masterEventId && master.status === "confirmed" && master.etag
+            && master.recurrence?.length && !master.recurringEventId
+            && linkedIds.length === 1 && linkedIds[0] === taskId
+            && (!shared.syncProfile || shared.syncProfile === profile)
+            && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+            && (!shared.syncMasterEventId || shared.syncMasterEventId === master.id)
+            && calendarRecurrenceMatchesTodoist(master, exactTask)
+            && !await this.state.syncBlocked(profile, { taskId, eventId: master.id })
+            && await this.state.mutationAllowed(profile)) {
+            const canonical = entries.map(mappingFromProjectMappingComment)
+              .sort((a, b) => (b.mappingRevision || 0) - (a.mappingRevision || 0)
+                || Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""))[0];
+            if (canonical) {
+              await this.persistProviderMapping({ ...canonical, eventId: master.id,
+                masterEventId: master.id, seriesId: first.seriesId,
+                calendarId: profiles[profile].calendarId }, todoist);
+              preRepairedMasterIds.add(master.id);
+              recordOutcome("repaired");
+              providerMappings = buildProjectMappingIndex(await todoist.listProjectComments(projectId, true)).parsed
+                .filter(entry => entry.payload.profile === profile && entry.payload.projectId === projectId)
+                .sort((a, b) => a.payload.taskId.localeCompare(b.payload.taskId)
+                  || b.payload.mappingRevision - a.payload.mappingRevision
+                  || Date.parse(b.payload.updatedAt) - Date.parse(a.payload.updatedAt));
+            }
+          }
+        }
         continue;
       }
       const legacy = mappingFromProjectMappingComment(entries[0]);
@@ -3051,6 +3100,7 @@ export class Synchronizer {
       }
     }
     for (const masterEventId of masterIds) {
+      if (preRepairedMasterIds.has(masterEventId)) continue;
       if (reconciledLegacyOneOffMasterIds.has(masterEventId)) continue;
       let master: CalendarEvent;
       try { master = await calendar.getEvent(masterEventId); }

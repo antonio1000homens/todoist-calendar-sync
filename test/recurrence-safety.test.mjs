@@ -1342,6 +1342,59 @@ test("scheduled reconciliation repairs a missing Todoist-native series comment f
   assert.equal(clients.events.get(master.id).recurrence[0], "RRULE:FREQ=DAILY");
 });
 
+test("scheduled reconciliation retires verified stale duplicate same-task mappings and preserves human comments", async () => {
+  const current = { ...instance("daily-duplicate-current", "2099-09-17", "2099-09-18"),
+    recurringEventId: "todoist-native-duplicate-master", summary: "Daily reminder", etag: "current-etag" };
+  const next = { ...instance("daily-duplicate-next", "2099-09-18", "2099-09-19"),
+    recurringEventId: "todoist-native-duplicate-master", summary: "Daily reminder", etag: "next-etag" };
+  const task = { id: "todoist-native-duplicate-task", content: "Daily reminder", description: "",
+    project_id: profiles[PROFILE].todoistProjectId,
+    due: { date: current.start.date, string: "every day", is_recurring: true } };
+  const master = { id: "todoist-native-duplicate-master", status: "confirmed", summary: task.content,
+    description: "", start: structuredClone(current.start), end: structuredClone(current.end),
+    recurrence: ["RRULE:FREQ=DAILY"], etag: "duplicate-master-etag",
+    extendedProperties: { shared: { taskId: task.id, todoistRecurrence: "every day" } } };
+  const state = new FakeState();
+  const projectId = profiles[PROFILE].todoistProjectId;
+  const clients = fakeClients(state, [current, next], new Map([[task.id, structuredClone(task)]]), undefined, [master]);
+  const staleBase = { profile: PROFILE, projectId, calendarId: profiles[PROFILE].calendarId,
+    taskId: task.id, eventId: "obsolete-occurrence", masterEventId: master.id,
+    seriesId: task.id, mappingRevision: 2, updatedAt: "2098-12-01T09:00:00.000Z" };
+  clients.projectComments.push(
+    { id: "stale-current", project_id: projectId,
+      content: serializeMappingComment({ ...staleBase, projectCommentId: "stale-current" }, projectId, undefined, 2) },
+    { id: "stale-duplicate", project_id: projectId,
+      content: serializeMappingComment({ ...staleBase, projectCommentId: "stale-duplicate", mappingRevision: 1 }, projectId, undefined, 1) },
+    { id: "human-note", project_id: projectId, content: "Personal reminder; keep this note" },
+  );
+  assert.deepEqual(clients.projectComments.map(parseMappingComment).filter(value => value && !("error" in value))
+    .map(value => value.payload.taskId), [task.id, task.id]);
+  const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
+    todoist: clients.todoist, calendar: { async listLinkedEventsByTodoistTaskId() { return []; } },
+  });
+
+  const first = await sync.reconcile(PROFILE);
+
+  assert.equal(first.repaired, 1, JSON.stringify({ first, audits: state.audits }));
+  const activeComments = clients.projectComments.filter(comment => comment.is_deleted !== true);
+  assert.equal(activeComments.length, 2, "one canonical machine mapping and the human comment remain");
+  assert.equal(activeComments.find(comment => comment.id === "human-note")?.content,
+    "Personal reminder; keep this note");
+  const parsedMappings = activeComments.map(parseMappingComment)
+    .filter((parsed) => parsed && !("error" in parsed));
+  assert.equal(parsedMappings.length, 1);
+  assert.equal(parsedMappings[0].payload.taskId, task.id);
+  assert.equal(parsedMappings[0].payload.eventId, master.id);
+  assert.equal(parsedMappings[0].payload.masterEventId, master.id);
+  assert.equal(clients.todoistUpserts.length, 0, "repair must preserve the existing Todoist task");
+
+  const commentsAfterRepair = structuredClone(clients.projectComments);
+  const second = await sync.reconcile(PROFILE);
+  assert.equal(second.converged, 1, JSON.stringify({ second, audits: state.audits }));
+  assert.deepEqual(clients.projectComments, commentsAfterRepair,
+    "the next reconciliation leaves mapping comments unchanged");
+});
+
 test("scheduled reconciliation promotes a legacy occurrence comment to its verified native master once", async () => {
   const taskId = "annual-legacy-occurrence-task";
   const occurrenceId = `${MASTER}_20270902`;
