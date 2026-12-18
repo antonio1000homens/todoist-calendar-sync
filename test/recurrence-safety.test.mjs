@@ -1369,6 +1369,7 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
       content: serializeMappingComment({ ...staleBase, projectCommentId: "stale-duplicate", mappingRevision: 1 }, projectId, undefined, 1) },
     { id: "human-note", project_id: projectId, content: "Personal reminder; keep this note" },
   );
+  const duplicateCommentSeed = structuredClone(clients.projectComments);
   assert.deepEqual(clients.projectComments.map(parseMappingComment).filter(value => value && !("error" in value))
     .map(value => value.payload.taskId), [task.id, task.id]);
   const sync = new Synchronizer(state, undefined, async profile => profile === PROFILE ? clients : {
@@ -1395,6 +1396,19 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
   assert.equal(second.converged, 1, JSON.stringify({ second, audits: state.audits }));
   assert.deepEqual(clients.projectComments, commentsAfterRepair,
     "the next reconciliation leaves mapping comments unchanged");
+
+  const contradictoryMaster = structuredClone(master);
+  contradictoryMaster.extendedProperties.shared.syncTaskId = "different-task";
+  const contradictoryState = new FakeState();
+  const contradictoryClients = fakeClients(contradictoryState, [current, next],
+    new Map([[task.id, structuredClone(task)]]), undefined, [contradictoryMaster]);
+  contradictoryClients.projectComments.push(...duplicateCommentSeed);
+  const contradictorySync = new Synchronizer(contradictoryState, undefined, async profile => profile === PROFILE
+    ? contradictoryClients : { todoist: contradictoryClients.todoist,
+      calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } });
+  await contradictorySync.reconcile(PROFILE);
+  assert.equal(contradictoryClients.projectComments.filter(comment => comment.is_deleted !== true).length, 3,
+    "contradictory provider correlation must leave both machine mappings and the human comment untouched");
 });
 
 test("scheduled reconciliation promotes a legacy occurrence comment to its verified native master once", async () => {

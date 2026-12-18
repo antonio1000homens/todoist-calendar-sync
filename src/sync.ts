@@ -3119,6 +3119,15 @@ export class Synchronizer {
         continue;
       }
       const shared = master.extendedProperties?.shared || {};
+      const linkedTaskIds = new Set([shared.taskId, shared.syncTaskId]
+        .filter((id): id is string => typeof id === "string" && id.length > 0));
+      if (linkedTaskIds.size > 1) {
+        await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {
+          masterEventId, candidateTaskIds: [...linkedTaskIds].sort(),
+        });
+        recordOutcome("unverified", "provider_correlation_mismatch");
+        continue;
+      }
       const mapped = recurrenceMappings.filter(mapping => mapping.masterEventId === masterEventId);
       const taskId = shared.taskId || (new Set(mapped.map(mapping => mapping.taskId)).size === 1
         ? mapped[0]?.taskId : undefined);
