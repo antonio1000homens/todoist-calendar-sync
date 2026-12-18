@@ -50,7 +50,8 @@ class State {
   async audit(profile,action,detail){this.audits.push({profile,action,detail});}
 }
 function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:added", incompleteInventory=false,
-  conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false, foreignAliases=[]}={}) {
+  conflictingMaster=false,delayFirstInstances=false,failFirstCommentWrite=false,loseFirstCommentResponse=false,
+  foreignAliases=[]}={}) {
   const task={id:`worker-route-${family.name.replaceAll(" ","-")}`,
     content:`Verify ${family.name}`,description:"",project_id:projectId,
     updated_at:updatedAt,due:family.todoistDue || {date:family.due,string:family.phrase,is_recurring:true}};
@@ -139,6 +140,8 @@ function setup(family, {currentDue, oldProjectId, flag=true, eventName="item:add
       if(index<0)projectComments.push(comment);else projectComments[index]=comment;
       const [marker,payload]=content.split("\n");
       if(marker===MAPPING_COMMENT_MARKER)state.mapping=JSON.parse(payload);
+      if(loseFirstCommentResponse&&commentWriteCount===1)
+        throw new Error("Todoist mapping comment committed but response was lost");
       return structuredClone(comment);
     },
     async updateComment(commentId,content){
@@ -352,6 +355,25 @@ test("failed project comment persistence retries against the existing Calendar m
   assert.equal(f.projectComments.length,1);
   assert.equal(f.state.mapping.eventId,master.id);
   assert.equal(f.state.audits.at(-1).action,"todoist_phase_b_existing_series_preserved");
+}));
+test("lost mapping-comment response retries against the committed comment and existing Calendar master",()=>withGate(true,async()=>{
+  const f=setup(fixtures[2],{eventName:"item:updated",loseFirstCommentResponse:true});
+  f.delivery.body=JSON.stringify({event_name:"item:updated",event_data:f.task,
+    event_data_extra:{old_item:structuredClone(f.task)}});
+  await assert.rejects(f.sync.process(f.delivery),/mapping readback needs retry/);
+  assert.equal(f.writes.length,1);
+  assert.equal(f.projectComments.length,1,"the provider committed exactly one mapping despite losing the response");
+  const master=[...f.events.values()].find(event=>event.recurrence?.length);
+  assert.ok(master);
+
+  await f.sync.process({...f.delivery,id:"retry-after-lost-comment-response"});
+  assert.equal(f.writes.length,1,"retry must reuse the existing Calendar master");
+  assert.equal(f.projectComments.length,1,"retry must adopt, not duplicate, the committed comment");
+  const persisted=JSON.parse(f.projectComments[0].content.split("\n")[1]);
+  assert.equal(persisted.taskId,f.task.id);
+  assert.equal(persisted.masterEventId,master.id);
+  assert.equal(persisted.eventId,master.id);
+  assert.equal(f.state.mapping.eventId,master.id);
 }));
 
 async function createNativeSeriesFixture(){
