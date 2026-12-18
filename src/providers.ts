@@ -52,6 +52,13 @@ export function invalidateScopedExactState(key:string):void {
 export function todoistAccountIdentity(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
+function stableTodoistCommandUuid(value: string): string {
+  const bytes = createHash("sha256").update(value).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 const recurrenceCorrelationKeys = [
   "syncSeriesId", "syncMasterEventId", "syncActiveInstanceId", "syncOriginalStart",
   "syncActiveEffectiveStart", "syncProgressVersion", "syncCompletedThrough",
@@ -1648,9 +1655,18 @@ export class Todoist {
     throw new Error("Todoist completed-task inventory exceeded the safe page limit");
   }
 
-  // sourceEventIds is a trusted, provider-read Calendar provenance hint for the
-  // replay-admission wrapper; it is never sent to Todoist's /tasks API.
+  // sourceEventIds is trusted Calendar provenance. A create uses the stable
+  // series/master ID as the Sync API command identity so a retry cannot create
+  // a second Todoist task for the same Calendar source.
   async upsertTask(task: Omit<TodoistTask, "id">, existingId?: string, sourceEventIds?: readonly string[]): Promise<TodoistTask> {
+    if (!existingId && sourceEventIds?.length) {
+      const sourceId = sourceEventIds[sourceEventIds.length - 1];
+      const projectId = task.project_id || todoistProjectForToken(this.token);
+      if (typeof sourceId !== "string" || !sourceId || !projectId)
+        throw new Error("Idempotent Todoist task creation requires exact Calendar and project identities");
+      const identity = createHash("sha256").update(JSON.stringify([projectId, sourceId])).digest("hex");
+      return this.createTaskOnce(task, `calendar-source:${identity}`, sourceEventIds);
+    }
     const path = existingId ? `/tasks/${encodeURIComponent(existingId)}` : "/tasks";
     const projectId = todoistProjectForToken(this.token);
     const payload = todoistTaskPayload(existingId ? task : { ...task, ...(task.project_id || !projectId ? {} : { project_id: projectId }) });
@@ -1666,14 +1682,52 @@ export class Todoist {
     return this.getTask(taskId);
   }
 
-  // requestKey is an idempotency token, NOT an erasure identity. The replay
-  // wrapper admits creation only when sourceEventIds are supplied and checked.
+  // Sync command UUIDs are idempotent while Todoist retains successful command
+  // records. Deterministic UUIDs and temp_id let retries recover the created ID.
   async createTaskOnce(task: Omit<TodoistTask, "id">, requestKey: string, sourceEventIds?: readonly string[]): Promise<TodoistTask> {
-    const { createHash } = await import("node:crypto");
-    const h = createHash("sha256").update(requestKey).digest("hex");
-    const uuid = `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20,32)}`;
-    return this.request<TodoistTask>("/tasks", { method: "POST", headers: { "X-Request-Id": uuid },
-      body: JSON.stringify(todoistTaskPayload({ ...task, project_id: task.project_id || todoistProjectForToken(this.token) })) });
+    if (!requestKey) throw new Error("Todoist task creation requires a stable Sync command key");
+    const projectId = task.project_id || todoistProjectForToken(this.token);
+    if (!projectId) throw new Error("Todoist task creation requires a configured project");
+    const commandUuid = stableTodoistCommandUuid(`task-add:${requestKey}`);
+    const tempId = stableTodoistCommandUuid(`task-add-temp:${requestKey}`);
+    const due = task.due ? {
+      ...(task.due.datetime || task.due.date ? { date: task.due.datetime || task.due.date } : {}),
+      ...(task.due.timezone ? { timezone: task.due.timezone } : {}),
+      ...(task.due.string ? { string: task.due.string } : {}),
+      ...(task.due.lang ? { lang: task.due.lang } : {}),
+    } : undefined;
+    const args = {
+      content: task.content,
+      description: task.description || "",
+      project_id: projectId,
+      ...(task.labels ? { labels: task.labels } : {}),
+      ...(task.priority !== undefined ? { priority: task.priority } : {}),
+      ...(due ? { due } : {}),
+    };
+    const body = new URLSearchParams({ commands: JSON.stringify([{
+      type: "item_add", uuid: commandUuid, temp_id: tempId, args,
+    }]) });
+    const result = await this.syncRequest<{
+      sync_status?: Record<string, unknown>;
+      temp_id_mapping?: Record<string, string>;
+    }>(body);
+    if (result.sync_status?.[commandUuid] !== "ok") {
+      this.invalidateScopedTaskInventories();
+      this.invalidateScopedCommentInventories();
+      throw new Error(`Todoist sync task creation failed: ${JSON.stringify(result.sync_status?.[commandUuid])}`);
+    }
+    const taskId = result.temp_id_mapping?.[tempId];
+    if (typeof taskId !== "string" || !taskId) {
+      this.invalidateScopedTaskInventories();
+      this.invalidateScopedCommentInventories();
+      throw new Error("Todoist sync task creation returned no temporary ID mapping");
+    }
+    this.invalidateScopedTaskInventories();
+    this.invalidateScopedCommentInventories();
+    const created = await this.getTask(taskId);
+    if (created.id !== taskId || created.project_id !== projectId)
+      throw new Error("Todoist sync task creation readback did not match the requested task");
+    return created;
   }
 
   async moveTask(taskId: string, projectId: string): Promise<void> {
