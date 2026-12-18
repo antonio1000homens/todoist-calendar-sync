@@ -14,7 +14,6 @@ import {
   calendarRecurrenceMatchesTodoist,
   recurrenceEffectiveStart,
   recurrenceOriginalStart,
-  selectTodoistCurrentInstance,
   todoistRecurrenceToRrule,
 } from "./todoist-recurrence.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, TodoistTask, TodoistWebhookPayload } from "./types.js";
@@ -93,6 +92,32 @@ function matchingRecurringInstance(instances: CalendarEvent[], task: TodoistTask
   const matches = active.filter((instance) => normalizedOccurrenceStart(eventStart(instance)) === desired
     || normalizedOccurrenceStart(eventEffectiveStart(instance)) === desired);
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+function taskOccurrenceWindow(task: TodoistTask): { start: string; end: string } {
+  const due = task.due?.datetime || task.due?.date;
+  const dueMs = due ? Date.parse(due) : Number.NaN;
+  const startMs = dueMs - 24 * 60 * 60_000;
+  const endMs = dueMs + 3 * 366 * 24 * 60 * 60_000;
+  const start = new Date(startMs);
+  const end = new Date(endMs);
+  if (!Number.isFinite(dueMs) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()))
+    throw new Error(`Cannot establish a bounded Calendar occurrence window for Todoist task ${task.id}`);
+  return {
+    start: start.toISOString(),
+    end: end.toISOString(),
+  };
+}
+
+async function listCurrentTaskOccurrences(
+  calendar: GoogleCalendar,
+  masterId: string,
+  task: TodoistTask,
+): Promise<CalendarEvent[]> {
+  if (typeof calendar.listInstancesInWindow !== "function")
+    throw new Error(`Bounded Calendar occurrence inventory is unavailable for Todoist task ${task.id}`);
+  const window = taskOccurrenceWindow(task);
+  return calendar.listInstancesInWindow(masterId, window.start, window.end);
 }
 
 function calendarSeriesProjection(master: CalendarEvent, task: TodoistTask): CalendarEvent {
@@ -866,7 +891,10 @@ export class ProjectAwareSynchronizer {
     }
     const todoistRrule = Boolean(requestedRrule);
     let active: CalendarEvent | undefined;
-    if (todoistRrule) active = selectTodoistCurrentInstance(await clients.calendar.listInstances(stored.id), task);
+    if (todoistRrule) {
+      const instances = await listCurrentTaskOccurrences(clients.calendar, stored.id, task);
+      active = matchingRecurringInstance(instances, task);
+    }
     const projectId = task.project_id || profiles[destinationProfile].todoistProjectId;
     if (todoistRrule && !active) {
       throw new Error(`Calendar recurrence ${stored.id} has no visible current instance for Todoist task ${task.id}`);
@@ -957,7 +985,7 @@ export class ProjectAwareSynchronizer {
     }
     if (!destinationMaster) destinationMaster = await destinationClients.calendar.upsertEvent(calendarSeriesProjection(sourceMaster, task));
 
-    const instances = await destinationClients.calendar.listInstances(destinationMaster.id);
+    const instances = await listCurrentTaskOccurrences(destinationClients.calendar, destinationMaster.id, task);
     const active = matchingRecurringInstance(instances, task);
     if (!active) throw new Error(`Moved Calendar recurrence ${destinationMaster.id} has no instance matching Todoist task ${task.id}`);
     return { mapping: {
