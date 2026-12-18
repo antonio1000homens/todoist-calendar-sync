@@ -22,6 +22,7 @@ import { Todoist } from "./providers.js";
 import { todoistRecurrenceToRrule } from "./todoist-recurrence.js";
 import { planFutureSeriesSplit, type FutureSeriesSplitPlan } from "./recurrence-split.js";
 import { retainedConflictIdentity } from "./audit-policy.js";
+import { hasFiniteCalendarRecurrence } from "./terminal-series-retirement.js";
 import {
   MANUAL_PENDING_LOOKUP_PREFIX,
   manualPendingLookupAttributes,
@@ -2467,13 +2468,26 @@ export class ManualInterventionService {
       }
 
       if (action === "delete_this_and_future") {
-        const instances = await pair.calendar.listInstances(mapping.masterEventId);
         const threshold = Date.parse(mapping.originalStart || mapping.activeEffectiveStart || "");
+        if (!Number.isFinite(threshold)) {
+          return this.markStale(decision, "The selected Calendar occurrence has no verified start time; no instances were deleted.", slackUserId);
+        }
+        let master: CalendarEvent;
+        try { master = await pair.calendar.getEvent(mapping.masterEventId); }
+        catch (error) {
+          if (providerNotFound(error)) return this.markStale(decision, "The Calendar recurrence master is unavailable; no instances were deleted.", slackUserId);
+          throw error;
+        }
+        if (master.id !== mapping.masterEventId || master.recurringEventId || !master.recurrence?.length
+          || !hasFiniteCalendarRecurrence(master)) {
+          return this.markStale(decision, "Delete-this-and-future requires a verified finite Calendar series; no instances were deleted.", slackUserId);
+        }
+        const instances = await pair.calendar.listInstances(mapping.masterEventId);
         const future = instances
           .filter((event) => event.status !== "cancelled")
           .filter((event) => {
             const start = Date.parse(eventStart(event) || "");
-            return !Number.isFinite(threshold) || (Number.isFinite(start) && start >= threshold);
+            return Number.isFinite(start) && start >= threshold;
           });
         if (future.length > MAX_MANUAL_BULK_MUTATIONS) {
           await this.notifier.updateResolution(
