@@ -2490,17 +2490,28 @@ export class ManualInterventionService {
       }
 
       if (action === "skip_occurrence") {
-        await pair.calendar.deleteEvent(mapping.eventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
-        await this.retireProviderMapping(state, pair, mapping);
-        const instances = await pair.calendar.listInstances(mapping.masterEventId);
         const currentStart = Date.parse(mapping.originalStart || mapping.activeEffectiveStart || "");
+        if (!Number.isFinite(currentStart) || typeof pair.calendar.listInstancesInWindow !== "function") {
+          return this.markStale(decision, "The next Calendar occurrence cannot be verified with a bounded instance lookup; the occurrence was left unchanged.", slackUserId);
+        }
+        const windowStart = new Date(currentStart + 1).toISOString();
+        const windowEndDate = new Date(currentStart);
+        windowEndDate.setUTCFullYear(windowEndDate.getUTCFullYear() + 10);
+        if (!Number.isFinite(windowEndDate.getTime())) {
+          return this.markStale(decision, "The next Calendar occurrence is outside the supported bounded lookup range; the occurrence was left unchanged.", slackUserId);
+        }
+        const instances = await pair.calendar.listInstancesInWindow(
+          mapping.masterEventId, windowStart, windowEndDate.toISOString(),
+        );
         const next = instances
           .filter((event) => event.status !== "cancelled")
           .filter((event) => {
             const start = Date.parse(eventStart(event) || "");
-            return Number.isFinite(start) && (!Number.isFinite(currentStart) || start > currentStart);
+            return Number.isFinite(start) && start > currentStart;
           })
           .sort((a, b) => String(eventStart(a)).localeCompare(String(eventStart(b))))[0];
+        await pair.calendar.deleteEvent(mapping.eventId).catch((error: unknown) => { if (!providerNotFound(error)) throw error; });
+        await this.retireProviderMapping(state, pair, mapping);
         if (next) {
           const nextTask = await pair.todoist.upsertTask(toTodoistTask(next), undefined, calendarReplaySourceIds(next));
           const nextMapping: Mapping = {
