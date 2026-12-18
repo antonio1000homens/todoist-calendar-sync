@@ -139,6 +139,9 @@ test("finite fixed monthly day lists preserve every date and the inclusive end",
   assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true,
     JSON.stringify(calendarOwnedRecurringTaskReadback(task, schedule[0], recurrence, "Europe/London")));
   assert.equal(calendarOwnedTodoistRecurrence(master, schedule.slice(1), "Europe/London"), undefined);
+  assert.equal(finiteCalendarRuleCandidate({ id: "month-end-days", start: { date: "2027-01-29" },
+    recurrence: ["RRULE:FREQ=MONTHLY;BYMONTHDAY=29,31;COUNT=4"] }, "Europe/London"), false,
+  "Todoist month-end rollover is not equivalent to Calendar's skipped dates");
 });
 
 test("finite all-day weekly UNTIL preserves its inclusive boundary after exact instance readback", async () => {
@@ -409,7 +412,7 @@ test("native weekly recurrence checks the London-local day across UTC midnight",
     "unverified timezone cannot prove an offset datetime's logical weekday");
 });
 
-test("complex or finite non-weekly Calendar recurrences are never silently approximated", () => {
+test("complex, incomplete, or unrepresentable Calendar recurrences are never silently approximated", () => {
   const invalid = [
     ["2026-11-30", "RRULE:FREQ=MONTHLY"],
     ["2026-11-15", "RRULE:FREQ=MONTHLY;COUNT=5"],
