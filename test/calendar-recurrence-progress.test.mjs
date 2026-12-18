@@ -820,6 +820,41 @@ test("incremental Google weekly WKST series creates exactly one native recurring
   assert.equal(clients.calendarDeletes.length, 0);
 });
 
+test("incremental Calendar annual month list creates one native Todoist task and one series mapping", async () => {
+  const scheduled = [
+    instance("annual-jan-14-2027", "2027-01-14", "2027-01-15"),
+    instance("annual-apr-14-2027", "2027-04-14", "2027-04-15"),
+    instance("annual-jan-14-2028", "2028-01-14", "2028-01-15"),
+    instance("annual-apr-14-2028", "2028-04-14", "2028-04-15"),
+  ];
+  const master = {
+    ...masterEvent(), start: scheduled[0].start, end: scheduled[0].end,
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,4;BYMONTHDAY=14"],
+  };
+  const state = new FakeState();
+  const clients = fakeClients(state, scheduled, undefined, master);
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  const delivery = {
+    id: "incremental-calendar-annual-month-list", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2026-12-18T10:00:00Z", headers: {}, body: "",
+  };
+
+  await sync.process(delivery);
+
+  assert.equal(clients.todoistUpserts.length, 1, JSON.stringify(state.audits));
+  const { id, payload } = clients.todoistUpserts[0];
+  assert.equal(payload.due.is_recurring, true);
+  assert.equal(payload.due.string, "every 14 Jan, 14 Apr starting 14 Jan 2027");
+  assert.equal(state.mappingsByTask.get(id).eventId, MASTER);
+  assert.equal(state.mappingsByTask.get(id).masterEventId, MASTER);
+  assert.equal(state.mappingsByTask.get(id).activeInstanceId, undefined);
+
+  await sync.process({ ...delivery, id: "incremental-calendar-annual-month-list-repeat" });
+  assert.equal(clients.tasks.size, 1);
+  assert.equal(clients.todoistUpserts.length, 1, "repeat delivery cannot create another recurring task");
+  assert.equal(clients.calendarDeletes.length, 0);
+});
+
 test("cancelled recurring master retains provider identity until state purge succeeds", async () => {
   const active = instance("retry-active", "2099-09-17", "2099-09-18");
   const link = linkFor(active, { calendarProgressVersion: 1 });
