@@ -191,6 +191,27 @@ test("actual worker chain creates a native master for a same-day annual month li
   await f.sync.process({...f.delivery,id:"duplicate-annual-month-list"});
   assert.equal(f.writes.length,1,"repeat delivery cannot create a second master");
 }));
+test("actual worker chain creates and replays a finite annual month-list master",()=>withGate(true,async()=>{
+  const finiteAnnualMonthList = {
+    name: "finite annual month list",
+    phrase: "every 14 Jan, 14 Apr ending 14 Apr 2028",
+    due: "2027-01-14",
+    rrule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;UNTIL=20280414",
+    dates: ["2027-01-14", "2027-04-14", "2028-01-14", "2028-04-14"],
+  };
+  const f=setup(finiteAnnualMonthList);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,1,JSON.stringify(f.state.audits));
+  assert.equal(f.normal.length,0,"finite native recurrence must not flatten through ordinary creation");
+  assert.deepEqual(f.writes[0].recurrence,[finiteAnnualMonthList.rrule]);
+  assert.equal(f.state.mapping.taskId,f.task.id);
+  assert.equal(f.state.mapping.eventId,f.writes[0].id);
+  assert.equal(f.state.mapping.todoistPhaseBVersion,1);
+  assert.equal(f.projectComments.length,1);
+  await f.sync.process({...f.delivery,id:"duplicate-finite-annual-month-list"});
+  assert.equal(f.writes.length,1,"repeat delivery cannot create another finite master");
+  assert.equal(f.projectComments.length,1,"replay retains one matching provider mapping comment");
+}));
 test("actual worker chain leaves an annual month list containing February 29 unmirrored",()=>withGate(true,async()=>{
   const invalid={name:"annual leap-day month list",phrase:"every 29 Jan, 29 Feb",due:"2027-01-29",
     rrule:"RRULE:FREQ=YEARLY;BYMONTHDAY=29;BYMONTH=1,2",dates:["2027-01-29","2027-02-28"]};
