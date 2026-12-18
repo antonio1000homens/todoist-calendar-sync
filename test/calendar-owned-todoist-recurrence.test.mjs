@@ -51,6 +51,38 @@ test("finite weekly COUNT maps to one anchored Todoist recurrence including canc
   // Calendar projection path, which cannot preserve their inclusive end.
 });
 
+test("yearly same-day multi-month rules roundtrip exactly for open and finite series", async () => {
+  const open = { id: "annual-list", summary: "Annual list", start: { date: "2027-01-14" },
+    recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,4;BYMONTHDAY=14"] };
+  const dates = ["2027-01-14", "2027-04-14", "2028-01-14", "2028-04-14"];
+  const schedule = dates.map((date, index) => ({ id: `annual-${index}`, recurringEventId: open.id,
+    status: "confirmed", originalStartTime: { date }, start: { date } }));
+  const recurrence = await verifiedCalendarOwnedRecurrence(open, schedule, "Europe/London", async () => []);
+  assert.equal(recurrence.dueString, "every 14 Jan, 14 Apr starting 14 Jan 2027");
+  assert.deepEqual(recurrence.months, [1, 4]);
+  const task = { id: "annual-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
+  assert.equal(todoistRecurrenceToRrule(task, { start: "2027-01-14", timeZone: "Europe/London" }),
+    "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4");
+  assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true);
+  assert.equal(matchesCalendarOwnedRecurringTask({ ...task, due: { ...task.due, string: "every 14 Jan, 14 Jun starting 14 Jan 2027" } },
+    schedule[0], recurrence, "Europe/London"), false, "Todoist readback must preserve the exact month set");
+
+  const finite = { ...open, id: "finite-annual-list", recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,4;BYMONTHDAY=14;COUNT=4"] };
+  const finiteSchedule = dates.map((date, index) => ({ id: `finite-annual-${index}`, recurringEventId: finite.id,
+    status: "confirmed", originalStartTime: { date }, start: { date }, end: { date: new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) } }));
+  const finiteRecurrence = await verifiedCalendarOwnedRecurrence(finite, finiteSchedule, "Europe/London");
+  assert.equal(finiteRecurrence.dueString, "every 14 Jan, 14 Apr starting 14 Jan 2027 and ending 14 Apr 2028");
+  assert.deepEqual(finiteRecurrence.months, [1, 4]);
+  const finiteTask = { id: "finite-annual-task", ...calendarOwnedRecurringTaskPayload(finiteSchedule[0], finiteRecurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(finiteTask, finiteSchedule[0], finiteRecurrence, "Europe/London"), true);
+  assert.equal(await verifiedCalendarOwnedRecurrence(finite, finiteSchedule.slice(0, -1), "Europe/London"), undefined,
+    "finite annual multi-month conversion requires the complete occurrence inventory");
+  assert.equal(calendarOwnedTodoistRecurrence({ ...open, recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,2;BYMONTHDAY=29"] }, schedule, "Europe/London"), undefined,
+    "Feb 29 multi-month rules cannot be represented without rollover ambiguity");
+  assert.equal(calendarOwnedTodoistRecurrence({ ...open, recurrence: ["RRULE:FREQ=YEARLY;BYMONTH=1,4;BYMONTHDAY=31"] }, schedule, "Europe/London"), undefined,
+    "a date absent from any selected month must fail closed");
+});
+
 test("finite daily and monthly rules map only after complete exact instance inventories", async () => {
   const daily = { id: "daily", summary: "Daily", start: { date: "2027-01-01" },
     recurrence: ["RRULE:FREQ=DAILY;INTERVAL=2;COUNT=4"] };

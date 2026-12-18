@@ -118,9 +118,24 @@ const monthNames: Record<string, number> = {
 };
 /** Shared annual phrase grammar. The date-less aliases require a verified
  * provider due anchor when comparing cadence, not the other provider's date. */
-export function parseAnnualCadence(name: string): { month?: number; dayOfMonth?: number } | undefined {
+export function parseAnnualCadence(name: string): { month?: number; months?: number[]; dayOfMonth?: number } | undefined {
   const value = name.trim().toLowerCase();
   if (["year", "yearly", "annual", "annually"].includes(value)) return {};
+  const listed = value.split(/\s*,\s*/);
+  if (listed.length > 1) {
+    const dates = listed.map((part) => {
+      const match = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)$|^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?$/.exec(part);
+      if (!match) return undefined;
+      const monthName = match[2] || match[3];
+      const month = monthNames[monthName] || Object.entries(monthNames).find(([key]) => key.slice(0, 3) === monthName)?.[1];
+      const dayOfMonth = Number(match[1] || match[4]);
+      return month && dayOfMonth >= 1 && dayOfMonth <= new Date(Date.UTC(2000, month, 0)).getUTCDate()
+        ? { month, dayOfMonth } : undefined;
+    });
+    if (dates.some((date) => !date) || new Set(dates.map((date) => date!.month)).size !== dates.length
+      || new Set(dates.map((date) => date!.dayOfMonth)).size !== 1) return undefined;
+    return { months: dates.map((date) => date!.month).sort((a, b) => a - b), dayOfMonth: dates[0]!.dayOfMonth };
+  }
   const match = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)$|^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?$/.exec(value);
   if (!match) return undefined;
   const monthName = match[2] || match[3];
@@ -362,7 +377,7 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
   if (["day", "daily"].includes(every)) frequency = "DAILY";
   else if (["week", "weekly"].includes(every)) frequency = "WEEKLY";
   else if (["month", "monthly"].includes(every)) frequency = "MONTHLY";
-  else if (annual && annual.month === undefined) frequency = "YEARLY";
+  else if (annual && annual.month === undefined && annual.months === undefined) frequency = "YEARLY";
   else if (["quarter", "quarterly"].includes(every)) { frequency = "MONTHLY"; interval = 3; }
   else if (["weekday", "workday", "weekdays"].includes(every)) {
     frequency = "WEEKLY"; byDay = ["MO", "TU", "WE", "TH", "FR"];
@@ -380,6 +395,10 @@ export function classifyTodoistRule(phrase: string, context: RecurrenceContext):
     if (Number(anchor.date.slice(5, 7)) !== month
       || Number(anchor.date.slice(8, 10)) !== day) return decline("invalid_component");
     frequency = "YEARLY"; byMonth = [month]; byMonthDay = [day];
+  } else if (annual?.months && annual.dayOfMonth !== undefined) {
+    if (!annual.months.includes(Number(anchor.date.slice(5, 7)))
+      || Number(anchor.date.slice(8, 10)) !== annual.dayOfMonth) return decline("invalid_component");
+    frequency = "YEARLY"; byMonth = annual.months; byMonthDay = [annual.dayOfMonth];
   } else if (ordinalWeekday) {
     const weekday = dayNames[ordinalWeekday[2]];
     const position = ordinalWeekday[1] === "last" ? -1

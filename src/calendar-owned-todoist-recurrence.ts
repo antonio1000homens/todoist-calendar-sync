@@ -38,6 +38,7 @@ export interface CalendarOwnedTodoistRecurrence {
   monthDays?: number[];
   monthlyOrdinal?: number;
   month?: number;
+  months?: number[];
   time?: string;
   startDate?: string;
   /** Phase C verified provider candidate; never a recurrence-owner transfer. */
@@ -55,6 +56,7 @@ export interface CalendarOwnedRecurringTaskReadback {
     dayOfMonth?: number;
     monthlyOrdinal?: number;
     month?: number;
+    months?: number[];
     time?: string;
     startDate?: string;
     endDate?: string;
@@ -71,6 +73,7 @@ export interface CalendarOwnedRecurringTaskReadback {
     dayOfMonth?: number;
     monthlyOrdinal?: number;
     month?: number;
+    months?: number[];
     time?: string;
     startDate?: string;
     endDate?: string;
@@ -374,8 +377,16 @@ export function nativeCalendarRecurrenceCandidate(master: CalendarEvent, verifie
     semantic.byDay?.length === 1 && /^(?:-1|[1-5])(?:MO|TU|WE|TH|FR)$/.test(semantic.byDay[0])
       && !semantic.byMonthDay?.length
     || !semantic.byDay?.length && (semantic.byMonthDay?.length || 0) <= 1);
-  return semantic.frequency === "YEARLY" && (semantic.byMonth?.length || 0) <= 1
-    && (semantic.byMonthDay?.length || 0) <= 1 && !semantic.byDay?.length;
+  const months = semantic.byMonth || [];
+  const days = semantic.byMonthDay || [];
+  const startDay = Number(start.slice(8, 10));
+  const startMonth = Number(start.slice(5, 7));
+  return semantic.frequency === "YEARLY" && (months.length <= 1 || semantic.interval === 1 && months.length > 1
+    && months.every((month) => Number.isInteger(month) && month >= 1 && month <= 12)
+    && new Set(months).size === months.length && months.includes(startMonth))
+    && days.length <= 1 && (!days.length || days[0] === startDay)
+    && (months.length ? months : [startMonth]).every((month) => new Date(Date.UTC(2000, month, 0)).getUTCDate() >= startDay)
+    && !(startDay === 29 && (months.length ? months : [startMonth]).includes(2)) && !semantic.byDay?.length;
 }
 
 function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[], timeZone: string): CalendarOwnedTodoistRecurrence | undefined {
@@ -416,6 +427,7 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
   const month = monthLookup.get(parts.month.toLowerCase().slice(0, 3));
   const day = Number(parts.day);
   if (!weekday || !month || !Number.isInteger(day) || day < 1 || day > 31) return undefined;
+  const months: number[] = semantic.byMonth || [month];
   // Do not approximate ordinal weekdays with a fixed day of month.
   const time = parts.hour ? parseTime(`${parts.hour}:${parts.minute}${(parts.dayPeriod || "").toLowerCase()}`) : undefined;
   if (parts.hour && !time) return undefined;
@@ -468,7 +480,7 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
         `${originalParts.year}-${String(originalMonth).padStart(2, "0")}-${String(originalDay).padStart(2, "0")}`,
         weekday, position)
       : originalDay !== day)) return undefined;
-    if (fields.FREQ === "YEARLY" && (originalMonth !== month || originalDay !== day)) return undefined;
+    if (fields.FREQ === "YEARLY" && (!months.includes(originalMonth) || originalDay !== day)) return undefined;
   }
   const startPhrase = localDate(start, timeZone);
   // The UTC date of an offset timestamp can differ from its Calendar-local day.
@@ -504,14 +516,17 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
       dueString: `every ${interval > 1 ? `${interval} months` : `${day}${day % 100 >= 11 && day % 100 <= 13 ? "th" : day % 10 === 1 ? "st" : day % 10 === 2 ? "nd" : day % 10 === 3 ? "rd" : "th"}`}${timePhrase} starting ${startPhrase}` };
   }
   if (fields.FREQ === "YEARLY") {
-    if (fields.BYDAY || (month === 2 && day === 29)
-      || (fields.BYMONTH && fields.BYMONTH !== String(month))
+    if (fields.BYDAY || (day === 29 && months.includes(2))
       || (fields.BYMONTHDAY && fields.BYMONTHDAY !== String(day))) return undefined;
-    return { ...base, frequency: "yearly", dayOfMonth: day, month,
+    const monthList = months.length > 1 ? months.map((value) =>
+      `${day} ${new Intl.DateTimeFormat("en", { month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(2020, value - 1, 1)))}`).join(", ") : undefined;
+    return { ...base, frequency: "yearly", dayOfMonth: day, month: months.length === 1 ? month : undefined,
+      ...(months.length > 1 ? { months } : {}),
       // The date in the starting clause anchors month/day. Todoist's REST
       // update endpoint accepts this explicit cadence, while `every 15 Mar`
       // can return HTTP 200 and silently remove a past-start task's due.
-      dueString: `every ${interval > 1 ? `${interval} years` : "year"}${timePhrase} starting ${startPhrase}` };
+      dueString: monthList ? `every ${monthList}${timePhrase} starting ${startPhrase}`
+        : `every ${interval > 1 ? `${interval} years` : "year"}${timePhrase} starting ${startPhrase}` };
   }
   return undefined;
 }
@@ -520,7 +535,7 @@ function openCalendarRecurrence(master: CalendarEvent, instances: CalendarEvent[
  * Only a single cadence is accepted; unrecognized modifiers fail closed. */
 function parseOpenTodoistRule(value: string | undefined, task: TodoistTask, verifiedTimeZone?: string): {
   frequency: "daily" | "weekly" | "monthly" | "yearly"; interval?: number; weekday?: string; weekdays?: string[];
-  dayOfMonth?: number; monthDays?: number[]; monthlyOrdinal?: number; month?: number; time?: string; start?: ParsedDate;
+  dayOfMonth?: number; monthDays?: number[]; monthlyOrdinal?: number; month?: number; months?: number[]; time?: string; start?: ParsedDate;
   end?: ParsedDate; semantic: RecurrenceSemantics;
 } | undefined {
   if (!value) return undefined;
@@ -554,10 +569,12 @@ function parseOpenTodoistRule(value: string | undefined, task: TodoistTask, veri
   const monthDays = semantic.byMonthDay?.length && semantic.byMonthDay.length > 1
     ? semantic.byMonthDay : undefined;
   if (semantic.byDay?.length && (!weekday && !weekdays?.length || weekdays?.some(day => !day))) return undefined;
-  const month = semantic.byMonth?.length === 1 ? semantic.byMonth[0] : Number(anchor.date.slice(5, 7));
+  const months = semantic.byMonth?.length && semantic.byMonth.length > 1 ? semantic.byMonth : undefined;
+  const month = semantic.byMonth?.length === 1 ? semantic.byMonth[0]
+    : months ? undefined : Number(anchor.date.slice(5, 7));
   const dayOfMonth = semantic.byMonthDay?.length === 1 ? semantic.byMonthDay[0]
     : monthDays ? undefined : Number(anchor.date.slice(8, 10));
-  if (frequency === "yearly" && month === 2 && dayOfMonth === 29) return undefined;
+  if (frequency === "yearly" && (months || [month]).includes(2) && dayOfMonth === 29) return undefined;
   return {
     frequency,
     ...(semantic.interval > 1 ? { interval: semantic.interval } : {}),
@@ -566,7 +583,8 @@ function parseOpenTodoistRule(value: string | undefined, task: TodoistTask, veri
     ...(monthDays ? { monthDays } : {}),
     ...(frequency === "monthly" && ordinal ? { weekday, monthlyOrdinal: Number(ordinal[1]) } : {}),
     ...(frequency === "monthly" && !ordinal ? { dayOfMonth } : {}),
-    ...(frequency === "yearly" ? { month, dayOfMonth } : {}),
+    ...(frequency === "yearly" ? { ...(month ? { month } : {}), dayOfMonth } : {}),
+    ...(frequency === "yearly" && months ? { months } : {}),
     ...(semantic.localTime ? { time: semantic.localTime } : anchor.time ? { time: anchor.time } : {}),
     ...(start ? { start } : {}),
     ...(end ? { end } : {}),
@@ -667,6 +685,7 @@ function openRuleMatches(
     && parsed.dayOfMonth === recurrence.dayOfMonth
     && JSON.stringify(parsed.monthDays || []) === JSON.stringify(recurrence.monthDays || [])
     && parsed.month === recurrence.month
+    && JSON.stringify(parsed.months || []) === JSON.stringify(recurrence.months || [])
     && parsed.time === recurrence.time);
   return { parsed, ruleMatches, matches: ruleMatches && (occurrence ? true : expectedCadenceDate) };
 }
@@ -781,6 +800,7 @@ function finiteCalendarSemantic(master: CalendarEvent, verifiedTimeZone?: string
     && !semantic.byMonth && !semantic.byDay && byMonthDays.length >= 2
     && byMonthDays.every(day => day >= 1 && day <= 28)
     && byMonthDays.includes(anchorDay);
+  const annualMonths = semantic.byMonth || [];
   const simple = semantic.frequency === "DAILY" && !semantic.byDay && !semantic.byMonthDay && !semantic.byMonth
     || semantic.frequency === "WEEKLY" && semantic.interval >= 1 && semantic.interval <= 999
       && (!semantic.byDay || semantic.byDay.length > 0 && semantic.byDay.every(day => day.length === 2
@@ -789,10 +809,13 @@ function finiteCalendarSemantic(master: CalendarEvent, verifiedTimeZone?: string
       && !semantic.byDay && (!semantic.byMonthDay || semantic.byMonthDay.length === 1 && semantic.byMonthDay[0] === anchorDay)
     || Boolean(ordinalWeekday)
     || Boolean(monthlyDates)
-    || semantic.frequency === "YEARLY" && (!semantic.byMonth || semantic.byMonth.length === 1)
+    || semantic.frequency === "YEARLY" && (annualMonths.length <= 1 || semantic.interval === 1
+      && new Set(annualMonths).size === annualMonths.length && annualMonths.every((month) => month >= 1 && month <= 12)
+      && annualMonths.includes(anchorMonth!))
       && (!semantic.byMonthDay || semantic.byMonthDay.length === 1 && semantic.byMonthDay[0] === anchorDay)
-      && (!semantic.byMonth || semantic.byMonth.length === 1 && semantic.byMonth[0] === anchorMonth)
-      && !(anchorMonth === 2 && anchorDay === 29) && !semantic.byDay;
+      && (!annualMonths.length || annualMonths.includes(anchorMonth!))
+      && (annualMonths.length ? annualMonths : [anchorMonth!]).every((month) => new Date(Date.UTC(2000, month, 0)).getUTCDate() >= anchorDay)
+      && !(anchorDay === 29 && (annualMonths.length ? annualMonths : [anchorMonth]).includes(2)) && !semantic.byDay;
   return simple ? semantic : undefined;
 }
 
@@ -877,7 +900,11 @@ export function calendarOwnedTodoistRecurrence(
   const frequency = semantic.frequency.toLowerCase() as "daily" | "weekly" | "monthly" | "yearly";
   const startDay = Number(startParts.day);
   const startMonth = monthLookup.get(startParts.month.toLowerCase().slice(0, 3));
-  const cadence = weeklyDays && weeklyDays.length > 1
+  const yearlyMonths = semantic.frequency === "YEARLY" ? semantic.byMonth || [startMonth!] : [];
+  const annualList = yearlyMonths.length > 1 ? yearlyMonths.map((month) =>
+    `${startDay} ${new Intl.DateTimeFormat("en", { month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(2020, month - 1, 1)))}`).join(", ") : undefined;
+  const cadence = annualList ? `every ${annualList}`
+    : weeklyDays && weeklyDays.length > 1
     ? semantic.interval > 1
       ? `every ${semantic.interval} weeks on ${weeklyDays.join(", ")}`
       : `every ${weeklyDays.map(day => day.slice(0, 3).toLowerCase()).join(", ")}`
@@ -906,7 +933,7 @@ export function calendarOwnedTodoistRecurrence(
       : (semantic.frequency === "MONTHLY" && !monthlyOrdinalMatch && !monthDays || semantic.frequency === "YEARLY" ? startDay : undefined))
       ? { dayOfMonth: semantic.byMonthDay?.[0] || startDay } : {}),
     ...((semantic.byMonth?.[0] || (semantic.frequency === "YEARLY" ? startMonth : undefined))
-      ? { month: semantic.byMonth?.[0] || startMonth } : {}), time: timeValue,
+      ? semantic.byMonth?.length && semantic.byMonth.length > 1 ? { months: semantic.byMonth } : { month: semantic.byMonth?.[0] || startMonth } : {}), time: timeValue,
     startDate: semantic.startDate };
 }
 
@@ -1099,6 +1126,7 @@ export function calendarOwnedRecurringTaskReadback(
         ...(recurrence.monthDays ? { monthDays: recurrence.monthDays } : {}),
         ...(recurrence.monthlyOrdinal !== undefined ? { monthlyOrdinal: recurrence.monthlyOrdinal } : {}),
         ...(recurrence.month ? { month: recurrence.month } : {}),
+        ...(recurrence.months ? { months: recurrence.months } : {}),
         ...(recurrence.time ? { time: recurrence.time } : {}),
         ...(recurrence.startDate ? { startDate: recurrence.startDate } : {}),
         ...(recurrence.endDate ? { endDate: recurrence.endDate } : {}) },
@@ -1112,6 +1140,7 @@ export function calendarOwnedRecurringTaskReadback(
           ...(parsed.monthDays ? { monthDays: parsed.monthDays } : {}),
           ...(parsed.monthlyOrdinal !== undefined ? { monthlyOrdinal: parsed.monthlyOrdinal } : {}),
           ...(parsed.month ? { month: parsed.month } : {}),
+          ...(parsed.months ? { months: parsed.months } : {}),
           ...(parsed.time ? { time: parsed.time } : {}),
           ...(parsed.start ? { startDate: formatParsedDate(parsed.start) } : {}),
           ...(parsed.end ? { endDate: formatParsedDate(parsed.end) } : {}) } : {}) },
