@@ -520,6 +520,38 @@ test("deleting the current Calendar occurrence advances the same native Todoist 
   assert.equal(state.completedProjections.length, 0, "a Calendar cancellation is not a Todoist completion");
 });
 
+test("deleting the current Todoist-owned Calendar occurrence also advances the same task", async () => {
+  const current = instance("todoist-cancelled-current", "2099-09-02", "2099-09-03", "cancelled");
+  const successor = instance("todoist-successor-current", "2099-09-09", "2099-09-10");
+  const following = instance("todoist-following-current", "2099-09-16", "2099-09-17");
+  const master = { id: MASTER, status: "confirmed", summary: "Recurring reminder", description: "",
+    iCalUID: SERIES, start: { date: "2099-09-02" }, end: { date: "2099-09-03" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=WE"] };
+  const link = linkFor(current, { owner: "todoist", seriesId: "task-current", eventId: MASTER,
+    masterEventId: MASTER });
+  const state = new FakeState(link);
+  const clients = fakeClients(state, [current, successor, following], link, current, "every Wednesday");
+  clients.calendar.getEvent = async (id) => id === MASTER ? structuredClone(master)
+    : [current, successor, following].find((item) => item.id === id);
+  clients.calendar.listDelta = async () => ({ items: [structuredClone(current)], nextSyncToken: "next" });
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  await sync.process({ id: "delete-current-todoist-owned-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:00:00Z", headers: {}, body: "" });
+
+  assert.equal(clients.recurringUpdates.length, 1);
+  assert.equal(clients.recurringUpdates[0].taskId, link.taskId);
+  assert.equal(clients.recurringUpdates[0].occurrence.due.date, "2099-09-09");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
+  assert.equal(clients.tasks.get(link.taskId).due.is_recurring, true);
+  assert.equal(state.mappingsByTask.get(link.taskId).eventId, MASTER);
+  assert.equal(state.mappingsByTask.get(link.taskId).activeInstanceId, undefined);
+  assert.equal(clients.todoistUpserts.length, 0, "advance the existing task, never replace it");
+  assert.equal(state.completedProjections.length, 0, "a Calendar cancellation is not a Todoist completion");
+  assert.equal(state.audits.some((entry) => entry.action === "todoist_recurrence_calendar_active_instance_deleted_skipped"), true,
+    JSON.stringify(state.audits));
+});
+
 test("finite daily re-anchor remains idempotent without persisting occurrence progress", async () => {
   const earlier = instance("day-17", "2099-09-17", "2099-09-18");
   const current = instance("day-18", "2099-09-18", "2099-09-19");
