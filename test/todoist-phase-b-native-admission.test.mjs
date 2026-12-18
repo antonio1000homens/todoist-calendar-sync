@@ -56,6 +56,15 @@ test("finite all-day recurrence is admitted with an inclusive bounded native rul
   assert.equal(admitted.admitted, true, JSON.stringify(admitted));
   assert.equal(admitted.rule, "RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20270115");
 });
+test("finite annual month-list remains a native candidate with its exact inclusive end", () => {
+  const source = task("2027-01-14", "every 14 Jan, 14 Apr ending 14 Apr 2028");
+  const candidate = todoistPhaseBCandidate(source, {
+    start: "2027-01-14", source: "verified_current_schedule", timeZone: "Europe/London",
+  });
+  assert.equal(candidate.reason, "provider_readback_required");
+  assert.equal(candidate.candidateRrule,
+    "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;UNTIL=20280414");
+});
 test("supported recurrence repair uses the fresh current due as its new anchor",()=>{
   const source=task("2027-06-11","every June 11",{updated_at:"2026-11-26T10:42:42Z"});
   const repair=evidence(source,structuredClone(source));
