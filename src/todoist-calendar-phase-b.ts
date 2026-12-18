@@ -72,6 +72,7 @@ function familyFor(semantic: RecurrenceSemantics): TodoistPhaseBFamily | undefin
     const listedMonths = semantic.byMonth?.length && semantic.byMonthDay?.length === 1
       && semantic.byMonthDay[0] === day && semantic.byMonth.includes(month)
       && new Set(semantic.byMonth).size === semantic.byMonth.length
+      && !(day === 29 && semantic.byMonth.includes(2))
       && semantic.byMonth.every((listedMonth) => listedMonth >= 1 && listedMonth <= 12
         && day <= new Date(Date.UTC(2000, listedMonth, 0)).getUTCDate());
     if (!leapDay && (anchoredDate || explicitDate || listedMonths)) return "fixed_annual_date";

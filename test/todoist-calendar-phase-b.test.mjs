@@ -139,6 +139,14 @@ test("finite and completion-relative Todoist rules are excluded from Phase B", (
   }
 });
 
+test("annual month lists containing February 29 are excluded even when anchored in another month", () => {
+  const item = task("2027-01-29", "every 29 Jan, 29 Feb");
+  const result = todoistPhaseBCandidate(item, knownAnchor("2027-01-29"));
+  assert.equal(result.disposition, "unsupported");
+  assert.equal(result.reason, "not_phase_b_family");
+  assert.equal(result.candidateRrule, undefined);
+});
+
 test("timed Phase B needs observed timezone and consistent DST-aware local wall-time", () => {
   const anchor = knownAnchor("2027-01-15T09:00:00+00:00", "Europe/London");
   const due = { datetime: "2027-01-15T09:00:00+00:00", timezone: "Europe/London",
