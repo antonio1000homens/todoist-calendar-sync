@@ -1410,6 +1410,10 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
     const contradictorySync = new Synchronizer(contradictoryState, undefined, async profile => profile === PROFILE
       ? contradictoryClients : { todoist: contradictoryClients.todoist,
         calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } });
+    const incremental = await contradictorySync.applyCalendarSeries({ id: `contradiction-${field}`,
+      kind: "calendar", profile: PROFILE, mode: "aws", receivedAt: "2099-09-17T00:00:00.000Z", headers: {} },
+    contradictoryMaster, contradictoryClients.todoist);
+    assert.equal(incremental, "unverified", `${field} contradiction must be non-mutating on the webhook path`);
     await contradictorySync.reconcile(PROFILE);
     assert.equal(contradictoryClients.projectComments.filter(comment => comment.is_deleted !== true).length, 3,
       `${field} contradiction must leave both machine mappings and the human comment untouched`);

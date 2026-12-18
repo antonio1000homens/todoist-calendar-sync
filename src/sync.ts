@@ -5056,6 +5056,38 @@ export class Synchronizer {
     // resolves its project-comment correlation. Keep the provider's stable
     // series identity when that happens instead of deriving a second series.
     let seriesId = existing?.seriesId || observedSeriesId;
+    const shared = master.extendedProperties?.shared || {};
+    const linkedTaskIds = new Set([shared.taskId, shared.syncTaskId]
+      .filter((id): id is string => typeof id === "string" && id.length > 0));
+    const correlatedTaskId = shared.taskId || shared.syncTaskId || existing?.taskId;
+    const knownSeriesIds = new Set([correlatedTaskId, master.iCalUID || master.id].filter(Boolean));
+    const identityFieldsMismatch = Boolean(shared.syncEventId && shared.syncEventId !== master.id)
+      || Boolean(shared.syncMasterEventId && shared.syncMasterEventId !== master.id)
+      || Boolean(shared.syncSeriesId && correlatedTaskId && !knownSeriesIds.has(shared.syncSeriesId));
+    let verifiedWeeklySuccessor = false;
+    if (identityFieldsMismatch && correlatedTaskId && boundedWeeklyCadenceMaster(master)) {
+      const predecessor = await this.providerMappingByTask(delivery.profile, correlatedTaskId, todoist, false);
+      verifiedWeeklySuccessor = Boolean(predecessor && predecessor.profile === delivery.profile
+        && predecessor.projectId === profiles[delivery.profile].todoistProjectId
+        && predecessor.taskId === correlatedTaskId && predecessor.masterEventId
+        && predecessor.masterEventId !== master.id
+        && predecessor.eventId === shared.syncEventId
+        && predecessor.masterEventId === shared.syncMasterEventId
+        && predecessor.seriesId === shared.syncSeriesId);
+    }
+    const correlationMismatch = linkedTaskIds.size > 1
+      || Boolean(existing && correlatedTaskId && existing.taskId !== correlatedTaskId)
+      || Boolean(shared.syncSchemaVersion && shared.syncSchemaVersion !== "2")
+      || Boolean(shared.syncProfile && shared.syncProfile !== delivery.profile)
+      || Boolean(shared.syncCalendarId && shared.syncCalendarId !== profiles[delivery.profile].calendarId)
+      || identityFieldsMismatch && !verifiedWeeklySuccessor;
+    if (correlationMismatch) {
+      await this.state.audit(delivery.profile, "calendar_recurrence_provider_correlation_ambiguous", {
+        masterEventId: master.id,
+        candidateTaskIds: [...new Set([...linkedTaskIds, ...(existing?.taskId ? [existing.taskId] : [])])].sort(),
+      });
+      return "unverified";
+    }
     const finiteRule = finiteCalendarRuleCandidate(master);
     const finiteWeekly = finiteWeeklyCalendarRuleCandidate(master);
     // Supported rules are admitted from the current provider representation,
