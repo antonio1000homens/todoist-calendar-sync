@@ -7,6 +7,82 @@ function isGoogleOAuthUrl(value) {
   return new URL(String(value)).hostname === "oauth2.googleapis.com";
 }
 
+function instancePageFetch(pages, calls = []) {
+  let pageIndex = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (isGoogleOAuthUrl(url)) return Response.json({ access_token: "test-access-token" });
+    if (String(url).includes("/instances?")) {
+      const page = pages[pageIndex++];
+      return Response.json(page);
+    }
+    throw new Error(`Unexpected Calendar request ${url}`);
+  };
+  return calls;
+}
+
+test("bounded Calendar instance inventory follows every page and validates master identity", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
+  const second = { id: "series_20270102", recurringEventId: "series", status: "confirmed" };
+  const calls = instancePageFetch([
+    { items: [first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    const instances = await calendar.listInstancesInWindow("series", "2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z");
+    assert.deepEqual(instances, [first, second]);
+    const pageRequests = calls.filter(({ url }) => url.includes("/instances?"));
+    assert.equal(pageRequests.length, 2);
+    assert.equal(new URL(pageRequests[0].url).searchParams.get("timeMin"), "2027-01-01T00:00:00.000Z");
+    assert.equal(new URL(pageRequests[0].url).searchParams.get("timeMax"), "2027-01-03T00:00:00.000Z");
+    assert.equal(new URL(pageRequests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("bounded Calendar instance inventory rejects invalid or unbounded windows before provider access", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("invalid window must not call Google Calendar"); };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    await assert.rejects(calendar.listInstancesInWindow("series", "not-a-date", "2027-01-03T00:00:00.000Z"));
+    await assert.rejects(calendar.listInstancesInWindow("series", "2027-01-03T00:00:00.000Z", "2027-01-01T00:00:00.000Z"));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["null item list", [{ items: null }]],
+  ["foreign master identity", [{ items: [{ id: "other_20270101", recurringEventId: "other", status: "confirmed" }] }]],
+  ["changed duplicate across pages", [
+    { items: [{ id: "series_20270101", recurringEventId: "series", status: "confirmed" }], nextPageToken: "next-page" },
+    { items: [{ id: "series_20270101", recurringEventId: "series", status: "cancelled" }] },
+  ]],
+  ["repeated page token", [
+    { items: [], nextPageToken: "same-page" },
+    { items: [], nextPageToken: "same-page" },
+  ]],
+]) {
+  test(`bounded Calendar instance inventory rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    instancePageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listInstancesInWindow(
+        "series", "2027-01-01T00:00:00.000Z", "2027-01-03T00:00:00.000Z",
+      ));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
 test("Google Calendar watch creates and stops a webhook channel", async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
