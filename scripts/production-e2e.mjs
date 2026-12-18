@@ -1254,35 +1254,6 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
       recurringDuePreserved: true, calendarAndMappingUnchanged: true,
     });
 
-    const assertNoopReconciliation = (result, pass) => {
-      const counts = result?.result || {};
-      const zeroCounters = ["provider_mutations", "conflict", "blocked", "todoist_to_calendar",
-        "calendar_to_todoist", "created", "removed", "moved", "recurrence_repaired",
-        "recurrence_blocked", "recurrence_unverified"];
-      if (result?.status !== "succeeded" || result.unresolved !== 0
-        || zeroCounters.some(key => !Number.isFinite(counts[key]) || counts[key] !== 0)) {
-        throw new Error(`Ordinary reconciliation pass ${pass} was not a clean provider no-op`);
-      }
-      log("todoist_completion_ordinary_reconciliation_pass_verified", {
-        profile, pass, unresolved: result.unresolved,
-        providerMutations: counts.provider_mutations,
-        conflicts: counts.conflict, blocked: counts.blocked,
-      });
-    };
-    const requester = "production-e2e-todoist-completion-local";
-    fixtureStage = "ordinary_reconciliation_after_completion";
-    const firstReconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, requester);
-    assertNoopReconciliation(firstReconciliation, 1);
-    await assertCorrelationUnchanged("ordinary reconciliation after completion");
-    await assertNoDuplicateFixture("ordinary reconciliation after completion");
-    fixtureStage = "ordinary_reconciliation_second_pass";
-    const secondReconciliation = await reconcileAfterProviderEdit(profile, timeoutMs, `${requester}-second-pass`);
-    assertNoopReconciliation(secondReconciliation, 2);
-    await assertCorrelationUnchanged("second ordinary reconciliation after completion");
-    await assertNoDuplicateFixture("second ordinary reconciliation after completion");
-    log("todoist_completion_ordinary_reconciliation_noop_verified", {
-      profile, passes: 2, taskIdPreserved: true, calendarAndMappingUnchanged: true,
-    });
   } catch (error) {
     failure = error;
     log("todoist_completion_local_operation_failed", {

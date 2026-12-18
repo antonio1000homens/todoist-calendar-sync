@@ -310,12 +310,15 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "Todoist-local completion must have an independently dispatchable acceptance mode");
   assert.match(productionE2e, /async function runTodoistCompletionLocalOnly\(profile,[\s\S]*?if \(profile !== "antonio"\)[\s\S]*?Todoist completion acceptance is restricted to the antonio profile/,
     "completion acceptance must be restricted to the authorized Antonio profile");
-  assert.match(productionE2e, /async function runTodoistCompletionLocalOnly\([\s\S]*?completeAndVerifyLocal\(fixture\.due, 1\)[\s\S]*?completeAndVerifyLocal\(secondDue, 2\)[\s\S]*?todoist\.reopenTask\(fixture\.taskId\)[\s\S]*?ordinary_reconciliation_second_pass/,
-    "focused completion acceptance must verify two local advances, uncompletion and separate ordinary reconciliation passes");
+  const completionAcceptance = productionE2e.match(/async function runTodoistCompletionLocalOnly\([\s\S]*?(?=\nasync function |\nfunction |\nconst |\nexport )/)?.[0] || "";
+  assert.match(completionAcceptance, /completeAndVerifyLocal\(fixture\.due, 1\)[\s\S]*?completeAndVerifyLocal\(secondDue, 2\)[\s\S]*?todoist\.reopenTask\(fixture\.taskId\)/,
+    "focused completion acceptance must verify two local advances and uncompletion");
+  assert.doesNotMatch(completionAcceptance, /reconcileAfterProviderEdit|requesting_post_completion_reconciliation|ordinary_reconciliation_after_completion/,
+    "Todoist completion acceptance must not schedule a special post-completion reconciliation stage");
   assert.match(productionE2e, /async function runTodoistCompletionLocalOnly\([\s\S]*?calendarAndMappingUnchanged:[\s\S]*?todoist_completion_local_cleanup_verified/,
     "completion acceptance must verify unchanged Calendar/mapping state and targeted cleanup");
-  assert.match(productionE2e, /assertNoopReconciliation = \(result, pass\)[\s\S]*?"provider_mutations", "conflict", "blocked"[\s\S]*?"recurrence_blocked", "recurrence_unverified"[\s\S]*?zeroCounters\.some/,
-    "completion acceptance must require clean ordinary reconciliation passes with zero provider mutations");
+  assert.doesNotMatch(completionAcceptance, /assertNoopReconciliation|todoist_completion_ordinary_reconciliation/,
+    "completion acceptance must remain independent of ordinary reconciliation");
   assert.match(productionE2e, /assertNoDuplicateFixture = async label[\s\S]*?todoist\.listTasks\(config\.todoistProjectId\)[\s\S]*?calendar\.listLinkedEventsByTodoistTaskId\(fixture\.taskId\)[\s\S]*?matchingTasks\.length !== 1[\s\S]*?linkedEvents\.length !== 1/,
     "completion acceptance must use fresh exact project and Calendar inventories to reject duplicate fixtures");
   assert.match(productionE2e, /async function exerciseMovedOccurrenceCadenceRecovery[\s\S]*?due: \{ date: anchorDate, string: "every 4 weeks"[\s\S]*?completeTask\(fixture\.taskId, completionDue\)[\s\S]*?reconcileAfterProviderEdit\(profile, timeoutMs,[\s\S]*?recurrence_repaired[\s\S]*?secondPassProviderMutations: 0/,
