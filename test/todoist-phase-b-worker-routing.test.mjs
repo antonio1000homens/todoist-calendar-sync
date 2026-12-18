@@ -27,6 +27,9 @@ const fixtures = [
     rrule: "RRULE:FREQ=WEEKLY;BYDAY=FR",
     dates: ["2027-01-08T09:00:00Z", "2027-01-15T09:00:00Z", "2027-01-22T09:00:00Z"] },
 ];
+const annualMonthList = { name: "annual month list", phrase: "every 14 Jan, 14 Apr", due: "2027-01-14",
+  rrule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4",
+  dates: ["2027-01-14", "2027-04-14", "2028-01-14", "2028-04-14"] };
 
 class State {
   constructor() { this.mapping=undefined;this.audits=[];this.versions=[];this.links=[];this.mutations=0; }
@@ -178,6 +181,16 @@ async function withGate(_enabled,fn){
     else process.env.TODOIST_CALENDAR_SYNC_PHASE_B_NATIVE_ENABLED=before;
   }
 }
+test("actual worker chain creates a native master for a same-day annual month list",()=>withGate(true,async()=>{
+  const f=setup(annualMonthList);
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.length,1,JSON.stringify(f.state.audits));
+  assert.equal(f.normal.length,0);
+  assert.deepEqual(f.writes[0].recurrence,[annualMonthList.rrule]);
+  assert.equal(f.state.mapping.todoistPhaseBVersion,1);
+  await f.sync.process({...f.delivery,id:"duplicate-annual-month-list"});
+  assert.equal(f.writes.length,1,"repeat delivery cannot create a second master");
+}));
 for(const family of fixtures){
   test(`actual worker chain creates one Phase B native master for ${family.name}`,()=>withGate(true,async()=>{
     const f=setup(family);
