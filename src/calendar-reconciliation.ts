@@ -677,17 +677,19 @@ export async function reconcileUnmappedCalendar(
     const mappedStart = outstandingTask?.due?.datetime || outstandingTask?.due?.date
       || master.start?.dateTime || master.start?.date;
     if (nativeRecurrence && !pair.calendar.listInstancesInWindow) {
-      summary.conflicts += 1;
-      await state.audit(profile, "calendar_recurrence_recovery_bounded_inventory_unavailable", {
-        seriesId, masterEventId: master.id,
+      summary.skipped += 1;
+      await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
+        seriesId, masterEventId: master.id, reason: "bounded_instance_inventory_unavailable",
+        outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
       });
       return;
     }
     const window = boundedRecurrenceWindow(mappedStart, now);
     if (!window) {
-      summary.conflicts += 1;
-      await state.audit(profile, "calendar_recurrence_recovery_bounded_inventory_unavailable", {
+      summary.skipped += 1;
+      await state.audit(profile, "calendar_recurrence_todoist_rule_unsupported", {
         seriesId, masterEventId: master.id, reason: "invalid_bounded_window",
+        outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
       });
       return;
     }

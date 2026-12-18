@@ -153,6 +153,26 @@ test("unsupported Calendar recurrence exception inventory never creates a flatte
     && detail.reason === "native_rule_or_complete_exception_inventory_not_representable"));
 });
 
+test("unverifiable native recurrence is nonblocking when bounded instance inventory is unavailable", async () => {
+  const master = { ...futureEvent("unverifiable-inventory", 15, "Native series"),
+    recurrence: ["RRULE:FREQ=DAILY"] };
+  const state = fakeState(), clients = fakeClients([master]);
+  clients.pair.calendar.listInstancesInWindow = undefined;
+
+  const summary = await reconcileUnmappedCalendar("home", state, async () => clients.pair);
+
+  assert.equal(summary.conflicts, 0);
+  assert.equal(summary.skipped, 1);
+  assert.equal(summary.imported, 0);
+  assert.equal(clients.created, 0);
+  assert.equal(clients.comments, 0);
+  assert.equal(state.mappings.length, 0);
+  const finding = state.audits.find(({ action }) => action === "calendar_recurrence_todoist_rule_unsupported");
+  assert.equal(finding.detail.nonBlocking, true);
+  assert.equal(finding.detail.outcome, "source_left_unchanged");
+  assert.equal(finding.detail.todoistProjectionCreated, false);
+});
+
 test("Calendar snapshot defers a correlated event when active-only Todoist GET cannot prove task absence", async () => {
   const event = { ...futureEvent("erased-calendar-event", 10, "Erased appointment"),
     extendedProperties: { shared: { taskId: "erased-todoist-task" } } };
