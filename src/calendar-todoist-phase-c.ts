@@ -1,10 +1,12 @@
 /**
- * Issue #290, Phase C: Calendar -> Todoist candidate and semantic readback.
+ * Calendar -> Todoist recurrence candidate and semantic readback.
  *
- * This module is intentionally not called by production sync/reconciliation.
- * It NEVER grants write/migration authority. A Calendar-owned native mirror
- * needs independent provider evidence, a verified identity link, and proven
- * Todoist completion advancement before a future gated writer can use it.
+ * Production recurrence conversion uses this module to classify a constrained
+ * Calendar rule and validate Todoist's persisted recurrence. A candidate here
+ * is only a semantic proposal: callers must independently verify timezone,
+ * complete Calendar instance/exception evidence, exact provider identity, and
+ * the Todoist write readback before treating the series as natively mirrored.
+ * Completion progress remains Todoist-local and is not an admission input.
  */
 import {
   classifyCalendarRule, classifyTodoistRule, compareOccurrenceSemantics,
@@ -124,7 +126,7 @@ function normalizedTaskMatches(task: TodoistTask, candidate: CalendarPhaseCCandi
     && compareOccurrenceSemantics(semantic, parsed.semantic).equivalent);
 }
 
-/** Describe a safe candidate; NEVER return native_exact or authorize a write. */
+/** Describe a candidate; the returned value alone never authorizes a write. */
 export function calendarPhaseCCandidate(master: CalendarEvent, timeZone?: string): CalendarPhaseCCandidate {
   if (!master.id || master.recurringEventId || master.status === "cancelled"
     || master.recurrence?.length !== 1 || Boolean(master.extendedProperties?.shared?.todoistRecurrence))
