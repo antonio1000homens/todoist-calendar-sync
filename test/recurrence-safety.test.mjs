@@ -2504,7 +2504,8 @@ test("cancelled Todoist-native master with a blank correlation ID cannot delete 
   const cancelledDelta = { ...master, status: "cancelled" };
   const clients = fakeClients(state, [active], tasks, cancelledDelta);
   clients.events.set(master.id, { ...cancelledDelta,
-    extendedProperties: { shared: { taskId: task.id, syncTaskId: "", todoistRecurrence: "every day" } } });
+    extendedProperties: { shared: { taskId: task.id, syncTaskId: "", syncMasterEventId: "foreign-master",
+      todoistRecurrence: "every day" } } });
   const sync = new Synchronizer(state, undefined, async () => clients);
 
   await sync.process({ id: "stale-calendar-master-delete", kind: "calendar", profile: PROFILE, mode: "aws",
@@ -2515,6 +2516,7 @@ test("cancelled Todoist-native master with a blank correlation ID cannot delete 
   assert.equal(purges, 0);
   const identityAudit = state.audits.find(entry => entry.action === "calendar_recurrence_master_delete_identity_conflict");
   assert.deepEqual(identityAudit?.detail.malformedCorrelationFields, ["syncTaskId"]);
+  assert.deepEqual(identityAudit?.detail.mismatchedCorrelationFields, ["syncMasterEventId"]);
 });
 
 test("Calendar series rule edit updates the Todoist-owned task without replacing either identity", async () => {
