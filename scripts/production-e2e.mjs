@@ -2413,6 +2413,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       { cadence: "weekly", start: new Date(recurringStart.getTime() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), rule: "RRULE:FREQ=WEEKLY", todoistPhrase: "every week" },
       { cadence: "monthly", start: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=15", todoistPhrase: "every month" },
       { cadence: "yearly", start: new Date(Date.UTC(new Date().getUTCFullYear() + 1, new Date().getUTCMonth(), 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=YEARLY", todoistPhrase: "every year" },
+      { cadence: "annual_month_list", start: nextMatrixDate(date => date.getUTCMonth() === 0 && date.getUTCDate() === 14),
+        rule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4", todoistPhrase: "every 14 Jan, 14 Apr" },
       { cadence: "multi_weekday", start: nextMatrixDate(date => [1, 5].includes(date.getUTCDay())), rule: "RRULE:FREQ=WEEKLY;BYDAY=MO,FR", todoistPhrase: "every mon, fri" },
       { cadence: "alternate_weekday", start: nextMatrixDate(date => date.getUTCDay() === 5), rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", todoistPhrase: "every other Friday" },
       { cadence: "multi_month_day", start: nextMatrixDate(date => [2, 15, 27].includes(date.getUTCDate())), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27", todoistPhrase: "every 2, 15, 27" },
