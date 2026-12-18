@@ -1353,7 +1353,9 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
   const master = { id: "todoist-native-duplicate-master", status: "confirmed", summary: task.content,
     description: "", start: structuredClone(current.start), end: structuredClone(current.end),
     recurrence: ["RRULE:FREQ=DAILY"], etag: "duplicate-master-etag",
-    extendedProperties: { shared: { taskId: task.id, todoistRecurrence: "every day" } } };
+    extendedProperties: { shared: { taskId: task.id, syncSchemaVersion: "2", syncTaskId: task.id,
+      syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId, syncEventId: "todoist-native-duplicate-master",
+      syncMasterEventId: "todoist-native-duplicate-master", syncSeriesId: task.id, todoistRecurrence: "every day" } } };
   const state = new FakeState();
   const projectId = profiles[PROFILE].todoistProjectId;
   const clients = fakeClients(state, [current, next], new Map([[task.id, structuredClone(task)]]), undefined, [master]);

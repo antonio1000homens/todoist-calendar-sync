@@ -2737,9 +2737,12 @@ export class Synchronizer {
             && !exactTask.is_completed && !exactTask.completed_at && exactTask.due?.is_recurring
             && master.id === first.masterEventId && master.status === "confirmed" && master.etag
             && master.recurrence?.length && !master.recurringEventId
-            && linkedIds.length === 1 && linkedIds[0] === taskId
+            && linkedIds.length > 0 && linkedIds.every(id => id === taskId)
+            && (!shared.syncSchemaVersion || shared.syncSchemaVersion === "2")
             && (!shared.syncProfile || shared.syncProfile === profile)
             && (!shared.syncCalendarId || shared.syncCalendarId === profiles[profile].calendarId)
+            && (!shared.syncSeriesId || shared.syncSeriesId === first.seriesId)
+            && (!shared.syncEventId || shared.syncEventId === master.id)
             && (!shared.syncMasterEventId || shared.syncMasterEventId === master.id)
             && calendarRecurrenceMatchesTodoist(master, exactTask)
             && !await this.state.syncBlocked(profile, { taskId, eventId: master.id })
