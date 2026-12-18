@@ -241,7 +241,8 @@ test("ordinary one-off creation retries a failed mapping comment against the sam
   fixture.todoist.upsertProjectComment = async (...args) => {
     if (failNextCommentWrite) {
       failNextCommentWrite = false;
-      throw new Error("simulated mapping comment write failure");
+      await upsertProjectComment(...args);
+      throw new Error("simulated lost response after mapping comment commit");
     }
     return upsertProjectComment(...args);
   };
@@ -251,7 +252,7 @@ test("ordinary one-off creation retries a failed mapping comment against the sam
 
   await assert.rejects(fixture.sync.process(delivery), { name: "SafeProviderReplayError" });
   assert.equal(calendarCreates, 1);
-  assert.equal(fixture.comments.length, 0);
+  assert.equal(fixture.comments.length, 1, "the mapping comment committed before its response was lost");
   await fixture.sync.process(delivery);
 
   assert.equal(calendarCreates, 1, "retry reuses the deterministic Calendar event");
