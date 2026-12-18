@@ -1274,6 +1274,158 @@ async function runTodoistCompletionLocalOnly(profile, { timeoutMs, runTag }) {
   return { profile, token, cleanup: true, status: "passed", scope: "todoist_completion_local_only" };
 }
 
+async function exerciseMovedOccurrenceCadenceRecovery({ profile, config, calendar, todoist, timeoutMs, fixture }) {
+  const anchor = new Date(Date.now() + 3 * 86_400_000);
+  anchor.setUTCHours(0, 0, 0, 0);
+  const anchorDate = anchor.toISOString().slice(0, 10);
+  fixture.due = anchorDate;
+  const created = await todoist.upsertTask({ content: fixture.title, description: fixture.description,
+    project_id: config.todoistProjectId,
+    due: { date: anchorDate, string: "every 4 weeks", is_recurring: true } });
+  fixture.taskId = created.id;
+  if (!fixture.taskId || !created.due?.is_recurring || created.due?.date !== anchorDate) {
+    throw new Error("Todoist did not create the anchored four-week cadence fixture");
+  }
+  const master = await poll(`${profile} four-week Calendar master for moved-occurrence acceptance`, timeoutMs,
+    () => calendar.findByTodoistTaskId(fixture.taskId),
+    event => Boolean(event?.id && event.recurrence?.some(rule => /(?:^|;)FREQ=WEEKLY(?:;|$)/.test(rule)
+      && /(?:^|;)INTERVAL=4(?:;|$)/.test(rule))));
+  fixture.eventId = master.id;
+  const due = created.due.date;
+  const startMs = Date.parse(due + "T00:00:00Z");
+  const windowStart = new Date(startMs - 86_400_000).toISOString();
+  const windowEnd = new Date(startMs + 70 * 86_400_000).toISOString();
+  const [liveMaster, mappingSnapshot, inventory] = await Promise.all([
+    calendar.getEvent(fixture.eventId),
+    readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+    calendar.listInstancesInWindow(fixture.eventId, windowStart, windowEnd),
+  ]);
+  if (mappingSnapshot.error) throw mappingSnapshot.error;
+  const mapping = mappingSnapshot.mapping;
+  if (!mapping?.syncBaseline || mapping.taskId !== fixture.taskId || mapping.masterEventId !== fixture.eventId) {
+    throw new Error("Four-week recurrence did not persist its exact provider mapping and baseline");
+  }
+  const currentMatches = inventory.filter(event => event.recurringEventId === fixture.eventId
+    && event.status === "confirmed"
+    && (event.originalStartTime?.date || event.start?.date) === due);
+  if (currentMatches.length !== 1) throw new Error("Four-week fixture has no unique current Calendar occurrence");
+  const current = await calendar.getEvent(currentMatches[0].id);
+  if (!current.originalStartTime?.date || !current.end?.date) {
+    throw new Error("Four-week cadence fixture requires an all-day occurrence with immutable identity");
+  }
+  const next = inventory.filter(event => event.recurringEventId === fixture.eventId
+    && event.status === "confirmed" && event.id !== current.id
+    && event.originalStartTime?.date > current.originalStartTime.date
+    && event.originalStartTime.date === event.start?.date)
+    .sort((left, right) => left.originalStartTime.date.localeCompare(right.originalStartTime.date))[0];
+  if (!next?.start?.date) throw new Error("Four-week fixture has no exact ordinary successor");
+  const movedDate = new Date(startMs + 86_400_000).toISOString().slice(0, 10);
+  const movedEnd = new Date(Date.parse(current.end.date + "T00:00:00Z") + 86_400_000).toISOString().slice(0, 10);
+  await calendar.upsertEvent({ ...current, start: { date: movedDate }, end: { date: movedEnd } }, current.id);
+  let movedTask;
+  try {
+    movedTask = await poll(`${profile} moved current four-week occurrence updates Todoist`, timeoutMs,
+      async () => ({ task: await todoist.getTask(fixture.taskId), event: await calendar.getEvent(current.id) }),
+      ({ task, event }) => task.id === fixture.taskId && task.due?.is_recurring
+        && task.due?.date === movedDate && event.originalStartTime?.date === current.originalStartTime.date
+        && event.start?.date === movedDate);
+  } catch (error) {
+    if (!(error instanceof AcceptanceTimeoutError)) throw error;
+    await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-moved-occurrence-calendar-edit");
+    movedTask = await poll(`${profile} ordinary reconciliation applies moved four-week occurrence`, timeoutMs,
+      async () => ({ task: await todoist.getTask(fixture.taskId), event: await calendar.getEvent(current.id) }),
+      ({ task, event }) => task.id === fixture.taskId && task.due?.is_recurring
+        && task.due?.date === movedDate && event.start?.date === movedDate);
+  }
+  const movedMaster = await calendar.getEvent(fixture.eventId);
+  if (JSON.stringify(movedMaster.recurrence) !== JSON.stringify(liveMaster.recurrence)
+    || movedMaster.start?.date !== liveMaster.start?.date) {
+    throw new Error("Moving a Calendar occurrence changed the four-week master cadence");
+  }
+  const movedInstances = await calendar.listInstancesInWindow(fixture.eventId, windowStart, windowEnd);
+  const movedMappingSnapshot = await readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId);
+  if (movedMappingSnapshot.error) throw movedMappingSnapshot.error;
+  const movedMapping = movedMappingSnapshot.mapping;
+  const movedMappingEntries = movedMappingSnapshot.entries.filter(entry => entry.payload.profile === profile
+    && entry.payload.projectId === config.todoistProjectId && entry.payload.taskId === fixture.taskId
+    && entry.payload.masterEventId === fixture.eventId);
+  if (movedMapping?.taskId !== fixture.taskId || movedMapping.masterEventId !== fixture.eventId
+    || !movedMapping.syncBaseline || movedMappingEntries.length !== 1) {
+    throw new Error("Moved four-week occurrence did not retain exactly one verified provider mapping and baseline");
+  }
+  const movedComment = movedMappingSnapshot.comment?.content;
+  const shared = structuredClone(movedMaster.extendedProperties?.shared || {});
+  const schedule = calendarSchedule(movedMaster, movedInstances);
+  const completionDue = movedTask.task.due.date;
+  const completion = await todoist.completeTask(fixture.taskId, completionDue);
+  if (!["completed", "already_completed"].includes(completion)) {
+    throw new Error("Todoist did not accept the moved four-week occurrence completion");
+  }
+  const advanced = await poll(`${profile} moved four-week completion remains Todoist-local`, timeoutMs,
+    () => todoist.getTask(fixture.taskId),
+    task => task.id === fixture.taskId && task.due?.is_recurring
+      && task.due?.string === movedTask.task.due.string && task.due?.date !== completionDue);
+  const [masterAfterCompletion, instancesAfterCompletion, mappingAfterCompletion] = await Promise.all([
+    calendar.getEvent(fixture.eventId), calendar.listInstancesInWindow(fixture.eventId, windowStart, windowEnd),
+    readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+  ]);
+  if (mappingAfterCompletion.error) throw mappingAfterCompletion.error;
+  if (calendarSchedule(masterAfterCompletion, instancesAfterCompletion) !== schedule
+    || JSON.stringify(masterAfterCompletion.extendedProperties?.shared || {}) !== JSON.stringify(shared)
+    || JSON.stringify(mappingAfterCompletion.mapping) !== JSON.stringify(movedMapping)
+    || mappingAfterCompletion.comment?.content !== movedComment) {
+    throw new Error("Native completion changed Calendar schedule or correlation after a moved occurrence");
+  }
+  const cadenceDrifted = advanced.due.date !== next.start.date;
+  if (cadenceDrifted) {
+    const repair = await reconcileAfterProviderEdit(profile, timeoutMs,
+      "production-e2e-moved-occurrence-cadence-recovery");
+    const counts = repair.result || {};
+    if (repair.unresolved !== 0 || Number(counts.recurrence_repaired) !== 1
+      || !Number.isFinite(Number(counts.provider_mutations)) || Number(counts.provider_mutations) < 1) {
+      throw new Error("Ordinary reconciliation did not repair the exact moved-occurrence cadence drift");
+    }
+  }
+  const repairedTask = await poll(`${profile} moved cadence matches the exact next Calendar occurrence`, timeoutMs,
+    () => todoist.getTask(fixture.taskId),
+    task => task.id === fixture.taskId && task.due?.is_recurring && task.due?.date === next.start.date);
+  const [masterAfterRepair, instancesAfterRepair, mappingAfterRepair] = await Promise.all([
+    calendar.getEvent(fixture.eventId), calendar.listInstancesInWindow(fixture.eventId, windowStart, windowEnd),
+    readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+  ]);
+  if (mappingAfterRepair.error) throw mappingAfterRepair.error;
+  if (calendarSchedule(masterAfterRepair, instancesAfterRepair) !== schedule
+    || JSON.stringify(masterAfterRepair.extendedProperties?.shared || {}) !== JSON.stringify(shared)
+    || JSON.stringify(mappingAfterRepair.mapping) !== JSON.stringify(movedMapping)
+    || mappingAfterRepair.comment?.content !== movedComment) {
+    throw new Error("Moved-occurrence cadence recovery changed Calendar schedule or correlation");
+  }
+  const second = await reconcileAfterProviderEdit(profile, timeoutMs,
+    "production-e2e-moved-occurrence-cadence-convergence");
+  const secondCounts = second.result || {};
+  if (second.unresolved !== 0 || Number(secondCounts.provider_mutations) !== 0
+    || Number(secondCounts.conflict) !== 0 || Number(secondCounts.blocked) !== 0) {
+    throw new Error("Moved-occurrence cadence recovery did not converge to a clean second pass");
+  }
+  const [taskInventory, linkedEvents] = await Promise.all([
+    todoist.listTasks(config.todoistProjectId),
+    calendar.listLinkedEventsByTodoistTaskId(fixture.taskId),
+  ]);
+  const fixtureTasks = taskInventory.filter(task => task.project_id === config.todoistProjectId
+    && task.content === fixture.title && !task.is_deleted);
+  if (fixtureTasks.length !== 1 || fixtureTasks[0].id !== fixture.taskId
+    || linkedEvents.length !== 1 || linkedEvents[0].id !== fixture.eventId) {
+    throw new Error("Moved-occurrence cadence acceptance created a duplicate task or Calendar series");
+  }
+  log("moved_occurrence_cadence_recovery_verified", {
+    profile, taskIdPreserved: repairedTask.id === fixture.taskId,
+    originalStartPreserved: current.originalStartTime.date,
+    nativeDueAfterCompletion: advanced.due.date, expectedSuccessorDue: next.start.date,
+    cadenceDrifted, repairedByOrdinaryReconciliation: cadenceDrifted,
+    calendarAndCorrelationUnchanged: true, secondPassProviderMutations: 0,
+  });
+}
+
 async function fixtureStillPresent(calendar, todoist, projectId, eventId, taskId) {
   let event;
   let task;
@@ -2352,6 +2504,18 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       calendarUnchanged: true,
     });
 
+    const movedCadenceFixture = {
+      cadence: "moved_occurrence_cadence_recovery",
+      title: `[E2E ${token}] Four-week moved occurrence cadence`,
+      description: `Disposable moved-occurrence cadence fixture ${token}.`,
+      taskId: undefined,
+      eventId: undefined,
+    };
+    recurrenceMatrixFixtures.push(movedCadenceFixture);
+    await exerciseMovedOccurrenceCadenceRecovery({
+      profile, config, calendar, todoist, timeoutMs, fixture: movedCadenceFixture,
+    });
+
     await safeDeleteCalendar(calendar, recurringEventId);
     await poll(
       `${profile} deleting a Calendar recurring master deletes its exact Todoist task and mapping`, timeoutMs,
@@ -3096,6 +3260,16 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       try { await safeDeleteCalendar(calendar, recurringEventId); } catch (cleanupError) { log("fallback_recurring_calendar_cleanup_failed", { profile, error: safeFailure(cleanupError) }); }
       try { await safeDeleteTodoist(todoist, recurringTaskId); } catch (cleanupError) { log("fallback_recurring_todoist_cleanup_failed", { profile, error: safeFailure(cleanupError) }); }
       for (const fixture of recurrenceMatrixFixtures) {
+        if (!fixture.eventId && fixture.taskId) {
+          try {
+            fixture.eventId = (await calendar.findByTodoistTaskId(fixture.taskId))?.id
+              || await findRecurringFixtureMasterForCleanup({ calendar, due: fixture.due,
+                title: fixture.title, description: fixture.description });
+          } catch (cleanupError) {
+            log("fallback_matrix_calendar_lookup_failed", { profile, cadence: fixture.cadence,
+              error: safeFailure(cleanupError) });
+          }
+        }
         try { await safeDeleteCalendar(calendar, fixture.eventId); } catch (cleanupError) { log("fallback_matrix_calendar_cleanup_failed", { profile, cadence: fixture.cadence, error: safeFailure(cleanupError) }); }
         try {
           if (!fixture.taskId) {

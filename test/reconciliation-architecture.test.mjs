@@ -318,6 +318,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "completion acceptance must require clean ordinary reconciliation passes with zero provider mutations");
   assert.match(productionE2e, /assertNoDuplicateFixture = async label[\s\S]*?todoist\.listTasks\(config\.todoistProjectId\)[\s\S]*?calendar\.listLinkedEventsByTodoistTaskId\(fixture\.taskId\)[\s\S]*?matchingTasks\.length !== 1[\s\S]*?linkedEvents\.length !== 1/,
     "completion acceptance must use fresh exact project and Calendar inventories to reject duplicate fixtures");
+  assert.match(productionE2e, /async function exerciseMovedOccurrenceCadenceRecovery[\s\S]*?due: \{ date: anchorDate, string: "every 4 weeks"[\s\S]*?completeTask\(fixture\.taskId, completionDue\)[\s\S]*?reconcileAfterProviderEdit\(profile, timeoutMs,[\s\S]*?recurrence_repaired[\s\S]*?secondPassProviderMutations: 0/,
+    "live acceptance must move a current four-week occurrence, complete it locally, and verify exact ordinary-reconciliation repair and convergence");
+  assert.match(productionE2e, /const movedCadenceFixture = \{[\s\S]*?cadence: "moved_occurrence_cadence_recovery"[\s\S]*?recurrenceMatrixFixtures\.push\(movedCadenceFixture\)[\s\S]*?exerciseMovedOccurrenceCadenceRecovery\(/,
+    "moved-occurrence cadence acceptance must be included in the normal fixture-cleanup inventory");
   assert.match(productionE2e, /async function logMappedRecurringEditFailureReadback[\s\S]*?taskDueMatchesMaster:[\s\S]*?masterRecurrencePreserved:[\s\S]*?reconciliationStatus/,
     "mapped recurring guard failures must capture exact-pair due, recurrence, and reconciliation diagnostics");
   assert.match(productionE2e, /const reconcileAndCaptureFailure = async passRequester[\s\S]*?await reconcileAndCaptureFailure\(requester\)[\s\S]*?await reconcileAndCaptureFailure\(`\$\{requester\}-second-pass`\)/,
