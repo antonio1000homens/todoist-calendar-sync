@@ -29,6 +29,7 @@ import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
 import { finiteSeriesHasNoFutureLiveInstances, hasFiniteCalendarRecurrence } from "./terminal-series-retirement.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFingerprint } from "./cancelled-mapping-recovery-policy.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
+import { classifyCalendarRule, classifyTodoistRule, recurrenceCadenceMatchesAtDate } from "./recurrence-semantics.js";
 import { admitNewTodoistPhaseBNative, verifyInitialPhaseBCalendarWrite } from "./todoist-phase-b-native-admission.js";
 import { isSafeProviderReplay, SafeCalendarDeletionReplayError, SafeProviderReplayError } from "./safe-provider-replay.js";
 import { shouldRetryOrQuarantineProviderRead } from "./sqs-failure-policy.js";
@@ -3128,6 +3129,69 @@ export class Synchronizer {
         await this.state.audit(profile, "calendar_recurrence_recovery_stale_master", { masterEventId });
         recordOutcome("stale", "master_missing");
         continue;
+      }
+      if (master.status === "confirmed" && !master.recurrence?.length) {
+        // A recurrence can be lost from a Todoist-owned master while the exact
+        // task/master mapping remains intact. Repair only the narrowly
+        // verifiable all-day case: the persisted mapping, Calendar ownership
+        // metadata, title/description, original DTSTART and current Todoist
+        // occurrence must all agree with one unbounded native rule.
+        const claims = recurrenceMappings.filter(mapping => mapping.masterEventId === masterEventId);
+        const claim = claims.length === 1 ? claims[0] : undefined;
+        const shared = master.extendedProperties?.shared || {};
+        if (claim && master.id === claim.eventId && !master.recurringEventId && master.etag
+          && claim.profile === profile && claim.taskId === claim.seriesId
+          && claim.projectId === profiles[profile].todoistProjectId
+          && claim.calendarId === profiles[profile].calendarId
+          && shared.syncSchemaVersion === "2" && shared.syncProfile === profile
+          && shared.syncCalendarId === profiles[profile].calendarId
+          && shared.taskId === claim.taskId && shared.syncTaskId === claim.taskId
+          && shared.syncEventId === master.id && shared.syncMasterEventId === master.id
+          && shared.syncSeriesId === claim.taskId
+          && master.start?.date && !master.start.dateTime) {
+          const task = await todoist.getTask(claim.taskId).catch(error => {
+            if ([404, 410].includes(Number((error as { status?: number }).status))) return undefined;
+            throw error;
+          });
+          const due = task?.due?.date;
+          const expectedRule = task?.due?.is_recurring ? todoistRecurrenceToRrule(task) : undefined;
+          const todoistSemantic = task?.due?.is_recurring && due && expectedRule
+            ? classifyTodoistRule(todoistRecurrenceKey(task) || "", { start: due }).semantic : undefined;
+          const calendarSemantic = expectedRule
+            ? classifyCalendarRule(expectedRule, { start: master.start.date }).semantic : undefined;
+          const phaseVerified = Boolean(due && todoistSemantic && calendarSemantic
+            && recurrenceCadenceMatchesAtDate(calendarSemantic, todoistSemantic, due));
+          const stateMatches = Boolean(task && !task.is_deleted && !task.is_completed && !task.completed_at
+            && task.project_id === profiles[profile].todoistProjectId
+            && normalizedText(master.summary) === normalizedText(task.content)
+            && normalizedDescription(master.description) === normalizedDescription(task.description)
+            && phaseVerified);
+          if (stateMatches && expectedRule && await this.state.mutationAllowed(profile)
+            && !await this.state.syncBlocked(profile, { taskId: task!.id, eventId: master.id })) {
+            const live = await calendar.getEvent(master.id);
+            const liveTask = await todoist.getTask(task!.id);
+            if (live.etag === master.etag && live.status === "confirmed" && !live.recurrence?.length
+              && liveTask.updated_at === task!.updated_at && liveTask.due?.string === task!.due?.string
+              && liveTask.due?.date === due && todoistRecurrenceToRrule(liveTask) === expectedRule) {
+              const repaired = await calendar.upsertEventIfUnchanged({
+                ...live,
+                recurrence: [expectedRule],
+                extendedProperties: {
+                  ...live.extendedProperties,
+                  shared: { ...shared, todoistRecurrence: todoistRecurrenceKey(liveTask) || "" },
+                },
+              }, live.id, live.etag!);
+              if (repaired.id === master.id && calendarRuleMatches(repaired, expectedRule)) {
+                await this.state.recordMutation(profile);
+                await this.state.audit(profile, "todoist_recurrence_missing_calendar_rule_repaired", {
+                  taskId: task!.id, masterEventId: master.id,
+                });
+                recordOutcome("repaired");
+                continue;
+              }
+            }
+          }
+        }
       }
       if (master.status === "cancelled" || !master.recurrence?.length) {
         await this.state.audit(profile, "calendar_recurrence_recovery_stale_master", { masterEventId });
