@@ -6290,10 +6290,10 @@ export class Synchronizer {
       }
       if (master.status === "cancelled" || !master.recurrence?.length || master.recurringEventId
         || !task.due?.is_recurring) {
-        return this.state.audit(delivery.profile, "calendar_owned_todoist_recurrence_requires_review", {
-          taskId: task.id, masterEventId: mapping.masterEventId,
-          taskUpdatedAt: task.updated_at, calendarEtag: master.etag,
-          reason: "missing_or_changed_recurring_rule",
+        return this.state.audit(delivery.profile, "calendar_recurrence_todoist_rule_unsupported", {
+          taskId: task.id, masterEventId: mapping.masterEventId, taskUpdatedAt: task.updated_at,
+          calendarEtag: master.etag, reason: "calendar_master_rule_missing_or_changed",
+          outcome: "source_left_unchanged", nonBlocking: true, todoistProjectionCreated: false,
         });
       }
       const previousDue = payload.event_data_extra?.old_item?.due;

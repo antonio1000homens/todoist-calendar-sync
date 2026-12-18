@@ -680,6 +680,18 @@ test("Calendar-owned four-week rule accepts a moved historical occurrence and st
     && entry.detail.reason === "native_rule_changed_or_unsupported"), false);
   assert.equal(clients.calendarUpserts.length, 0);
   assert.equal(clients.todoistUpserts.length, 0);
+
+  clients.events.set(MASTER, { ...master, recurrence: [] });
+  await sync.process({ ...delivery, id: "four-week-master-rule-removed",
+    body: JSON.stringify({ event_name: "item:updated", event_data: changedWithoutOldItem,
+      event_data_extra: { update_intent: "item_updated" } }) });
+  const missingRule = state.audits.find(entry => entry.action === "calendar_recurrence_todoist_rule_unsupported"
+    && entry.detail.reason === "calendar_master_rule_missing_or_changed");
+  assert.equal(missingRule?.detail.nonBlocking, true);
+  assert.equal(state.audits.some(entry => entry.action === "calendar_owned_todoist_recurrence_requires_review"
+    && entry.detail.reason === "missing_or_changed_recurring_rule"), false);
+  assert.equal(clients.calendarUpserts.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
 });
 
 test("ordinary reconciliation normalizes a verified legacy occurrence-linked series mapping", async () => {
