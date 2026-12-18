@@ -326,6 +326,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "Calendar-origin acceptance must verify the exact three-week multi-weekday schedule");
   assert.match(productionE2e, /todoist_three_week_multi_weekday[\s\S]*?every 3 weeks on Monday, Wednesday starting \$\{multiWeekStart\}[\s\S]*?RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE[\s\S]*?todoist_originated_three_week_multi_weekday_verified/,
     "Todoist-origin acceptance must verify a three-week multi-weekday Calendar master and its exact occurrences");
+  assert.match(productionE2e, /monthly_last_friday[\s\S]*?RRULE:FREQ=MONTHLY;BYDAY=-1FR[\s\S]*?lastFridayMatrixDates\(spec\.start\)[\s\S]*?Todoist-origin monthly last-Friday recurrence expected six exact dates/,
+    "both provider-origin paths must verify the exact six-month last-Friday occurrence sequence");
   assert.match(productionE2e, /const taskOnlyDescription = [\s\S]*?await todoist\.deleteComment\(discoveryComment\.id\)[\s\S]*?await todoist\.updateTaskMetadata\(fixture\.taskId/);
   assert.match(productionE2e, /todoist_mapping_comment_only_recovery_verified/);
   assert.match(productionE2e, /JSON\.stringify\(master\.extendedProperties\?\.shared \|\| \{\}\) === JSON\.stringify\(taskOnlyShared\)/,

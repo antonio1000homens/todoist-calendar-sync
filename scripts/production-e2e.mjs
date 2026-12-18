@@ -2669,12 +2669,27 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       }
       throw new Error("Unable to find a future recurrence matrix anchor");
     };
+    const lastFridayOfMonth = (year, monthIndex) => {
+      const date = new Date(Date.UTC(year, monthIndex + 1, 0));
+      date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() - 5 + 7) % 7));
+      return date.toISOString().slice(0, 10);
+    };
+    const lastFridayMatrixDates = anchor => {
+      const [year, month] = anchor.split("-").map(Number);
+      return Array.from({ length: 6 }, (_, offset) => {
+        const monthIndex = month - 1 + offset;
+        return lastFridayOfMonth(year + Math.floor(monthIndex / 12), monthIndex % 12);
+      });
+    };
     const annualMonthListStart = nextMatrixDate(date => date.getUTCMonth() === 0 && date.getUTCDate() === 14);
+    const lastFridayStart = nextMatrixDate(date => date.getUTCDay() === 5
+      && date.getUTCDate() + 7 > new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate());
     const annualMonthListYear = Number(annualMonthListStart.slice(0, 4));
     const recurrenceMatrix = [
       { cadence: "daily", start: nextMatrixDate(() => true), rule: "RRULE:FREQ=DAILY", todoistPhrase: "every day" },
       { cadence: "weekly", start: new Date(recurringStart.getTime() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), rule: "RRULE:FREQ=WEEKLY", todoistPhrase: "every week" },
       { cadence: "monthly", start: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=15", todoistPhrase: "every month" },
+      { cadence: "monthly_last_friday", start: lastFridayStart, rule: "RRULE:FREQ=MONTHLY;BYDAY=-1FR", todoistPhrase: "every last Friday" },
       { cadence: "yearly", start: new Date(Date.UTC(new Date().getUTCFullYear() + 1, new Date().getUTCMonth(), 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=YEARLY", todoistPhrase: "every year" },
       { cadence: "annual_month_list", start: annualMonthListStart,
         rule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4", todoistPhrase: "every 14 Jan, 14 Apr" },
@@ -2757,6 +2772,21 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         if (actualDates.length !== expectedDates.length
           || expectedDates.some((date, index) => actualDates[index] !== date)) {
           throw new Error(`Finite annual month-list expected ${expectedDates.length} exact Calendar instances; observed ${actualDates.length}`);
+        }
+      }
+      if (spec.cadence === "monthly_last_friday") {
+        const expectedDates = lastFridayMatrixDates(spec.start);
+        const anchorMs = Date.parse(`${spec.start}T00:00:00.000Z`);
+        const instances = await calendar.listInstancesInWindow(
+          fixture.eventId, new Date(anchorMs - 86_400_000).toISOString(),
+          new Date(Date.parse(`${expectedDates.at(-1)}T00:00:00.000Z`) + 86_400_000).toISOString(),
+        );
+        const actualDates = instances.filter(item => item.recurringEventId === fixture.eventId
+          && item.status !== "cancelled" && item.originalStartTime?.date)
+          .map(item => item.originalStartTime.date).sort();
+        if (actualDates.length !== expectedDates.length
+          || expectedDates.some((date, index) => actualDates[index] !== date)) {
+          throw new Error(`Calendar monthly last-Friday recurrence expected six exact dates; observed ${actualDates.length}`);
         }
       }
       if (["finite_weekly", "finite_annual_month_list"].includes(spec.cadence)) {
@@ -2938,7 +2968,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         content: fixture.title,
         description: "Disposable recurrence matrix fixture for production acceptance. Safe to delete.",
         project_id: config.todoistProjectId,
-        due: { string: spec.todoistPhrase, is_recurring: true },
+        due: { ...(spec.cadence === "monthly_last_friday" ? { date: spec.start } : {}),
+          string: spec.todoistPhrase, is_recurring: true },
       });
       fixture.taskId = task.id;
       if (!fixture.taskId || !task.due?.is_recurring) throw new Error(`Todoist ${spec.cadence} fixture is not a native recurring task`);
@@ -3001,6 +3032,21 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         if (actualDates.length !== expectedDates.length
           || expectedDates.some((date, index) => actualDates[index] !== date)) {
           throw new Error(`Three-week multi-weekday recurrence expected six exact dates; observed ${actualDates.length}`);
+        }
+      }
+      if (spec.cadence === "monthly_last_friday") {
+        const expectedDates = lastFridayMatrixDates(spec.start);
+        const anchorMs = Date.parse(`${spec.start}T00:00:00.000Z`);
+        const instances = await calendar.listInstancesInWindow(
+          fixture.eventId, new Date(anchorMs - 86_400_000).toISOString(),
+          new Date(Date.parse(`${expectedDates.at(-1)}T00:00:00.000Z`) + 86_400_000).toISOString(),
+        );
+        const actualDates = instances.filter(item => item.recurringEventId === fixture.eventId
+          && item.status !== "cancelled" && item.originalStartTime?.date)
+          .map(item => item.originalStartTime.date).sort();
+        if (actualDates.length !== expectedDates.length
+          || expectedDates.some((date, index) => actualDates[index] !== date)) {
+          throw new Error(`Todoist-origin monthly last-Friday recurrence expected six exact dates; observed ${actualDates.length}`);
         }
       }
       if (spec.cadence === "weekly") {
