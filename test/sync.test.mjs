@@ -196,6 +196,29 @@ function candidateSyncFixture(task, event, initialComments = []) {
   return { sync: new Synchronizer(state, undefined, async () => ({ calendar, todoist })), audits, comments, events, effects, calendar };
 }
 
+test("an unsupported new Todoist recurrence does not create a one-off Calendar projection", async () => {
+  const task = { id: "unsupported-relative-task", project_id: profiles.home.todoistProjectId,
+    content: "Water plants", description: "", updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-11", string: "every! 3 days", is_recurring: true } };
+  const unrelated = { id: "unrelated-event", status: "confirmed", summary: "Other item",
+    start: { date: "2099-01-11" }, end: { date: "2099-01-12" } };
+  const fixture = candidateSyncFixture(task, unrelated);
+  let calendarCreates = 0;
+  fixture.calendar.upsertEvent = async () => {
+    calendarCreates += 1;
+    return { id: "incorrect-one-off", status: "confirmed" };
+  };
+
+  await fixture.sync.process({ id: "unsupported-relative-create", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-01T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:added", event_data: task }) });
+
+  assert.equal(calendarCreates, 0);
+  assert.equal(fixture.comments.length, 0);
+  assert.ok(fixture.audits.some(entry => entry.action === "todoist_recurrence_unsupported_rule"
+    && entry.detail.outcome === "source_left_unchanged" && entry.detail.nonBlocking === true));
+});
+
 test("Todoist incremental sync recovers an untagged exact Calendar counterpart", async () => {
   const task = { id: "unmapped-task", project_id: profiles.home.todoistProjectId, content: "Existing appointment",
     description: "details", due: { date: "2099-01-11" }, updated_at: "2098-12-01T12:00:00Z" };
@@ -876,7 +899,7 @@ test("preserves the original RRULE anchor when Todoist advances to its next occu
   assert.equal(hasCanonicalState(master, advanced), true);
 });
 
-test("uses rolling fallback for Todoist recurrence expressions without a lossless RRULE mapping", () => {
+test("does not translate Todoist recurrence expressions without a lossless RRULE mapping", () => {
   const completionRelative = { id: "task-relative", content: "Water plants", due: { date: "2026-09-01", string: "every! 3 days", is_recurring: true } };
   const ordinal = { id: "task-ordinal", content: "Report", due: { date: "2026-09-01", string: "every 1st monday", is_recurring: true } };
   assert.equal(todoistRecurrenceToRrule(completionRelative), undefined);
