@@ -322,6 +322,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "live acceptance must move a current four-week occurrence, complete it locally, and verify exact ordinary-reconciliation repair and convergence");
   assert.match(productionE2e, /const movedCadenceFixture = \{[\s\S]*?cadence: "moved_occurrence_cadence_recovery"[\s\S]*?recurrenceMatrixFixtures\.push\(movedCadenceFixture\)[\s\S]*?exerciseMovedOccurrenceCadenceRecovery\(/,
     "moved-occurrence cadence acceptance must be included in the normal fixture-cleanup inventory");
+  assert.match(productionE2e, /cadence: "three_week_multi_weekday"[\s\S]*?INTERVAL=3;BYDAY=MO,WE[\s\S]*?expectedDates = \[0, 2, 21, 23, 42, 44\]/,
+    "Calendar-origin acceptance must verify the exact three-week multi-weekday schedule");
+  assert.match(productionE2e, /todoist_three_week_multi_weekday[\s\S]*?every 3 weeks on Monday, Wednesday starting \$\{multiWeekStart\}[\s\S]*?RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE[\s\S]*?todoist_originated_three_week_multi_weekday_verified/,
+    "Todoist-origin acceptance must verify a three-week multi-weekday Calendar master and its exact occurrences");
   assert.match(productionE2e, /const taskOnlyDescription = [\s\S]*?await todoist\.deleteComment\(discoveryComment\.id\)[\s\S]*?await todoist\.updateTaskMetadata\(fixture\.taskId/);
   assert.match(productionE2e, /todoist_mapping_comment_only_recovery_verified/);
   assert.match(productionE2e, /JSON\.stringify\(master\.extendedProperties\?\.shared \|\| \{\}\) === JSON\.stringify\(taskOnlyShared\)/,

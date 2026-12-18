@@ -46,6 +46,7 @@ test("Phase B new rule families stay on rolling without original anchor and prov
   const examples = [
     [task("2027-01-15", "every 2, 15, 27"), "RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27"],
     [task("2027-01-15", "every other Friday"), "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR"],
+    [task("2027-01-04", "every 3 weeks on Monday, Wednesday"), "RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE"],
     [task("2027-01-15", "every quarter"), "RRULE:FREQ=MONTHLY;INTERVAL=3"],
     [task("2027-01-15", "quarterly"), "RRULE:FREQ=MONTHLY;INTERVAL=3"],
   ];
@@ -55,6 +56,15 @@ test("Phase B new rule families stay on rolling without original anchor and prov
     assert.equal(result.reason, "anchor_not_verified");
     assert.equal(result.candidateRrule, expected);
   }
+});
+
+test("three-week multi-weekday recurrence passes exact Calendar inventory and completion proof", () => {
+  const phrase = "every 3 weeks on Monday, Wednesday";
+  const dates = ["2027-01-04", "2027-01-06", "2027-01-25"];
+  const proof = readbacks(phrase, dates[0], dates);
+  const decision = verifyTodoistPhaseBReadback(proof.beforeCompletion, knownAnchor(dates[0]), proof);
+  assert.equal(decision.disposition, "native_exact");
+  assert.equal(decision.candidateRrule, "RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE");
 });
 
 test("monthly BYMONTHDAY list passes persisted master, inventory and completion verification", () => {

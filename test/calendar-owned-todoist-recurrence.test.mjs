@@ -186,6 +186,60 @@ test("multi-weekday recurrence preserves its multi-week interval", async () => {
   assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence({ ...openTask, due: { ...openTask.due,
     string: "every 2 weeks on Monday, Friday starting 4 Jan 2027" } }, current, openRecurrence, "Europe/London"), false);
 
+  const threeWeek = { id: "three-week-alternating-weekdays", summary: "Task", start: { date: "2027-01-04" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE;COUNT=6"] };
+  const threeWeekDates = ["2027-01-04", "2027-01-06", "2027-01-25", "2027-01-27", "2027-02-15", "2027-02-17"];
+  const threeWeekSchedule = threeWeekDates.map((date, index) => ({ id: `three-week-${index}`,
+    recurringEventId: threeWeek.id, status: "confirmed", originalStartTime: { date }, start: { date } }));
+  assert.equal(finiteCalendarRuleCandidate(threeWeek), true);
+  const threeWeekRecurrence = await verifiedCalendarOwnedRecurrence(threeWeek, threeWeekSchedule, "Europe/London");
+  assert.equal(threeWeekRecurrence.dueString,
+    "every 3 weeks on Monday, Wednesday starting 4 Jan 2027 and ending 17 Feb 2027");
+  assert.deepEqual(threeWeekRecurrence.weekdays, ["Monday", "Wednesday"]);
+  const threeWeekTask = { id: "three-week-task",
+    ...calendarOwnedRecurringTaskPayload(threeWeekSchedule[0], threeWeekRecurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(threeWeekTask, threeWeekSchedule[0], threeWeekRecurrence, "Europe/London"), true,
+    JSON.stringify(calendarOwnedRecurringTaskReadback(threeWeekTask, threeWeekSchedule[0], threeWeekRecurrence, "Europe/London")));
+  assert.equal(await verifiedCalendarOwnedRecurrence(threeWeek, threeWeekSchedule.slice(1), "Europe/London"), undefined,
+    "an incomplete finite three-week inventory cannot be adopted");
+
+  const threeWeekOpen = { ...threeWeek, id: "three-week-open",
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE"] };
+  assert.equal(nativeCalendarRecurrenceCandidate(threeWeekOpen), true);
+  const threeWeekOpenSchedule = threeWeekSchedule.slice(0, 4)
+    .map(instance => ({ ...instance, recurringEventId: threeWeekOpen.id }));
+  const threeWeekOpenRecurrence = calendarOwnedTodoistRecurrence(threeWeekOpen, threeWeekOpenSchedule, "Europe/London");
+  assert.equal(threeWeekOpenRecurrence.dueString, "every 3 weeks on Monday, Wednesday starting 4 Jan 2027");
+  const threeWeekCurrent = threeWeekOpenSchedule[1];
+  const threeWeekOpenTask = { id: "three-week-open-task", due: { date: threeWeekCurrent.start.date,
+    is_recurring: true, string: threeWeekOpenRecurrence.dueString } };
+  assert.equal(matchesCalendarOwnedRecurringRuleAtOccurrence(
+    threeWeekOpenTask, threeWeekCurrent, threeWeekOpenRecurrence, "Europe/London"), true);
+
+  const timedThreeWeek = { id: "timed-three-week-alternating-weekdays", summary: "Task",
+    start: { dateTime: "2027-03-08T09:00:00+00:00", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE;COUNT=6"] };
+  const timedThreeWeekStarts = ["2027-03-08T09:00:00+00:00", "2027-03-10T09:00:00+00:00",
+    "2027-03-29T08:00:00+00:00", "2027-03-31T08:00:00+00:00",
+    "2027-04-19T08:00:00+00:00", "2027-04-21T08:00:00+00:00"];
+  const timedThreeWeekSchedule = timedThreeWeekStarts.map((dateTime, index) => ({
+    id: `timed-three-week-${index}`, recurringEventId: timedThreeWeek.id, status: "confirmed",
+    originalStartTime: { dateTime, timeZone: "Europe/London" },
+    start: { dateTime, timeZone: "Europe/London" },
+  }));
+  const timedThreeWeekRecurrence = await verifiedCalendarOwnedRecurrence(
+    timedThreeWeek, timedThreeWeekSchedule, "Europe/London",
+  );
+  assert.equal(timedThreeWeekRecurrence.dueString,
+    "every 3 weeks on Monday, Wednesday at 9:00am starting 8 Mar 2027 and ending 21 Apr 2027");
+  const timedThreeWeekTask = { id: "timed-three-week-task",
+    ...calendarOwnedRecurringTaskPayload(timedThreeWeekSchedule[0], timedThreeWeekRecurrence, "Europe/London") };
+  assert.equal(matchesCalendarOwnedRecurringTask(
+    timedThreeWeekTask, timedThreeWeekSchedule[0], timedThreeWeekRecurrence, "Europe/London",
+  ), true, JSON.stringify(calendarOwnedRecurringTaskReadback(
+    timedThreeWeekTask, timedThreeWeekSchedule[0], timedThreeWeekRecurrence, "Europe/London",
+  )));
+
   const timed = { id: "timed-alternating-weekdays", summary: "Task",
     start: { dateTime: "2027-03-08T09:00:00+00:00", timeZone: "Europe/London" },
     recurrence: ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=5"] };

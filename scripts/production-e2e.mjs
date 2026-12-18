@@ -1808,6 +1808,57 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
       log("todoist_originated_recurrence_cleanup_verified", { profile });
     }
 
+    const multiWeekStartDate = new Date(Date.now() + 3 * 86_400_000);
+    multiWeekStartDate.setUTCHours(0, 0, 0, 0);
+    while (multiWeekStartDate.getUTCDay() !== 1) multiWeekStartDate.setUTCDate(multiWeekStartDate.getUTCDate() + 1);
+    const multiWeekFixture = {
+      cadence: "todoist_three_week_multi_weekday",
+      title: `[E2E ${token}] Todoist three-week Monday Wednesday recurrence`,
+      description: `Disposable three-week multi-weekday fixture ${token}.`,
+      taskId: undefined, eventId: undefined,
+    };
+    recurrenceMatrixFixtures.push(multiWeekFixture);
+    const multiWeekStart = multiWeekStartDate.toISOString().slice(0, 10);
+    const multiWeekPhrase = `every 3 weeks on Monday, Wednesday starting ${multiWeekStart}`;
+    const multiWeekTask = await todoist.upsertTask({
+      content: multiWeekFixture.title, description: multiWeekFixture.description,
+      project_id: config.todoistProjectId,
+      due: { date: multiWeekStart, string: multiWeekPhrase, is_recurring: true },
+    });
+    multiWeekFixture.taskId = multiWeekTask.id;
+    const multiWeekRule = "RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE";
+    if (!multiWeekTask.due?.is_recurring
+      || todoistRecurrenceToRrule(multiWeekTask, { start: multiWeekStart, timeZone: calendarTimeZone }) !== multiWeekRule) {
+      throw new Error("Todoist did not preserve the exact three-week multi-weekday recurrence");
+    }
+    const multiWeekMaster = await poll(`${profile} Todoist three-week multi-weekday Calendar master`, timeoutMs,
+      () => calendar.findByTodoistTaskId(multiWeekFixture.taskId),
+      event => Boolean(event?.id && calendarRuleMatches(event, multiWeekRule)));
+    multiWeekFixture.eventId = multiWeekMaster.id;
+    const [multiWeekReadback, multiWeekMapping, multiWeekInstances] = await Promise.all([
+      calendar.getEvent(multiWeekFixture.eventId),
+      providerMapping(todoist, config.todoistProjectId, multiWeekFixture.eventId, multiWeekFixture.taskId),
+      calendar.listInstancesInWindow(multiWeekFixture.eventId,
+        new Date(multiWeekStartDate.getTime() - 86_400_000).toISOString(),
+        new Date(multiWeekStartDate.getTime() + 60 * 86_400_000).toISOString()),
+    ]);
+    const expectedMultiWeekDates = [0, 2, 21, 23, 42, 44].map(dayOffset =>
+      new Date(multiWeekStartDate.getTime() + dayOffset * 86_400_000).toISOString().slice(0, 10));
+    const actualMultiWeekDates = multiWeekInstances.filter(event => event.recurringEventId === multiWeekFixture.eventId
+      && event.status === "confirmed" && event.originalStartTime?.date)
+      .map(event => event.originalStartTime.date).sort();
+    if (!calendarRuleMatches(multiWeekReadback, multiWeekRule)
+      || multiWeekMapping?.taskId !== multiWeekFixture.taskId
+      || multiWeekMapping.masterEventId !== multiWeekFixture.eventId
+      || multiWeekMapping.seriesId !== multiWeekFixture.taskId
+      || actualMultiWeekDates.length !== expectedMultiWeekDates.length
+      || expectedMultiWeekDates.some((date, index) => actualMultiWeekDates[index] !== date)) {
+      throw new Error("Todoist three-week multi-weekday recurrence failed exact Calendar/readback verification");
+    }
+    log("todoist_originated_three_week_multi_weekday_verified", {
+      profile, taskIdPreserved: true, masterIdPreserved: true, occurrenceCount: actualMultiWeekDates.length,
+    });
+
     const recurringEvent = await calendar.upsertEvent({
       summary: recurringTitle,
       description: "Disposable todoist-calendar-sync production recurrence acceptance item. Safe to delete.",
@@ -2631,6 +2682,8 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         rule: "RRULE:FREQ=YEARLY;BYMONTHDAY=14;BYMONTH=1,4;COUNT=4",
         todoistPhrase: `every 14 Jan, 14 Apr ending 14 Apr ${annualMonthListYear + 1}` },
       { cadence: "multi_weekday", start: nextMatrixDate(date => [1, 5].includes(date.getUTCDay())), rule: "RRULE:FREQ=WEEKLY;BYDAY=MO,FR", todoistPhrase: "every mon, fri" },
+      { cadence: "three_week_multi_weekday", start: nextMatrixDate(date => date.getUTCDay() === 1),
+        rule: "RRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,WE", todoistPhrase: "every 3 weeks on Monday, Wednesday" },
       { cadence: "alternate_weekday", start: nextMatrixDate(date => date.getUTCDay() === 5), rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", todoistPhrase: "every other Friday" },
       { cadence: "multi_month_day", start: nextMatrixDate(date => [2, 15, 27].includes(date.getUTCDate())), rule: "RRULE:FREQ=MONTHLY;BYMONTHDAY=2,15,27", todoistPhrase: "every 2, 15, 27" },
       { cadence: "monthly_interval", start: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 15)).toISOString().slice(0, 10), rule: "RRULE:FREQ=MONTHLY;INTERVAL=2" },
@@ -2932,6 +2985,22 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         if (actualDates.length !== expectedDates.length
           || expectedDates.some((date, index) => actualDates[index] !== date)) {
           throw new Error(`Todoist-origin finite annual month-list expected ${expectedDates.length} exact Calendar instances; observed ${actualDates.length}`);
+        }
+      }
+      if (spec.cadence === "three_week_multi_weekday") {
+        const anchorMs = Date.parse(`${spec.start}T00:00:00.000Z`);
+        const expectedDates = [0, 2, 21, 23, 42, 44].map(dayOffset =>
+          new Date(anchorMs + dayOffset * 86_400_000).toISOString().slice(0, 10));
+        const instances = await calendar.listInstancesInWindow(
+          fixture.eventId, new Date(anchorMs - 86_400_000).toISOString(),
+          new Date(anchorMs + 60 * 86_400_000).toISOString(),
+        );
+        const actualDates = instances.filter(item => item.recurringEventId === fixture.eventId
+          && item.status !== "cancelled" && item.originalStartTime?.date)
+          .map(item => item.originalStartTime.date).sort();
+        if (actualDates.length !== expectedDates.length
+          || expectedDates.some((date, index) => actualDates[index] !== date)) {
+          throw new Error(`Three-week multi-weekday recurrence expected six exact dates; observed ${actualDates.length}`);
         }
       }
       if (spec.cadence === "weekly") {

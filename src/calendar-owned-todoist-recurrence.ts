@@ -371,7 +371,7 @@ export function nativeCalendarRecurrenceCandidate(master: CalendarEvent, verifie
   if (semantic.frequency === "DAILY") return semantic.interval <= 999;
   if (semantic.frequency === "WEEKLY") return !semantic.byMonthDay && !semantic.byMonth
     && (semantic.interval === 1 || !semantic.byDay || semantic.byDay.length === 1
-      || semantic.interval === 2 && semantic.byDay.length > 1)
+      || semantic.interval > 1 && semantic.byDay.length > 1)
     && !semantic.byDay?.some((day) => day.length > 2);
   if (semantic.frequency === "MONTHLY") return !semantic.byMonth && (
     semantic.byDay?.length === 1 && /^(?:-1|[1-5])(?:MO|TU|WE|TH|FR)$/.test(semantic.byDay[0])
