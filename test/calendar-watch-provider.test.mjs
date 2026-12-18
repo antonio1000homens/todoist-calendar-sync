@@ -43,6 +43,62 @@ test("bounded Calendar instance inventory follows every page and validates maste
   }
 });
 
+test("full-series Calendar instance inventory follows pages and rejects incomplete evidence", async () => {
+  const originalFetch = globalThis.fetch;
+  const first = { id: "series_20270101", recurringEventId: "series", status: "confirmed" };
+  const second = { id: "series_20270102", recurringEventId: "series", status: "confirmed" };
+  const calls = instancePageFetch([
+    { items: [first], nextPageToken: "next-page" },
+    { items: [second] },
+  ]);
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    assert.deepEqual(await calendar.listInstances("series", "2027-01-01T00:00:00.000Z"), [first, second]);
+    const pageRequests = calls.filter(({ url }) => url.includes("/instances?"));
+    assert.equal(pageRequests.length, 2);
+    assert.equal(new URL(pageRequests[0].url).searchParams.get("timeMin"), "2027-01-01T00:00:00.000Z");
+    assert.equal(new URL(pageRequests[1].url).searchParams.get("pageToken"), "next-page");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const [name, pages] of [
+  ["malformed items", [{ items: null }]],
+  ["foreign recurring parent", [{ items: [{ id: "instance", recurringEventId: "different" }] }]],
+  ["master returned as instance", [{ items: [{ id: "series", recurringEventId: "series" }] }]],
+  ["changing duplicate", [
+    { items: [{ id: "instance", recurringEventId: "series", status: "confirmed" }], nextPageToken: "next" },
+    { items: [{ id: "instance", recurringEventId: "series", status: "cancelled" }] },
+  ]],
+  ["repeated pagination token", [{ items: [], nextPageToken: "next" }, { items: [], nextPageToken: "next" }]],
+]) {
+  test(`full-series Calendar instance inventory rejects ${name}`, async () => {
+    const originalFetch = globalThis.fetch;
+    instancePageFetch(pages);
+    try {
+      const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+      await assert.rejects(calendar.listInstances("series"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("full-series Calendar instance inventory rejects invalid bounds before provider access", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error("invalid inventory must not call Google Calendar"); };
+  try {
+    const calendar = new GoogleCalendar({ client_id: "id", client_secret: "secret", refresh_token: "refresh" }, "home@example.test");
+    await assert.rejects(calendar.listInstances("", undefined));
+    await assert.rejects(calendar.listInstances("series", "not-a-date"));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("bounded Calendar instance inventory rejects invalid or unbounded windows before provider access", async () => {
   const originalFetch = globalThis.fetch;
   let calls = 0;

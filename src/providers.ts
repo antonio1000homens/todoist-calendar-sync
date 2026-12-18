@@ -797,17 +797,38 @@ export class GoogleCalendar {
   }
 
   async listInstances(masterEventId: string, after?: string): Promise<CalendarEvent[]> {
+    if (typeof masterEventId !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(masterEventId))
+      throw new Error("Calendar instance inventory requires an exact master ID");
+    if (after !== undefined && !Number.isFinite(Date.parse(after)))
+      throw new Error("Calendar instance inventory requires a valid lower bound");
     const query = new URLSearchParams({ showDeleted: "true", maxResults: "2500" });
     if (after) query.set("timeMin", after);
-    const items: CalendarEvent[] = [];
-    do {
+    const found = new Map<string, CalendarEvent>();
+    const seenTokens = new Set<string>();
+    for (let page = 0; page < 20; page += 1) {
       const response = await this.request<{ items?: CalendarEvent[]; nextPageToken?: string }>(
         `/calendars/${encodeURIComponent(this.calendarId)}/events/${encodeURIComponent(masterEventId)}/instances?${query}`,
       );
-      items.push(...(response.items || []));
-      if (response.nextPageToken) query.set("pageToken", response.nextPageToken);
-      else return items;
-    } while (true);
+      if (response.items !== undefined && !Array.isArray(response.items))
+        throw new Error("Calendar instance inventory returned invalid items");
+      for (const event of response.items || []) {
+        if (!event || typeof event.id !== "string" || !/^[A-Za-z0-9_.-]{1,1024}$/.test(event.id)
+          || event.id === masterEventId || event.recurringEventId !== masterEventId)
+          throw new Error("Calendar instance inventory returned an unattributable instance");
+        const previous = found.get(event.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(event))
+          throw new Error("Calendar instance inventory changed during pagination");
+        found.set(event.id, event);
+        if (found.size > 10000) throw new Error("Calendar instance inventory exceeded the safe limit");
+      }
+      const next = response.nextPageToken;
+      if (next === undefined) return [...found.values()];
+      if (typeof next !== "string" || !next || seenTokens.has(next))
+        throw new Error("Calendar instance inventory returned repeated/invalid pagination token");
+      seenTokens.add(next);
+      query.set("pageToken", next);
+    }
+    throw new Error("Calendar instance inventory exceeded the page limit");
   }
 
   /**
