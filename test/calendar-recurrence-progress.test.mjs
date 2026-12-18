@@ -518,6 +518,11 @@ test("deleting the current Calendar occurrence advances the same native Todoist 
   assert.equal(state.audits.some((entry) => entry.action === "calendar_recurrence_instance_deleted_rolled"), true,
     JSON.stringify(state.audits));
   assert.equal(state.completedProjections.length, 0, "a Calendar cancellation is not a Todoist completion");
+
+  await sync.process({ id: "duplicate-delete-current-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:01:00Z", headers: {}, body: "" });
+  assert.equal(clients.recurringUpdates.length, 1, "a duplicate cancellation cannot advance the task twice");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
 });
 
 test("deleting the current Todoist-owned Calendar occurrence also advances the same task", async () => {
@@ -550,6 +555,11 @@ test("deleting the current Todoist-owned Calendar occurrence also advances the s
   assert.equal(state.completedProjections.length, 0, "a Calendar cancellation is not a Todoist completion");
   assert.equal(state.audits.some((entry) => entry.action === "todoist_recurrence_calendar_active_instance_deleted_skipped"), true,
     JSON.stringify(state.audits));
+
+  await sync.process({ id: "duplicate-delete-current-todoist-owned-occurrence", kind: "calendar", profile: PROFILE, mode: "aws",
+    receivedAt: "2099-09-02T12:01:00Z", headers: {}, body: "" });
+  assert.equal(clients.recurringUpdates.length, 1, "a duplicate cancellation cannot advance the task twice");
+  assert.equal(clients.tasks.get(link.taskId).due.date, "2099-09-09");
 });
 
 test("finite daily re-anchor remains idempotent without persisting occurrence progress", async () => {
