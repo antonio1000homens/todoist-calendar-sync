@@ -386,7 +386,7 @@ test("Calendar-originated links acquire task correlation with a conditional meta
   globalThis.fetch=async(url,init={})=>{
     calls.push({url,init});
     if(isGoogleOAuthUrl(url))return Response.json({access_token:"test-access-token"});
-    if(!init.method||init.method==="GET")return Response.json({id:"event-1",etag:"etag-1",extendedProperties:{shared:{humanKey:"keep-me",syncRecurrenceOwner:"calendar"}}});
+    if(!init.method||init.method==="GET")return Response.json({id:"event-1",etag:"etag-1",extendedProperties:{shared:{humanKey:"keep-me",syncRecurrenceOwner:"calendar",syncActiveInstanceId:"event-1",syncOriginalStart:"2026-11-25",syncActiveEffectiveStart:"2026-11-26",syncProgressVersion:"1",syncCompletedThrough:"2026-11-24"}}});
     return Response.json({id:"event-1",etag:"etag-2",extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncActiveInstanceId:"event-1",syncOriginalStart:"2026-11-25",syncProgressVersion:"1",syncCompletedThrough:"2026-11-24"}}});
   };
   try{
@@ -397,7 +397,7 @@ test("Calendar-originated links acquire task correlation with a conditional meta
     const patch=calls.find(({init})=>init.method==="PATCH");
     assert.ok(patch);
     assert.equal(patch.init.headers.get("If-Match"),"etag-1");
-    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncRecurrenceOwner:null}}});
+    assert.deepEqual(JSON.parse(patch.init.body),{extendedProperties:{shared:{humanKey:"keep-me",taskId:"task-1",syncTaskId:"task-1",syncProfile:"home",syncCalendarId:"home@example.test",syncEventId:"event-1",syncSchemaVersion:"2",syncSeriesId:"series-1",syncMasterEventId:"event-1",syncRecurrenceOwner:null,syncActiveInstanceId:null,syncOriginalStart:null,syncActiveEffectiveStart:null,syncProgressVersion:null,syncCompletedThrough:null}}});
   }finally{globalThis.fetch=originalFetch;}
 });
 
