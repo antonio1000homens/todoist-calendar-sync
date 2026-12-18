@@ -26,7 +26,7 @@ import { deleteMappedCalendarOccurrence } from "./calendar-occurrence-deletion.j
 import { hasLegacyRawMetadata, mirroredMetadataBaseline, mirroredMetadataHash, mirroredMetadataMatches, providerRecurrenceChanges, providerSyncBaseline, sameTodoistOccurrenceCadence, todoistMatchesCalendarCadence } from "./provider-sync-baseline.js";
 import { calendarRecurrenceRepairAuthority } from "./recurrence-repair-authority.js";
 import { attemptCancelledAnnualRecovery } from "./cancelled-annual-recovery.js";
-import { finiteSeriesHasNoFutureLiveInstances } from "./terminal-series-retirement.js";
+import { finiteSeriesHasNoFutureLiveInstances, hasFiniteCalendarRecurrence } from "./terminal-series-retirement.js";
 import { recoveryPolicyForTask, recoveryReceiptMatchesTask, recoverySourceFingerprint } from "./cancelled-mapping-recovery-policy.js";
 import { todoistPhaseBCandidate } from "./todoist-calendar-phase-b.js";
 import { admitNewTodoistPhaseBNative, verifyInitialPhaseBCalendarWrite } from "./todoist-phase-b-native-admission.js";
@@ -5074,6 +5074,7 @@ export class Synchronizer {
           && existing.profile === delivery.profile
           && existing.projectId === profiles[delivery.profile].todoistProjectId
           && (!existing.calendarId || existing.calendarId === profiles[delivery.profile].calendarId)
+          && hasFiniteCalendarRecurrence(master)
           && typeof calendar.listInstances === "function") {
           const terminalInstances = await calendar.listInstances(master.id);
           const terminalTimeZone = calendarTimeZone || await this.verifiedCalendarRecurrenceTimeZone(

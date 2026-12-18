@@ -19,7 +19,7 @@ import { logEvent } from "./observability.js";
 import { hasLegacyRawMetadata, mirroredMetadataMatches, providerSyncBaseline } from "./provider-sync-baseline.js";
 import { historicalOccurrenceCompletionIdentityFailure } from "./historical-occurrence-completion.js";
 import { COMPLETED_TASK_GRACE_MS, terminalCompletionDecision } from "./completed-history-policy.js";
-import { finiteSeriesHasNoFutureLiveInstances } from "./terminal-series-retirement.js";
+import { finiteSeriesHasNoFutureLiveInstances, hasFiniteCalendarRecurrence } from "./terminal-series-retirement.js";
 import type { CalendarEvent, Delivery, Mapping, Profile, ProviderSyncBaseline, ReconciliationContinuation,
   CompletedCalendarProjection, RecurrenceReconciliationSummary, TodoistTask } from "./types.js";
 
@@ -1213,9 +1213,12 @@ export class SnapshotReconciler {
       return true;
     };
     const readProviderEvidence = async () => {
-      const [liveTask, master, mappedEvent, instances, timeZone, linkedEvents, project] = await Promise.all([
+      // Terminal retention applies only to finite schedules. Avoid expanding an
+      // open-ended recurrence just to prove that it is not terminal.
+      const master = await this.currentEvent(clients.calendar, mapping.masterEventId!);
+      if (!master || !hasFiniteCalendarRecurrence(master)) return undefined;
+      const [liveTask, mappedEvent, instances, timeZone, linkedEvents, project] = await Promise.all([
         this.currentTask(clients.todoist, mapping.taskId),
-        this.currentEvent(clients.calendar, mapping.masterEventId!),
         this.currentEvent(clients.calendar, mapping.eventId),
         clients.calendar.listEventInstances(mapping.masterEventId!),
         clients.calendar.getTimeZone(),

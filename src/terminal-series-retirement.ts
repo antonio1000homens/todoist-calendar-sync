@@ -21,6 +21,11 @@ function finiteRule(master: CalendarEvent): boolean {
   return Number.isFinite(date.getTime());
 }
 
+/** Whether a Calendar master has one syntactically valid finite RRULE. */
+export function hasFiniteCalendarRecurrence(master: CalendarEvent): boolean {
+  return finiteRule(master);
+}
+
 function localDate(nowMs: number, timeZone: string): string | undefined {
   try {
     const parts = new Intl.DateTimeFormat("en-GB", {
