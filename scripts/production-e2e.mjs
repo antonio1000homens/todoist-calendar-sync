@@ -566,8 +566,13 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
   if (!discoveryComment?.id) throw new Error("Calendar no-legacy discovery fixture has no exact project mapping comment to remove");
   const discoveryMapping = discoverySnapshot.mapping;
   if (!discoveryMapping?.seriesId) throw new Error("Calendar no-legacy discovery fixture has no stable series identity to preserve");
-  if (await state.getMappingByTask(profile, fixture.taskId)) {
-    throw new Error("Calendar no-legacy discovery fixture unexpectedly has a legacy mapping row");
+  const readLegacyCorrelationRows = () => Promise.all([
+    state.getMappingByTask(profile, fixture.taskId),
+    state.getTaskOwnerMapping(fixture.taskId),
+    state.getRecurrenceLink(profile, discoveryMapping.seriesId),
+  ]);
+  if ((await readLegacyCorrelationRows()).some(Boolean)) {
+    throw new Error("Calendar no-legacy discovery fixture unexpectedly has legacy mapping, owner, or recurrence state");
   }
   const taskOnlyBefore = await todoist.getTask(fixture.taskId);
   const masterOnlyBefore = await calendar.getEvent(fixture.eventId);
@@ -634,11 +639,11 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
         const [master, currentTask, mapping, stored] = await Promise.all([
           calendar.getEvent(fixture.eventId), todoist.getTask(fixture.taskId),
           providerMapping(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
-          state.getMappingByTask(profile, fixture.taskId),
+          readLegacyCorrelationRows(),
         ]);
-        return { master, currentTask, mapping, stored };
+        return { master, currentTask, mapping, legacyRows };
       },
-      ({ master, currentTask, mapping, stored }) => {
+      ({ master, currentTask, mapping, legacyRows }) => {
         const shared = master.extendedProperties?.shared || {};
         nativeDiscoveryState = {
           master_recurring: master.recurrence?.length === 1,
@@ -655,7 +660,7 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
           mapping_task_identity: mapping?.taskId === fixture.taskId,
           mapping_master_identity: mapping?.masterEventId === fixture.eventId,
           mapping_series_identity: mapping?.seriesId === discoveryMapping.seriesId,
-          legacy_mapping_absent: !stored,
+          legacy_mapping_absent: legacyRows.every(row => !row),
         };
         return Object.values(nativeDiscoveryState).every(Boolean);
       },

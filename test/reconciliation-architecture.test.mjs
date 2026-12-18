@@ -326,6 +326,8 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
   assert.match(productionE2e, /todoist_mapping_comment_only_recovery_verified/);
   assert.match(productionE2e, /JSON\.stringify\(master\.extendedProperties\?\.shared \|\| \{\}\) === JSON\.stringify\(taskOnlyShared\)/,
     "live recovery acceptance must restore a missing Todoist mapping comment while Calendar correlation remains intact");
+  assert.match(productionE2e, /const readLegacyCorrelationRows = \(\) => Promise\.all\([\s\S]*?state\.getMappingByTask\(profile, fixture\.taskId\)[\s\S]*?state\.getTaskOwnerMapping\(fixture\.taskId\)[\s\S]*?state\.getRecurrenceLink\(profile, discoveryMapping\.seriesId\)/,
+    "no-legacy discovery must point-read exact mapping, owner, and recurrence rows before provider recovery");
   assert.match(productionE2e, /async function logMappedRecurringEditFailureReadback[\s\S]*?taskDueMatchesMaster:[\s\S]*?masterRecurrencePreserved:[\s\S]*?reconciliationStatus/,
     "mapped recurring guard failures must capture exact-pair due, recurrence, and reconciliation diagnostics");
   assert.match(productionE2e, /const reconcileAndCaptureFailure = async passRequester[\s\S]*?await reconcileAndCaptureFailure\(requester\)[\s\S]*?await reconcileAndCaptureFailure\(`\$\{requester\}-second-pass`\)/,
