@@ -155,7 +155,7 @@ test("provider current state recreates an eligible projection without project-ex
   currentTask.value = { ...mappedTask, updated_at: undefined };
   failNextMappingComment = true;
   const createDelivery = delivery("unproven-create", currentTask.value);
-  await assert.rejects(sync.process(createDelivery), /simulated mapping comment write failure/);
+  await assert.rejects(sync.process(createDelivery), { name: "SafeProviderReplayError" });
   assert.equal(created.length, 1);
   assert.equal(projectComments.length, 0, "a failed comment write must not be acknowledged as a complete pair");
   await sync.process(createDelivery);

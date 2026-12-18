@@ -5,6 +5,7 @@ import { googleCredentials, profileForTodoistProject, profiles, todoistToken } f
 import { deleteMappingComments } from "./mapping-comments.js";
 import { GoogleCalendar, Todoist, inspectCalendarDeletionAliases } from "./providers.js";
 import { StateRepository } from "./repository.js";
+import { SafeProviderReplayError } from "./safe-provider-replay.js";
 import { hasCanonicalState, sameCalendarDeltaTaskEvidence, startsMatch, Synchronizer,
   todoistStandaloneCalendarEventId, toCalendarEvent, todoistCalendarLifecycle } from "./sync.js";
 import { hasGuardedRecoveryDispatchCandidate } from "./guarded-recovery-dispatch.js";
@@ -947,9 +948,18 @@ export class ProjectAwareSynchronizer {
       masterEventId: todoistRrule ? stored.id : undefined,
       updatedAt: new Date().toISOString(),
     };
-    const nextMapping = await this.delegate.persistProviderMapping(
-      draftMapping, clients.todoist, undefined, undefined, active,
-    );
+    let nextMapping: Mapping;
+    try {
+      nextMapping = await this.delegate.persistProviderMapping(
+        draftMapping, clients.todoist, undefined, undefined, active,
+      );
+    } catch (error) {
+      if (!deterministicStandaloneId) throw error;
+      throw new SafeProviderReplayError(
+        `Calendar and Todoist mapping readback needs retry for task ${task.id}`,
+        { cause: error },
+      );
+    }
     await this.state.recordMutation(destinationProfile);
     await this.state.audit(destinationProfile, "todoist_project_projection_created", {
       taskId: task.id,
