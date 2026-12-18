@@ -1611,6 +1611,39 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
     );
     log("calendar_projection_updated", { profile, start: updatedEvent.start?.dateTime });
 
+    const calendarEditedTitle = `[E2E ${token}] Calendar-origin one-off edit`;
+    const calendarEditedDescription = `Calendar-origin one-off edit ${token}.`;
+    const calendarEditedStart = new Date(Date.parse(updatedEvent.start?.dateTime || "") + 30 * 60 * 1000);
+    const calendarEditedEnd = new Date(Date.parse(updatedEvent.end?.dateTime || "") + 30 * 60 * 1000);
+    if (!Number.isFinite(calendarEditedStart.getTime()) || !Number.isFinite(calendarEditedEnd.getTime())
+      || calendarEditedEnd <= calendarEditedStart) {
+      throw new Error("Calendar-origin one-off edit fixture lost valid timed boundaries");
+    }
+    await calendar.upsertEvent({
+      ...updatedEvent,
+      summary: calendarEditedTitle,
+      description: calendarEditedDescription,
+      start: { dateTime: calendarEditedStart.toISOString(), timeZone: calendarTimeZone },
+      end: { dateTime: calendarEditedEnd.toISOString(), timeZone: calendarTimeZone },
+    }, eventId);
+    await reconcileAfterProviderEdit(profile, timeoutMs, "production-e2e-calendar-one-off-edit");
+    const calendarEditedTask = await poll(
+      `${profile} Calendar-origin one-off edit updates the linked Todoist task`, timeoutMs,
+      () => todoist.getTask(taskId),
+      task => task.id === taskId && task.content === calendarEditedTitle
+        && task.description === calendarEditedDescription
+        && timestampsMatch(task.due?.datetime || task.due?.date, calendarEditedStart.toISOString())
+        && !task.due?.is_recurring,
+    );
+    const [calendarEditedReadback, calendarEditedMapping] = await Promise.all([
+      calendar.getEvent(eventId), providerMapping(todoist, config.todoistProjectId, eventId, taskId),
+    ]);
+    if (calendarEditedTask.id !== taskId || calendarEditedReadback.id !== eventId
+      || calendarEditedMapping?.taskId !== taskId || calendarEditedMapping.eventId !== eventId) {
+      throw new Error("Calendar-origin one-off edit changed the linked task, event, or correlation");
+    }
+    log("calendar_origin_one_off_edit_verified", { profile, taskIdPreserved: true, eventIdPreserved: true });
+
     const stableMapping = await providerMapping(todoist, config.todoistProjectId, eventId, taskId);
     const stableEvent = await calendar.getEvent(eventId);
     if (stableMapping?.taskId !== taskId || stableEvent.extendedProperties?.shared?.taskId !== taskId) {
@@ -1709,6 +1742,32 @@ async function runProfile(profile, { timeoutMs, cleanup, runTag }) {
         && mapping.calendarId === config.calendarId,
     );
     log("todoist_originated_correlation_verified", { profile });
+
+    const reverseEditedTitle = `[E2E ${token}] Todoist-origin one-off edit`;
+    const reverseEditedDescription = `Todoist-origin one-off edit ${token}.`;
+    const reverseEditedDue = new Date(Date.parse(reverseDue) + 45 * 60 * 1000).toISOString();
+    await todoist.upsertTask({
+      ...reverseTask,
+      content: reverseEditedTitle,
+      description: reverseEditedDescription,
+      due: { ...(reverseTask.due || {}), datetime: reverseEditedDue,
+        timezone: reverseTask.due?.timezone || calendarTimeZone },
+    }, reverseTaskId);
+    const reverseEditedEvent = await poll(
+      `${profile} Todoist-origin one-off edit updates the linked Calendar event`, timeoutMs,
+      () => calendar.getEvent(reverseEventId),
+      event => event.id === reverseEventId && event.summary === reverseEditedTitle
+        && event.description === reverseEditedDescription
+        && timestampsMatch(event.start?.dateTime, reverseEditedDue),
+    );
+    const [reverseEditedTask, reverseEditedMapping] = await Promise.all([
+      todoist.getTask(reverseTaskId), providerMapping(todoist, config.todoistProjectId, reverseEventId, reverseTaskId),
+    ]);
+    if (reverseEditedTask.id !== reverseTaskId || reverseEditedEvent.id !== reverseEventId
+      || reverseEditedMapping?.taskId !== reverseTaskId || reverseEditedMapping.eventId !== reverseEventId) {
+      throw new Error("Todoist-origin one-off edit changed the linked task, event, or correlation");
+    }
+    log("todoist_origin_one_off_edit_verified", { profile, taskIdPreserved: true, eventIdPreserved: true });
 
     if (cleanup) {
       await safeDeleteTodoist(todoist, reverseTaskId);
