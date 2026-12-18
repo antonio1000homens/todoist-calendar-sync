@@ -451,7 +451,7 @@ export class StateRepository {
     ]);
     try {
       await client.send(new TransactWriteCommand({
-        TransactItems:phaseBNativeMoveCommitTransaction(this.ensureTable(),input,now()) as never,
+        TransactItems:phaseBNativeMoveCommitTransaction(this.ensureTable(),input) as never,
       }));
       return true;
     } catch(error) {

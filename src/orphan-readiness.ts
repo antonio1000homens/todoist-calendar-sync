@@ -133,8 +133,8 @@ export function assessOrphanReadiness(
         reasons.push("Provider title is unavailable and must be verified before deletion");
       if (snapshot.mapping) reasons.push("A mapping exists; verify all reverse and owner indexes before cleanup");
       if (snapshot.recurrence || recurring(snapshot)) reasons.push("Recurring master or instance requires scope-specific ownership verification");
-      if (snapshot.control?.activeRepair || snapshot.control?.excluded || snapshot.control?.fencedAt)
-        reasons.push("Sync control or another repair currently owns this object");
+      if (snapshot.control?.activeRepair || snapshot.control?.excluded || snapshot.control?.pendingRefresh)
+        reasons.push("An active sync repair, explicit exclusion, or queued refresh protects this object");
       if (side === "calendar"
         && (snapshot.object as { extendedProperties?: {shared?: {taskId?:string}} }).extendedProperties?.shared?.taskId)
         reasons.push("Calendar metadata references a Todoist task");

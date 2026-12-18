@@ -90,14 +90,14 @@ export function phaseBNativeMoveBeginTransaction(table:string,
 /** Finalize only transient coordination state after provider comments, masters,
  * and occurrences have independently verified the completed handoff. */
 export function phaseBNativeMoveCommitTransaction(table:string,
-  input:PhaseBNativeMoveHandoff, now:string):Record<string,unknown>[]{
+  input:PhaseBNativeMoveHandoff):Record<string,unknown>[]{
   const stage=phaseBNativeMoveStage(input);
-  if(!table||!now)throw new Error("Phase B move finalization needs table and timestamp");
+  if(!table)throw new Error("Phase B move finalization needs a table");
   const controls=phaseBNativeMoveControlKeys(stage).map(Key=>({
     Update:{TableName:table,Key,
-      UpdateExpression:"SET fencedAt = :now, providerUpdatedAt = :empty REMOVE activeRepair",
+      UpdateExpression:"REMOVE activeRepair",
       ConditionExpression:"activeRepair = :id",
-      ExpressionAttributeValues:{":id":stage.operationId,":now":now,":empty":""}},
+      ExpressionAttributeValues:{":id":stage.operationId}},
   }));
   return [
     {Delete:{TableName:table,Key:phaseBNativeMoveStageKey(stage.taskId),

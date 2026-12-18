@@ -186,13 +186,13 @@ export async function attemptCancelledAnnualRecovery(
         ":expectedProviders":operation.expectedProviders||{},":claimSnapshots":operation.claimSnapshots||[]}}},
     ...controls.map(({ref,row})=>{
       const conditions=["activeRepair = :op"];
-      const values:Record<string,unknown>={":op":operation.id,":now":now};
-      for(const field of ["pendingRefreshAt","fencedAt","providerUpdatedAt"] as const){
+      const values:Record<string,unknown>={":op":operation.id};
+      for(const field of ["pendingRefreshAt"] as const){
         if (row?.[field]===undefined) conditions.push("attribute_not_exists("+field+")");
         else {conditions.push(field+" = :"+field);values[":"+field]=row[field];}
       }
       return {Update:{TableName:table,Key:key("SYNC_CONTROL#"+typed(ref)),
-        UpdateExpression:"SET fencedAt = :now REMOVE activeRepair",
+        UpdateExpression:"REMOVE activeRepair",
         ConditionExpression:conditions.join(" AND "),ExpressionAttributeValues:values}};
     }),
     {ConditionCheck:{TableName:table,Key:key("SYNC_CONTROL#"+profile+":calendar:"+mapping.eventId),

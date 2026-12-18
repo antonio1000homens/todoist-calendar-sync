@@ -131,7 +131,7 @@ export function evaluateOrphanEvidence(op:OrphanDeletionOperation, data:OrphanEv
   checks.recurrence_ownership_clear=wellFormed&&!otherRows.some(isRecurrence);
   checks.completed_history_safe=wellFormed&&!otherRows.some(isCompleted);
   checks.sync_controls_clear=wellFormed&&!otherRows.some(row=>isControl(row)&&
-    (row.activeRepair||row.excluded===true||row.fencedAt||row.pendingRefresh));
+    (row.activeRepair||row.excluded===true||row.pendingRefresh));
   checks.no_active_repair_or_erasure=wellFormed&&!otherRows.some(isOtherOperation)&&!data.stateRows.some(row=>isFence(row) && !(row.pk==="ERASURE#"+op.profile && row.sk==="FENCE" && row.operationId===op.id));
   checks.canonical_records_clear=wellFormed&&!otherRows.some(row=>!isMapping(row)&&!isRecurrence(row)&&
     !isCompleted(row)&&!isControl(row)&&!isOtherOperation(row)&&!isFence(row));

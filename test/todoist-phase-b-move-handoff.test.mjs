@@ -61,7 +61,7 @@ test("stage atomically claims exact task+master controls on both profiles before
 });
 test("successful handoff finalizes only transient stage and controls",()=>{
   const f=fixture();
-  const tx=phaseBNativeMoveCommitTransaction("state-table",f,stamp);
+  const tx=phaseBNativeMoveCommitTransaction("state-table",f);
   const stage=phaseBNativeMoveStage(f);
   assert.equal(tx.length,5);
   for(const pk of ["EVENT#home#source-native","TASK#home#task-123",

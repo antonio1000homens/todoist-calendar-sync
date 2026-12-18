@@ -63,6 +63,14 @@ test("mappings, recurrence, controls and Calendar task metadata remain explicit 
   assert.match(find(result,"calendar").blockers.join(" "),/metadata references/);
 });
 
+test("stale sync-control timestamps do not become a permanent orphan-readiness blocker",()=>{
+  const result=report([
+    s("todoist","task-one",task(),{control:{fencedAt:"old",providerUpdatedAt:"etag-old"}}),
+    s("calendar","event-one",null),
+  ]);
+  assert.ok(!find(result,"todoist").blockers.some(reason=>/active sync repair|explicit exclusion|queued refresh/.test(reason)));
+});
+
 test("discovered extra objects and foreign-profile reads are not accepted as proof",()=>{
   const result=report([
     s("todoist","task-one",task()),

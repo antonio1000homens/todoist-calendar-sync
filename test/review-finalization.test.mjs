@@ -7,7 +7,7 @@ process.env.STATE_TABLE_NAME ||= "test-state";
 const operation = () => ({ id:"repair",status:"running",steps:{},preview:{intent:{caseId:"case",profile:"home",action:"create"}} });
 const releases = () => [
   {ref:{profile:"home",side:"calendar",id:"missing"}},
-  {ref:{profile:"home",side:"todoist",id:"task"},providerUpdatedAt:"2026-10-21T15:00:00Z"},
+  {ref:{profile:"home",side:"todoist",id:"task"}},
 ];
 
 test("successful repair result, case resolution, and every barrier release share one transaction", async t => {
@@ -22,8 +22,8 @@ test("successful repair result, case resolution, and every barrier release share
   assert.deepEqual(items.slice(0,2).map(item=>item.Update.Key.pk),["SYNC_CONTROL#home:calendar:missing","SYNC_CONTROL#home:todoist:task"]);
   assert.ok(items.slice(0,2).every(item=>item.Update.ConditionExpression === "activeRepair = :id"));
   assert.equal(items[0].Update.ExpressionAttributeValues[":now"],items[1].Update.ExpressionAttributeValues[":now"]);
-  assert.equal(items[1].Update.UpdateExpression,"SET fencedAt = :now, providerUpdatedAt = :version REMOVE activeRepair");
-  assert.equal(items[1].Update.ExpressionAttributeValues[":false"],undefined);
+  assert.equal(items[1].Update.UpdateExpression,"REMOVE activeRepair");
+  assert.deepEqual(items[1].Update.ExpressionAttributeValues,{":id":"repair"});
   assert.equal(items[2].Put.Item.status,"succeeded");
   assert.equal(items[2].Put.Item.lookupSk,"REPAIR#NOTIFY#repair");
   assert.equal(items[3].Update.ExpressionAttributeValues[":status"],"resolved");
@@ -51,7 +51,7 @@ test("unchanged entity finalization releases its barrier without rewriting contr
   const store = new ReviewStore(), commands=[];
   store.getCase = async () => ({id:"case",createdAt:"2026-10-21T12:00:00Z"});
   t.mock.method(documentClient,"send",async command => { commands.push(command); return {}; });
-  await store.finalizeOperation(operation(),[{ref:{profile:"home",side:"calendar",id:"unchanged"},preserveControlState:true}]);
+  await store.finalizeOperation(operation(),[{ref:{profile:"home",side:"calendar",id:"unchanged"}}]);
   const update=commands[0].input.TransactItems[0].Update;
   assert.equal(update.UpdateExpression,"REMOVE activeRepair");
   assert.equal(update.ConditionExpression,"activeRepair = :id");
@@ -201,8 +201,8 @@ test("unapplied release compares preview control state in one conditional transa
   assert.equal(tx.length,3);
   assert.ok(tx.slice(0,2).every(x=>x.Update.ConditionExpression.includes("activeRepair = :id")));
   assert.match(tx[0].Update.ConditionExpression,/excluded = :excluded/);
-  assert.match(tx[0].Update.ConditionExpression,/providerUpdatedAt = :providerUpdatedAt/);
-  assert.equal(tx[0].Update.ExpressionAttributeValues[":providerUpdatedAt"],"v1");
+  assert.doesNotMatch(tx[0].Update.ConditionExpression,/fencedAt|providerUpdatedAt/);
+  assert.equal(tx[0].Update.ExpressionAttributeValues[":providerUpdatedAt"],undefined);
   assert.match(tx[1].Update.ConditionExpression,/attribute_not_exists\(excluded\)/);
   assert.ok(tx.slice(0,2).every(x=>!x.Update.UpdateExpression.includes("providerUpdatedAt")));
   assert.match(tx[2].Update.UpdateExpression,/abandoned = :yes/);
@@ -235,7 +235,7 @@ test("successful no-op releases only its temporary barrier without changing sync
   t.mock.method(documentClient,"send",async command=>{commands.push(command);return {};});
   const ref={profile:"home",side:"calendar",id:"unchanged-event"};
   await store.finalizeOperation({id:"repair",status:"running",updatedAt:"2026-10-23T00:00:00.000Z",steps:{},preview:{intent:{caseId:"case",profile:"home",action:"link"},case:{id:"case",createdAt:"2026-10-23T00:00:00.000Z"}}},[
-    {ref,preserveControlState:true},
+    {ref},
   ]);
   const update=commands[0].input.TransactItems[0].Update;
   assert.equal(update.UpdateExpression,"REMOVE activeRepair");
