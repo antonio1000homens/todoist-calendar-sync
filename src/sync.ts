@@ -3121,17 +3121,26 @@ export class Synchronizer {
       const shared = master.extendedProperties?.shared || {};
       const linkedTaskIds = new Set([shared.taskId, shared.syncTaskId]
         .filter((id): id is string => typeof id === "string" && id.length > 0));
-      if (linkedTaskIds.size > 1) {
+      const mapped = recurrenceMappings.filter(mapping => mapping.masterEventId === masterEventId);
+      const candidateTaskIds = [...new Set(mapped.map(mapping => mapping.taskId))];
+      const uniqueTaskId = shared.taskId || (candidateTaskIds.length === 1 ? candidateTaskIds[0] : undefined);
+      const correlationMismatch = linkedTaskIds.size > 1
+        || Boolean(shared.syncSchemaVersion && shared.syncSchemaVersion !== "2")
+        || Boolean(shared.syncProfile && shared.syncProfile !== profile)
+        || Boolean(shared.syncCalendarId && shared.syncCalendarId !== profiles[profile].calendarId)
+        || Boolean(shared.syncEventId && shared.syncEventId !== master.id)
+        || Boolean(shared.syncMasterEventId && shared.syncMasterEventId !== master.id)
+        || Boolean(shared.syncSeriesId && uniqueTaskId
+          && shared.syncSeriesId !== uniqueTaskId && shared.syncSeriesId !== (master.iCalUID || master.id));
+      if (correlationMismatch) {
         await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {
-          masterEventId, candidateTaskIds: [...linkedTaskIds].sort(),
+          masterEventId, candidateTaskIds: [...new Set([...linkedTaskIds, ...candidateTaskIds])].sort(),
         });
         recordOutcome("unverified", "provider_correlation_mismatch");
         continue;
       }
-      const mapped = recurrenceMappings.filter(mapping => mapping.masterEventId === masterEventId);
       const taskId = shared.taskId || (new Set(mapped.map(mapping => mapping.taskId)).size === 1
         ? mapped[0]?.taskId : undefined);
-      const candidateTaskIds = [...new Set(mapped.map(mapping => mapping.taskId))];
       if (candidateTaskIds.length > 1 || shared.taskId && candidateTaskIds.length === 1
         && candidateTaskIds[0] !== shared.taskId) {
         await this.state.audit(profile, "calendar_recurrence_provider_correlation_ambiguous", {

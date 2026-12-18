@@ -1397,22 +1397,26 @@ test("scheduled reconciliation retires verified stale duplicate same-task mappin
   assert.deepEqual(clients.projectComments, commentsAfterRepair,
     "the next reconciliation leaves mapping comments unchanged");
 
-  const contradictoryMaster = structuredClone(master);
-  contradictoryMaster.extendedProperties.shared.syncTaskId = "different-task";
-  const contradictoryState = new FakeState();
-  const contradictoryClients = fakeClients(contradictoryState, [current, next],
-    new Map([[task.id, structuredClone(task)]]), undefined, [contradictoryMaster]);
-  contradictoryClients.projectComments.push(...duplicateCommentSeed);
-  const contradictorySync = new Synchronizer(contradictoryState, undefined, async profile => profile === PROFILE
-    ? contradictoryClients : { todoist: contradictoryClients.todoist,
-      calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } });
-  await contradictorySync.reconcile(PROFILE);
-  assert.equal(contradictoryClients.projectComments.filter(comment => comment.is_deleted !== true).length, 3,
-    "contradictory provider correlation must leave both machine mappings and the human comment untouched");
-  assert.equal(contradictoryClients.calendarUpserts.length, 0);
-  assert.equal(contradictoryClients.calendarCorrelationWrites.length, 0);
-  assert.equal(contradictoryClients.todoistUpserts.length, 0,
-    "contradictory provider correlation must not mutate either side of the pair");
+  for (const [field, value] of [
+    ["syncTaskId", "different-task"], ["syncProfile", "work"], ["syncCalendarId", "different-calendar"],
+    ["syncEventId", "different-event"], ["syncMasterEventId", "different-master"], ["syncSeriesId", "different-series"],
+  ]) {
+    const contradictoryMaster = structuredClone(master);
+    contradictoryMaster.extendedProperties.shared[field] = value;
+    const contradictoryState = new FakeState();
+    const contradictoryClients = fakeClients(contradictoryState, [current, next],
+      new Map([[task.id, structuredClone(task)]]), undefined, [contradictoryMaster]);
+    contradictoryClients.projectComments.push(...structuredClone(duplicateCommentSeed));
+    const contradictorySync = new Synchronizer(contradictoryState, undefined, async profile => profile === PROFILE
+      ? contradictoryClients : { todoist: contradictoryClients.todoist,
+        calendar: { async listLinkedEventsByTodoistTaskId() { return []; } } });
+    await contradictorySync.reconcile(PROFILE);
+    assert.equal(contradictoryClients.projectComments.filter(comment => comment.is_deleted !== true).length, 3,
+      `${field} contradiction must leave both machine mappings and the human comment untouched`);
+    assert.equal(contradictoryClients.calendarUpserts.length, 0, `${field} contradiction cannot rewrite Calendar`);
+    assert.equal(contradictoryClients.calendarCorrelationWrites.length, 0, `${field} contradiction cannot rewrite correlation`);
+    assert.equal(contradictoryClients.todoistUpserts.length, 0, `${field} contradiction cannot rewrite Todoist`);
+  }
 });
 
 test("scheduled reconciliation promotes a legacy occurrence comment to its verified native master once", async () => {
