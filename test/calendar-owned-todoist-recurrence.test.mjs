@@ -164,6 +164,29 @@ test("indefinite weekly, monthly and annual Calendar patterns produce real Todoi
   }
 });
 
+test("cross-midnight Calendar exception keeps Friday cadence and projects its Saturday effective start", () => {
+  const master = { id: "overnight-master", summary: "Overnight shift", description: "",
+    start: { dateTime: "2027-01-01T23:30:00Z", timeZone: "Europe/London" },
+    end: { dateTime: "2027-01-02T00:30:00Z", timeZone: "Europe/London" },
+    recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=FR"] };
+  const moved = { id: "overnight-moved-instance", recurringEventId: master.id, status: "confirmed",
+    originalStartTime: { dateTime: "2027-01-08T23:30:00Z", timeZone: "Europe/London" },
+    start: { dateTime: "2027-01-09T00:15:00Z", timeZone: "Europe/London" },
+    end: { dateTime: "2027-01-09T01:15:00Z", timeZone: "Europe/London" } };
+  const recurrence = calendarOwnedTodoistRecurrence(master, [moved], "Europe/London");
+  assert.ok(recurrence);
+  assert.equal(recurrence.dueString, "every Friday at 11:30pm starting 1 Jan 2027");
+
+  const payload = calendarOwnedRecurringTaskPayload(moved, recurrence, "Europe/London");
+  const task = { id: "overnight-task", ...payload };
+  assert.equal(task.due.datetime, moved.start.dateTime,
+    "Todoist's current due follows the moved occurrence's effective start after midnight");
+  assert.equal(task.due.string, recurrence.dueString,
+    "the recurrence rule remains anchored to the immutable Friday originalStartTime");
+  assert.equal(matchesCalendarOwnedRecurringTask(task, moved, recurrence, "Europe/London"), true);
+  assert.equal(master.end.dateTime, "2027-01-02T00:30:00Z", "the Calendar master duration still crosses midnight");
+});
+
 test("daily Calendar rules, including intervals, map to equivalent Todoist recurrences", () => {
   for (const [rule, text, interval] of [
     ["RRULE:FREQ=DAILY", "every day starting 4 Nov 2026", undefined],
