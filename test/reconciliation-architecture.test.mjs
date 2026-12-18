@@ -322,6 +322,10 @@ test("normal sync recovers provider mappings, retains the legacy fallback, and h
     "live acceptance must move a current four-week occurrence, complete it locally, and verify exact ordinary-reconciliation repair and convergence");
   assert.match(productionE2e, /const movedCadenceFixture = \{[\s\S]*?cadence: "moved_occurrence_cadence_recovery"[\s\S]*?recurrenceMatrixFixtures\.push\(movedCadenceFixture\)[\s\S]*?exerciseMovedOccurrenceCadenceRecovery\(/,
     "moved-occurrence cadence acceptance must be included in the normal fixture-cleanup inventory");
+  assert.match(productionE2e, /const taskOnlyDescription = [\s\S]*?await todoist\.deleteComment\(discoveryComment\.id\)[\s\S]*?await todoist\.updateTaskMetadata\(fixture\.taskId/);
+  assert.match(productionE2e, /todoist_mapping_comment_only_recovery_verified/);
+  assert.match(productionE2e, /JSON\.stringify\(master\.extendedProperties\?\.shared \|\| \{\}\) === JSON\.stringify\(taskOnlyShared\)/,
+    "live recovery acceptance must restore a missing Todoist mapping comment while Calendar correlation remains intact");
   assert.match(productionE2e, /async function logMappedRecurringEditFailureReadback[\s\S]*?taskDueMatchesMaster:[\s\S]*?masterRecurrencePreserved:[\s\S]*?reconciliationStatus/,
     "mapped recurring guard failures must capture exact-pair due, recurrence, and reconciliation diagnostics");
   assert.match(productionE2e, /const reconcileAndCaptureFailure = async passRequester[\s\S]*?await reconcileAndCaptureFailure\(requester\)[\s\S]*?await reconcileAndCaptureFailure\(`\$\{requester\}-second-pass`\)/,

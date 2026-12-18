@@ -569,7 +569,48 @@ async function runUnlinkedRecurringDiscovery({ profile, config, calendar, todois
   if (await state.getMappingByTask(profile, fixture.taskId)) {
     throw new Error("Calendar no-legacy discovery fixture unexpectedly has a legacy mapping row");
   }
+  const taskOnlyBefore = await todoist.getTask(fixture.taskId);
+  const masterOnlyBefore = await calendar.getEvent(fixture.eventId);
+  const taskOnlyShared = structuredClone(masterOnlyBefore.extendedProperties?.shared || {});
+  const taskOnlyRecurrence = JSON.stringify(masterOnlyBefore.recurrence || []);
+  const taskOnlyDue = recurringDueSnapshot(taskOnlyBefore);
+  const taskOnlyDescription = `${taskOnlyBefore.description || ""}\nTodoist mapping-comment recovery ${fixture.taskId}`;
   await todoist.deleteComment(discoveryComment.id);
+  await todoist.updateTaskMetadata(fixture.taskId, {
+    content: taskOnlyBefore.content, description: taskOnlyDescription,
+  });
+  await poll(`${profile} Todoist edit restores only the missing project mapping`, timeoutMs,
+    async () => {
+      const [master, task, mappingSnapshot] = await Promise.all([
+        calendar.getEvent(fixture.eventId), todoist.getTask(fixture.taskId),
+        readProjectMappingSnapshot(todoist, config.todoistProjectId, fixture.eventId, fixture.taskId),
+      ]);
+      if (mappingSnapshot.error) throw mappingSnapshot.error;
+      const exactEntries = mappingSnapshot.entries.filter(entry => entry.payload.profile === profile
+        && entry.payload.projectId === config.todoistProjectId && entry.payload.taskId === fixture.taskId
+        && entry.payload.masterEventId === fixture.eventId);
+      return { master, task, mappingSnapshot, exactEntries };
+    }, ({ master, task, mappingSnapshot, exactEntries }) => master.id === fixture.eventId
+      && task.id === fixture.taskId && task.description === taskOnlyDescription
+      && recurringDueSnapshot(task) === taskOnlyDue
+      && JSON.stringify(master.recurrence || []) === taskOnlyRecurrence
+      && JSON.stringify(master.extendedProperties?.shared || {}) === JSON.stringify(taskOnlyShared)
+      && mappingSnapshot.mapping?.taskId === fixture.taskId
+      && mappingSnapshot.mapping.masterEventId === fixture.eventId && exactEntries.length === 1);
+  log("todoist_mapping_comment_only_recovery_verified", {
+    profile, taskIdPreserved: true, masterIdPreserved: true,
+    calendarCorrelationPreserved: true, recurringDuePreserved: true, exactlyOneMappingComment: true,
+  });
+
+  const discoverySnapshotAfterCommentRecovery = await readProjectMappingSnapshot(
+    todoist, config.todoistProjectId, fixture.eventId, fixture.taskId,
+  );
+  if (discoverySnapshotAfterCommentRecovery.error) throw discoverySnapshotAfterCommentRecovery.error;
+  const recoveredComment = discoverySnapshotAfterCommentRecovery.comment;
+  if (!recoveredComment?.id || discoverySnapshotAfterCommentRecovery.mapping?.taskId !== fixture.taskId) {
+    throw new Error("Todoist-side correlation recovery did not persist its exact provider mapping");
+  }
+  await todoist.deleteComment(recoveredComment.id);
   const eventBeforeNativeDiscovery = await calendar.getEvent(fixture.eventId);
   const discoveryShared = eventBeforeNativeDiscovery.extendedProperties?.shared || {};
   const discoveryLinkKeys = Object.keys(discoveryShared)
