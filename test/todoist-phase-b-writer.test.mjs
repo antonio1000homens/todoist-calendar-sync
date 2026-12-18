@@ -37,7 +37,7 @@ class State {
 }
 function setup({exception=false, lookupExisting=false, missingVersion=false,
   changedBeforeRollback=false, rollbackFailure=false, createdConflict=false,
-  unconfirmedCreation=false, sourceTask=task, eventName="item:added"}={}){
+  unconfirmedCreation=false, delayedInstancesOnce=false, sourceTask=task, eventName="item:added"}={}){
   const state=new State(), instances=["2027-01-10","2027-04-10","2027-07-10"].map((d,i)=>eventInstance(`phase-b-instance-${i}`,d));
   const projectComments=[];
   const master={id:"phase-b-master",etag:"etag-1",status:"confirmed",summary:task.content,description:task.description,
@@ -46,6 +46,7 @@ function setup({exception=false, lookupExisting=false, missingVersion=false,
       todoistAnchorStart:"2027-01-10",todoistAnchorEnd:"2027-01-11",todoistAnchorAllDay:"true",
       todoistAnchorTimeZone:"Europe/London",todoistPhaseBVersion:"1"}}};
   const events=new Map([[master.id,master]]), creates=[], upserts=[], deletes=[];
+  let instanceListings=0;
   let taskExists=true;
   const calendar={
     async listDelta(){return {items:[]};},
@@ -77,7 +78,11 @@ function setup({exception=false, lookupExisting=false, missingVersion=false,
       if(unconfirmedCreation) throw new Error("connection dropped after POST");
       return {event:creationReadback,created:!createdConflict};
     },
-    async listInstancesInWindow(masterId){return instances.map(x=>({...structuredClone(x),recurringEventId:masterId}));},
+    async listInstancesInWindow(masterId){
+      instanceListings++;
+      if(delayedInstancesOnce&&instanceListings===1)return [];
+      return instances.map(x=>({...structuredClone(x),recurringEventId:masterId}));
+    },
     async listInstances(masterId){return instances.map(x=>({...structuredClone(x),recurringEventId:masterId}));},
     async listExplicitSeriesExceptions(){return exception?[{id:"unexpected-exception",recurringEventId:"unused",status:"cancelled"}]:[];},
     async upsertEvent(e){upserts.push(structuredClone(e));return {...structuredClone(e),id:"rolling-event",status:"confirmed"};},
@@ -150,6 +155,26 @@ test("verified new all-day quarterly item creates one native master and repeat w
   assert.deepEqual(f.creates[0].recurrence,["RRULE:FREQ=MONTHLY;INTERVAL=3"]);
   task.due={...task.due,date:"2027-01-10"};
   task.updated_at="2026-11-09T11:59:00Z";
+}));
+
+test("delayed Calendar occurrence visibility preserves deterministic master and retry finishes mapping",()=>withGate(true,async()=>{
+  const f=setup({delayedInstancesOnce:true});
+  // The fixture's pre-existing master belongs to a separate test path; this
+  // case starts with no Calendar counterpart to the newly created task.
+  f.events.delete("phase-b-master");
+
+  await assert.rejects(f.sync.process(f.delivery),/needs retry/);
+  const deterministicId=f.creates[0].id;
+  assert.equal(f.events.has(deterministicId),true,"do not delete a valid master when its instances are not visible yet");
+  assert.deepEqual(f.deletes,[]);
+  assert.equal(f.state.mapping,undefined,"do not acknowledge a half-correlated pair");
+
+  await f.sync.process({...f.delivery,id:"retry-after-delayed-instance-visibility"});
+  assert.equal(f.creates.length,2);
+  assert.equal(f.creates[1].id,deterministicId,"retry must address the same Calendar master");
+  assert.equal(f.state.mapping?.masterEventId,deterministicId);
+  assert.equal(f.projectComments.filter(comment=>comment.content.startsWith(MAPPING_COMMENT_MARKER)).length,1);
+  assert.ok(f.state.audits.some(entry=>entry.action==="todoist_phase_b_native_calendar_created"));
 }));
 
 test("supported recurrence uses native Calendar creation without a feature flag",()=>withGate(false,async()=>{
