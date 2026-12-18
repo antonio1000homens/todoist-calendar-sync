@@ -219,6 +219,45 @@ test("an unsupported new Todoist recurrence does not create a one-off Calendar p
     && entry.detail.outcome === "source_left_unchanged" && entry.detail.nonBlocking === true));
 });
 
+test("an unsupported recurrence update preserves its existing linked Calendar mirror", async () => {
+  const taskId = "unsupported-existing-series-task";
+  const task = { id: taskId, project_id: profiles.home.todoistProjectId,
+    content: "Water plants", description: "Keep the established mirror", updated_at: "2098-12-02T12:00:00Z",
+    due: { date: "2099-01-11", string: "every! 3 days", is_recurring: true } };
+  const master = { id: "unsupported-existing-series-master", status: "confirmed", etag: "master-v1",
+    summary: task.content, description: task.description,
+    start: { date: "2099-01-11" }, end: { date: "2099-01-12" }, recurrence: ["RRULE:FREQ=DAILY"],
+    extendedProperties: { shared: { taskId, syncTaskId: taskId, syncSchemaVersion: "2",
+      syncProfile: "home", syncCalendarId: profiles.home.calendarId, syncEventId: "unsupported-existing-series-master",
+      syncMasterEventId: "unsupported-existing-series-master", syncSeriesId: taskId,
+      todoistPhaseBVersion: "1" } } };
+  const priorTask = { ...task, updated_at: "2098-12-01T12:00:00Z",
+    due: { date: "2099-01-10", string: "every day", is_recurring: true } };
+  const mappingComment = { id: "existing-series-mapping", project_id: task.project_id,
+    content: serializeMappingComment({ profile: "home", projectId: task.project_id, taskId,
+      eventId: master.id, seriesId: taskId, masterEventId: master.id, todoistPhaseBVersion: 1,
+      syncedDue: "2099-01-10", mappingRevision: 1, updatedAt: "2098-12-01T12:00:00.000Z" }, task.project_id) };
+  const fixture = candidateSyncFixture(task, master, [mappingComment]);
+  fixture.calendar.upsertEvent = async () => { throw new Error("unsupported recurrence must not rewrite the existing mirror"); };
+  fixture.calendar.deleteEvent = async () => { throw new Error("unsupported recurrence must not delete the existing mirror"); };
+  const beforeMaster = structuredClone(master);
+  const beforeComment = structuredClone(mappingComment);
+
+  await fixture.sync.process({ id: "unsupported-existing-series-update", kind: "todoist", profile: "home", mode: "aws",
+    receivedAt: "2098-12-02T12:00:01Z", headers: {},
+    body: JSON.stringify({ event_name: "item:updated", event_data: task,
+      event_data_extra: { update_intent: "item_updated", old_item: priorTask } }) });
+
+  assert.deepEqual(fixture.events.get(master.id), beforeMaster);
+  assert.deepEqual(fixture.comments, [beforeComment]);
+  assert.equal(fixture.effects.correlationWrites, 0);
+  assert.equal(fixture.effects.commentWrites, 0);
+  assert.ok(fixture.audits.some(entry => entry.action === "todoist_recurrence_unsupported_rule"
+    && entry.detail.eventId === master.id && entry.detail.existingMirrorPreserved === true
+    && entry.detail.outcome === "source_left_unchanged" && entry.detail.nonBlocking === true));
+  assert.equal(fixture.audits.some(entry => /conflict|review/i.test(entry.action)), false);
+});
+
 test("ordinary one-off creation retries a failed mapping comment against the same Calendar event", async () => {
   const task = { id: "one-off-create-retry", project_id: profiles.home.todoistProjectId,
     content: "Renew passport", description: "Gather documents", updated_at: "2098-12-01T12:00:00Z",
