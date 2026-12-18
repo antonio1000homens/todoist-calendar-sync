@@ -43,6 +43,10 @@ test("finite weekly COUNT maps to one anchored Todoist recurrence including canc
   const payload = calendarOwnedRecurringTaskPayload({ ...schedule[0], summary: "Task", description: "" }, recurrence);
   assert.equal(payload.due.is_recurring, true);
   assert.equal(payload.due.string, recurrence.dueString);
+  const shiftedWallTime = structuredClone(schedule);
+  shiftedWallTime[2].originalStartTime.dateTime = "2026-11-18T15:00:00Z";
+  assert.equal(calendarOwnedTodoistRecurrence(master, shiftedWallTime, "Europe/London"), undefined,
+    "all finite frequencies, including weekly, must preserve their Calendar-local wall time");
   // Finite Calendar-owned rules must not enter the generic Todoist-owned
   // Calendar projection path, which cannot preserve their inclusive end.
 });

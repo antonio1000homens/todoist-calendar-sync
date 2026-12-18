@@ -807,7 +807,7 @@ export function calendarOwnedTodoistRecurrence(
   if (!expectedDates) return undefined;
   const observedDates = scheduled.map((event) => localIsoDate(
     event.originalStartTime!.dateTime || event.originalStartTime!.date!, timeZone));
-  if (semantic.frequency !== "WEEKLY" && scheduled.some((event) => {
+  if (scheduled.some((event) => {
     const value = event.originalStartTime?.dateTime || event.originalStartTime?.date;
     if (!value) return true;
     const parts = localParts(value, timeZone);
