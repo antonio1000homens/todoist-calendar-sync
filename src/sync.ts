@@ -1082,22 +1082,34 @@ export class Synchronizer {
     if (mapping.profile !== profile || mapping.projectId !== projectId
       || mapping.calendarId && mapping.calendarId !== calendarId
       || mapping.taskId !== taskId || mapping.eventId !== master.id || mapping.masterEventId !== master.id
-      || mapping.seriesId !== (master.iCalUID || master.id) || !mapping.projectCommentId
-      || !mapping.mappingRevision || !mapping.updatedAt || !Number.isFinite(Date.parse(mapping.updatedAt))
+      || mapping.seriesId !== (master.iCalUID || master.id)
+      || mapping.projectCommentId !== undefined && mapping.projectCommentId !== null && !mapping.projectCommentId
+      || mapping.mappingRevision !== undefined && mapping.mappingRevision !== null
+        && (!Number.isSafeInteger(mapping.mappingRevision) || mapping.mappingRevision <= 0)
+      || !mapping.updatedAt || !Number.isFinite(Date.parse(mapping.updatedAt))
       || mapping.seriesId === taskId || mapping.calendarNativeRecurring || mapping.todoistPhaseBVersion
       || !hasFiniteCalendarRecurrence(master) || master.status !== "confirmed" || master.recurringEventId
       || !master.etag || typeof calendar.listInstances !== "function"
       || typeof calendar.listExplicitSeriesExceptions !== "function" || typeof calendar.getTimeZone !== "function"
       || typeof calendar.updateSharedEventPropertiesIfUnchanged !== "function"
       || typeof calendar.listLinkedEventsByTodoistTaskId !== "function") return false;
+    const expectedProjectCommentId = typeof mapping.projectCommentId === "string" && mapping.projectCommentId.length > 0
+      ? mapping.projectCommentId : undefined;
+    const expectedMappingRevision = typeof mapping.mappingRevision === "number"
+      && Number.isSafeInteger(mapping.mappingRevision) && mapping.mappingRevision > 0
+      ? mapping.mappingRevision : undefined;
     const owner = await this.state.getMappingByTask(profile, taskId);
     const link = await this.state.getRecurrenceLink(profile, mapping.seriesId);
     const stateAlreadyRetired = !owner && !link;
     if (!stateAlreadyRetired && (!owner || !link)) return false;
     const retirementMapping = owner || mapping;
     if (!stateAlreadyRetired && (owner!.profile !== profile || owner!.taskId !== mapping.taskId || owner!.eventId !== mapping.eventId
-      || owner!.updatedAt !== mapping.updatedAt || owner!.projectCommentId !== mapping.projectCommentId
-      || owner!.mappingRevision !== mapping.mappingRevision || owner!.seriesId !== mapping.seriesId
+      || owner!.updatedAt !== mapping.updatedAt
+      || (owner!.projectCommentId !== mapping.projectCommentId && owner!.projectCommentId !== undefined
+        && owner!.projectCommentId !== null)
+      || (owner!.mappingRevision !== mapping.mappingRevision && owner!.mappingRevision !== undefined
+        && owner!.mappingRevision !== null)
+      || owner!.seriesId !== mapping.seriesId
       || owner!.masterEventId !== mapping.masterEventId
       || link!.owner !== "calendar" || link!.profile !== profile || link!.taskId !== taskId
       || link!.eventId !== master.id || link!.seriesId !== mapping.seriesId || link!.masterEventId !== master.id
@@ -1170,12 +1182,16 @@ export class Synchronizer {
         if (candidateProfile !== profile) { if (related.length) return undefined; continue; }
         if (related.length !== 1) return undefined;
         const entry = related[0];
-        if (entry.comment.id !== mapping.projectCommentId || entry.comment.project_id !== projectId
+        // Legacy DynamoDB mappings may omit comment ID/revision. The complete
+        // project scan above resolves that case only when one exact mapping
+        // comment remains and all stored identity fields still agree.
+        if ((expectedProjectCommentId && entry.comment.id !== expectedProjectCommentId)
+          || (expectedMappingRevision !== undefined && entry.payload.mappingRevision !== expectedMappingRevision)
+          || entry.comment.project_id !== projectId
           || entry.comment.task_id || entry.comment.is_deleted || entry.payload.profile !== profile
           || entry.payload.projectId !== projectId || entry.payload.taskId !== taskId
           || entry.payload.eventId !== master.id || entry.payload.seriesId !== mapping.seriesId
-          || entry.payload.masterEventId !== master.id || entry.payload.updatedAt !== mapping.updatedAt
-          || entry.payload.mappingRevision !== mapping.mappingRevision) return undefined;
+          || entry.payload.masterEventId !== master.id || entry.payload.updatedAt !== mapping.updatedAt) return undefined;
         found = { id: entry.comment.id, content: entry.comment.content || "" };
       }
       if (!found) return undefined;

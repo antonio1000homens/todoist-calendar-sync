@@ -529,7 +529,7 @@ function todoistOwnedLink(master, active, taskId = "task-recurring") {
   };
 }
 
-for (const completed of [false, true]) test(`BAU retires an expired series with a past Todoist task (${completed ? "completed" : "open"}) without deleting history`, async () => {
+for (const completed of [false, true]) for (const legacyMetadata of [false, true]) test(`BAU retires an expired series with a past Todoist task (${completed ? "completed" : "open"}${legacyMetadata ? ", legacy mapping metadata" : ""}) without deleting history`, async () => {
   const taskId = "expired-calendar-task";
   const updatedAt = "2026-12-01T10:00:00.000Z";
   const link = { profile: PROFILE, owner: "calendar", taskId, eventId: MASTER, masterEventId: MASTER,
@@ -538,6 +538,10 @@ for (const completed of [false, true]) test(`BAU retires an expired series with 
   const stateMapping = { ...mappingFromLink(link), projectId: profiles[PROFILE].todoistProjectId,
     calendarId: profiles[PROFILE].calendarId, projectCommentId: "provider-mapping", mappingRevision: 1,
     recurrenceOwner: "calendar" };
+  if (legacyMetadata) {
+    delete stateMapping.projectCommentId;
+    delete stateMapping.mappingRevision;
+  }
   state.storeMapping(stateMapping);
   state.beginMappingRetirement = async (_mapping, input) => { assert.equal(input.kind, "expired"); return "expired-lease"; };
   state.endMappingRetirement = async (_taskId, token) => assert.equal(token, "expired-lease");
@@ -865,14 +869,22 @@ test("ordinary reconciliation normalizes a verified legacy occurrence-linked ser
 
 test("ordinary reconciliation adds a verified finite weekly end boundary in place", async () => {
   const taskId = "finite-weekly-unbounded-native-task";
+  const first = new Date(Date.now() + 86400000);
+  first.setUTCHours(0, 0, 0, 0);
+  first.setUTCDate(first.getUTCDate() + (4 - first.getUTCDay() + 7) % 7);
+  const dates = [0, 7, 14].map(weeks => {
+    const date = new Date(first);
+    date.setUTCDate(date.getUTCDate() + weeks);
+    return date.toISOString().slice(0, 10);
+  });
   const makeInstance = date => ({ id: `finite-weekly-${date}`, status: "confirmed", recurringEventId: MASTER,
     iCalUID: SERIES, originalStartTime: { date }, start: { date }, end: { date: addDay(date) },
     summary: "Finite weekly series", description: "Keep completion progress" });
-  const instances = [makeInstance("2026-12-03"), makeInstance("2026-12-10"), makeInstance("2026-12-17")];
-  const active = instances[1];
+  const instances = dates.map(makeInstance);
+  const active = instances[0];
   const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "finite-weekly-master-v1",
     updated: "2026-12-15T18:00:00Z", summary: active.summary, description: active.description,
-    start: { date: "2026-12-03" }, end: { date: "2026-12-04" },
+    start: { date: dates[0] }, end: { date: addDay(dates[0]) },
     recurrence: ["RRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=3"],
     extendedProperties: { shared: { taskId, syncSeriesId: SERIES, syncMasterEventId: MASTER,
       syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId, syncTaskId: taskId,
@@ -895,12 +907,14 @@ test("ordinary reconciliation adds a verified finite weekly end boundary in plac
   assert.equal(result.repaired, 1, JSON.stringify({ result, audits: state.audits }));
   assert.equal(clients.todoistUpserts.length, 1);
   assert.equal(clients.todoistUpserts[0].existingId, taskId);
-  assert.equal(clients.todoistRecurringUpdates.length, 0);
+  assert.equal(clients.todoistRecurringUpdates.length, 1, "the future outstanding occurrence is aligned before projecting the finite boundary");
   assert.equal(clients.calendarUpserts.length, 0);
-  assert.equal(tasks.get(taskId).due.date, "2026-12-10");
+  assert.equal(tasks.get(taskId).due.date, active.start.date);
   assert.equal(tasks.get(taskId).id, taskId);
   assert.equal(tasks.get(taskId).due.is_recurring, true);
-  assert.match(tasks.get(taskId).due.string, /ending 17 Dec 2026/i);
+  const lastDate = new Date(`${dates[2]}T00:00:00Z`);
+  const expectedEnd = `${lastDate.getUTCDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][lastDate.getUTCMonth()]} ${lastDate.getUTCFullYear()}`;
+  assert.match(tasks.get(taskId).due.string, new RegExp(`ending ${expectedEnd}`, "i"));
   assert.equal(state.audits.some(entry => entry.action === "todoist_recurrence_finite_boundary_not_mirrored"), false);
   const second = await sync.reconcile(PROFILE);
   assert.equal(second.converged, 1, JSON.stringify({ second, audits: state.audits }));

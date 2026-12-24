@@ -2750,12 +2750,15 @@ export class StateRepository {
     const freshTerminal = completed && input.freshTerminal === true;
     const occurrence = input.kind === "occurrence";
     const commentless = input.kind === "orphan" && commentlessLegacyOrphan(mapping);
+    // Expired-series retirement can recover missing comment/version fields
+    // from one exact provider comment, verified by the caller under the lease.
+    const expired = input.kind === "expired";
     const exactOccurrenceMapRow = (row: Record<string, unknown> | undefined) => Boolean(row
       && eligibleHistoricalOccurrenceMapRow(row,mapping));
     if ((!absentMapping && !rowValues.every(row => completed
       ? (freshTerminal && !row || Boolean(row && eligibleStandaloneMapRow(row, mapping))) : occurrence ? !row || exactOccurrenceMapRow(row)
         : commentless ? commentlessOrphanRow(row,mapping) : same(row)))
-      || !commentless && (!mapping.projectCommentId || !mapping.mappingRevision)) return undefined;
+      || !commentless && !expired && (!mapping.projectCommentId || !mapping.mappingRevision)) return undefined;
     const snapshot: RetirementSnapshot = { eventUpdatedAt: rowValues[0]?.updatedAt as string|null|undefined ?? null,
       taskUpdatedAt: rowValues[1]?.updatedAt as string|null|undefined ?? null,
       ownerUpdatedAt: rowValues[2]?.updatedAt as string|null|undefined ?? null,
@@ -2907,15 +2910,21 @@ export class StateRepository {
     if (versions.some(version => !version)) return false;
     const values: Record<string, unknown> = {
       ":profile": mapping.profile, ":task": mapping.taskId, ":event": mapping.eventId,
-      ":project": mapping.projectId || "", ":comment": mapping.projectCommentId || "",
-      ":revision": mapping.mappingRevision || 0, ":updated": mapping.updatedAt,
+      ":project": mapping.projectId || "", ":updated": mapping.updatedAt,
     };
     const fields = ["profile", "taskId", "eventId", "projectId", "projectCommentId", "mappingRevision",
       "calendarId", "recurrenceOwner", "recurrenceId", "seriesId", "masterEventId", "activeInstanceId",
       "originalStart", "activeEffectiveStart", "calendarProgressVersion", "completedThroughOriginalStart"];
     const names: Record<string, string> = { "#profile": "profile" };
     const conditions = ["#profile = :profile", "taskId = :task", "eventId = :event", "projectId = :project",
-      "projectCommentId = :comment", "mappingRevision = :revision", "updatedAt = :updated"];
+      "updatedAt = :updated"];
+    // A legacy expired mapping may not have these denormalized fields. Match
+    // their observed absence transactionally instead of substituting defaults.
+    for (const field of ["projectCommentId", "mappingRevision"] as const) {
+      const value = mapping[field];
+      if (value === undefined || value === null) conditions.push(`attribute_not_exists(${field})`);
+      else { values[`:${field}`] = value; conditions.push(`${field} = :${field}`); }
+    }
     for (const field of fields.slice(6)) {
       const value = (mapping as unknown as Record<string, unknown>)[field];
       if (value === undefined || value === null) conditions.push(`attribute_not_exists(${field})`);
