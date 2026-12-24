@@ -1069,11 +1069,10 @@ export class Synchronizer {
     return clients;
   }
 
-  /** Retire a Calendar-owned finite series after complete provider evidence
-   * proves its natural end and an exact Todoist task lookup proves no active
-   * counterpart remains. Provider objects are retained; only sync metadata,
-   * the exact project mapping comment, and attributable current state are
-   * removed. */
+  /** Retire sync metadata for a Calendar-owned finite series after complete
+   * Calendar evidence proves its natural end. Task completion is independent
+   * of whether the Calendar series has any future occurrences. Provider
+   * objects are retained. */
   private async retireNaturallyExpiredCalendarSeries(
     profile: Profile, mapping: Mapping, master: CalendarEvent, taskId: string,
     calendar: GoogleCalendar, todoist: Todoist, linkedEvents: CalendarEvent[],
@@ -1195,18 +1194,12 @@ export class Synchronizer {
     }
     const comment = await exactComment();
     if (!initial || !comment) return false;
-    try {
-      await todoist.getTask(taskId);
-      return false;
-    } catch (error) { if (![404, 410].includes(Number((error as { status?: number }).status))) throw error; }
     const token = stateAlreadyRetired ? undefined
       : await this.state.beginMappingRetirement(retirementMapping, { kind: "expired" });
     if (!stateAlreadyRetired && !token) return false;
     try {
-      // Recheck the absent task, complete Calendar inventory and exact mapping
-      // while the mapping lease prevents a concurrent writer from replacing it.
-      try { await todoist.getTask(taskId); return false; }
-      catch (error) { if (![404, 410].includes(Number((error as { status?: number }).status))) throw error; }
+      // Recheck the complete Calendar inventory and exact mapping while the
+      // mapping lease prevents a concurrent writer from replacing it.
       const before = await readSeries();
       const beforeLinked = await calendar.listLinkedEventsByTodoistTaskId(taskId, calendarId);
       const beforeComment = await exactComment();
@@ -1215,8 +1208,6 @@ export class Synchronizer {
         || linkedHasSuccessor(beforeLinked) || linkedIdentity(beforeLinked) !== linkedIdentity(linkedNow)
         || !await this.state.mutationAllowed(profile)
         || await this.state.syncBlocked(profile, { taskId, eventId: master.id })) return false;
-      try { await todoist.getTask(taskId); return false; }
-      catch (error) { if (![404, 410].includes(Number((error as { status?: number }).status))) throw error; }
       const finalLinkedBeforeRetirement = await calendar.listLinkedEventsByTodoistTaskId(taskId, calendarId);
       if (linkedHasSuccessor(finalLinkedBeforeRetirement)) return false;
       if (!stateAlreadyRetired && !await this.state.retireNaturallyExpiredSeriesMapping(retirementMapping, link!, token!)) return false;
@@ -1254,8 +1245,6 @@ export class Synchronizer {
       }
       const freshComment = await exactComment();
       if (!freshComment || freshComment.content !== comment.content) return false;
-      try { await todoist.getTask(taskId); return false; }
-      catch (error) { if (![404, 410].includes(Number((error as { status?: number }).status))) throw error; }
       const finalLinked = await calendar.listLinkedEventsByTodoistTaskId(taskId, calendarId);
       if (linkedHasSuccessor(finalLinked) || !await this.state.mutationAllowed(profile)
         || await this.state.syncBlocked(profile, { taskId, eventId: master.id })) return false;
@@ -3472,13 +3461,16 @@ export class Synchronizer {
       }
       const receivedAt = new Date().toISOString();
       let exactTask: TodoistTask | undefined;
-      let exactTaskMissing = false;
       let exactMapping = taskId ? mapped.find(mapping => mapping.taskId === taskId) : undefined;
       if (taskId) {
+        if (hasFiniteCalendarRecurrence(master) && exactMapping) {
+          const relatedCalendarEvents = await linkedCalendarEvents(taskId);
+          if (await this.retireNaturallyExpiredCalendarSeries(profile, exactMapping, master, taskId,
+            calendar, todoist, relatedCalendarEvents)) continue;
+        }
         try { exactTask = await todoist.getTask(taskId); }
         catch (error) {
           if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
-          exactTaskMissing = true;
         }
         const exactTaskIsCompleted = Boolean(exactTask && (exactTask.is_completed || exactTask.completed_at));
         const exactCompletedCorrelation = Boolean(exactTaskIsCompleted && exactTask
@@ -3491,9 +3483,6 @@ export class Synchronizer {
             && exactMapping.calendarId === profiles[profile].calendarId
             && exactMapping.taskId === taskId && exactMapping.masterEventId === master.id));
         if (exactCompletedCorrelation) {
-          // Completion is Todoist-local. An exact linked completed task is
-          // terminal evidence for this recurrence pass, not a missing task
-          // that Calendar recovery should recreate.
           recordOutcome("excluded", "completed_task", {
             provider: "calendar", id: master.id, title: master.summary || exactTask?.content,
             recurrence: master.recurrence?.join("; "), url: calendarDiagnosticUrl(master),
@@ -3503,11 +3492,6 @@ export class Synchronizer {
         }
         if (exactTask && (exactTask.is_deleted || exactTask.is_completed || exactTask.completed_at
           || profileForTodoistProject(exactTask.project_id) !== profile)) exactTask = undefined;
-      }
-      if (exactTaskMissing && !exactTask && taskId && exactMapping) {
-        const relatedCalendarEvents = await linkedCalendarEvents(taskId);
-        if (await this.retireNaturallyExpiredCalendarSeries(profile, exactMapping, master, taskId,
-          calendar, todoist, relatedCalendarEvents)) continue;
       }
       if (exactTask) {
         const verifiedPairDetail = () => ({
