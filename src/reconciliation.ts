@@ -3279,7 +3279,7 @@ export class SnapshotReconciler {
         counts,
         recurrence: auditSummary,
       });
-      return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}), ...(budgetCannotFit ? { budgetCannotFit: true } : {}) };
+      return { continuation: { ...next, ...(auditSummary ? { recurrence: auditSummary } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}), ...(budgetCannotFit ? { budgetCannotFit: true } : {}) };
     };
 
     if (!continuation || continuation.phase === "mapped") {
@@ -3362,13 +3362,14 @@ export class SnapshotReconciler {
       }
     }
 
+    const auditRecurrence = recurrence ? (({ details: _details, ...safe }: RecurrenceReconciliationSummary) => safe)(recurrence) : recurrence;
     await this.state.audit(profile, "todoist_snapshot_reconcile_completed", {
       taskCount: tasks.length,
       mappingCount: mappings.length,
       processedCandidates,
       continuationSequence: continuation?.sequence || 0,
       counts,
-      recurrence,
+      recurrence: auditRecurrence,
     });
     await this.retireVerifiedDeletedCases(profile, clients);
     await this.retireVerifiedDeletedCases(profile, clients, true);

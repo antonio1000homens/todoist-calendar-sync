@@ -132,7 +132,7 @@ export interface ReconciliationState {
   slackDecisionId?: string;
   lastProgressAt?: string;
   result?: Record<string, number>;
-  recurrenceDetails?: Array<{ category: "unsupported" | "excluded"; provider: "todoist" | "calendar"; id: string; title?: string; recurrence?: string; reason: string; url?: string }>;
+  recurrenceDetails?: Array<{ category: "unsupported" | "excluded"; provider: "todoist" | "calendar"; id: string; title?: string; recurrence?: string; reason: string; url?: string; counterpartUrl?: string }>;
   /** Monotonic compare-and-swap token for persisted reconciliation progress. */
   progressRevision?: number;
   unresolved?: number;
@@ -1080,7 +1080,10 @@ export class StateRepository {
       const detailKeys = new Set(details.map(item => `${item.category}:${item.provider}:${item.id}`));
       for (const item of recurrenceDetails) {
         const detailKey = `${item.category}:${item.provider}:${item.id}`;
-        if (!detailKeys.has(detailKey) && details.length < 50) { details.push(item); detailKeys.add(detailKey); }
+        if (!detailKeys.has(detailKey) && details.filter(detail => detail.category === item.category).length < 50) {
+          details.push(item);
+          detailKeys.add(detailKey);
+        }
       }
       const revision = current.progressRevision || 0;
       const writtenAt = now();

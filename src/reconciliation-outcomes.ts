@@ -45,11 +45,16 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
           const title = slackSafe(short(item.title || `${item.provider} item ${item.id}`, 120));
           const url = safeProviderUrl(item.url, item.provider);
           const linked = url ? `<${url}|${title}>` : title;
+          const counterpartProvider = item.provider === "calendar" ? "todoist" : "calendar";
+          const counterpartUrl = safeProviderUrl(item.counterpartUrl, counterpartProvider);
+          const counterpart = counterpartUrl ? ` · <${counterpartUrl}|${counterpartProvider}>` : "";
           const recurrence = item.recurrence ? ` — ${slackSafe(short(item.recurrence, 90))}` : "";
-          lines.push(`• ${linked} (${item.provider} ${slackSafe(short(item.id, 80))})${recurrence}: ${slackSafe(short(item.reason, 100))}`);
+          lines.push(`• ${linked} (${item.provider} ${slackSafe(short(item.id, 80))})${counterpart}${recurrence}: ${slackSafe(short(item.reason, 100))}`);
         }
-        const omitted = Math.max(0, (counts[key] || 0) - shown.length);
-        if (omitted) lines.push(`• ${omitted} additional ${category} recurrence item(s) omitted`);
+        const omitted = details.length - shown.length;
+        if (omitted) lines.push(`• ${omitted} additional ${category} recurrence detail(s) omitted`);
+        if ((counts[key] || 0) > details.length)
+          lines.push("• Some outcomes may share an item or have unavailable details.");
       }
     }
   }
@@ -67,8 +72,17 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
   } else if (runStatus === "succeeded") {
     lines.push("*No action required for this run.*");
   }
-  const message = lines.join("\n");
-  return message.length <= 3500 ? message : `${message.slice(0, 3460)}\n• Additional summary text omitted to fit Slack message limit`;
+  const overflowNotice = "• Additional recurrence details omitted to fit Slack message limit";
+  let omittedForSize = false;
+  while (lines.join("\n").length + (omittedForSize ? overflowNotice.length + 1 : 0) > 3500) {
+    let detailIndex = lines.length - 1;
+    while (detailIndex >= 0 && (!lines[detailIndex].startsWith("• ") || lines[detailIndex].includes("omitted"))) detailIndex--;
+    if (detailIndex < 0) break;
+    lines.splice(detailIndex, 1);
+    omittedForSize = true;
+  }
+  if (omittedForSize) lines.splice(lines.length - 1, 0, overflowNotice);
+  return lines.join("\n");
 }
 
 function slackSafe(value: string): string { return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }

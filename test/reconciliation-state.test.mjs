@@ -101,6 +101,22 @@ test('reconciliation progress checkpoint replay and concurrent redelivery count 
   assert.equal(db.get('RECONCILE#home').progressRevision, 2);
 });
 
+test('recurrence details are deduplicated, capped per category and retained in the outcome', async (t) => {
+  const db = reconciliationDatabase(t, [run()]);
+  const state = new StateRepository();
+  const details = Array.from({ length: 52 }, (_, index) => ({
+    category: 'unsupported', provider: 'todoist', id: `task-${index}`, reason: 'unsupported',
+  }));
+  details.push({ category: 'excluded', provider: 'calendar', id: 'master', reason: 'completed', counterpartUrl: 'https://app.todoist.com/app/task/verified' });
+  await state.addReconciliationProgress('home', 'old', { recurrence_unsupported: 52, recurrence_excluded: 1 }, undefined, details);
+  await state.addReconciliationProgress('home', 'old', {}, undefined, [details[0], details[52]]);
+  const saved = db.get('RECONCILE#home');
+  assert.equal(saved.recurrenceDetails.filter(item => item.category === 'unsupported').length, 50);
+  assert.equal(saved.recurrenceDetails.filter(item => item.category === 'excluded').length, 1);
+  await state.completeReconciliation('home', 'old', 0, saved.result);
+  assert.deepEqual(db.get('RECONCILE_OUTCOME#home', 'old').recurrenceDetails, saved.recurrenceDetails);
+});
+
 test('scheduled reconciliation records operational completion without creating a Slack notification', async (t) => {
   const db = reconciliationDatabase(t, [run({ reason: 'scheduled', requester: 'scheduler' })]);
   await new StateRepository().completeReconciliation('home', 'old', 0, { scanned: 12 });

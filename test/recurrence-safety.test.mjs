@@ -1659,6 +1659,13 @@ test("an exact legacy one-off link to an unsupported Calendar rule is non-blocki
   assert.equal(result.unsupported, 1, JSON.stringify({ result, audits: state.audits }));
   assert.equal(result.unverified, 0);
   assert.equal(result.diagnostics.unsupported_legacy_one_off_rule, 1);
+  assert.equal(result.details.length, 1);
+  assert.equal(result.details[0].id, MASTER);
+  assert.equal(result.details[0].title, task.content);
+  assert.equal(result.details[0].recurrence, "RRULE:FREQ=HOURLY");
+  assert.match(result.details[0].url, /^https:\/\/calendar\.google\.com\//);
+  const summaryAudit = state.audits.find(entry => entry.action === "calendar_recurrence_reconciliation_summary");
+  assert.equal(summaryAudit.detail.details, undefined);
   assert.equal(clients.tasks.get(taskId).due.is_recurring, undefined);
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(clients.calendarCorrelationWrites.length, 0);
