@@ -324,6 +324,17 @@ function fakeClients(state, instances, tasks = new Map(), deltaEvent, extraEvent
       calendarUpserts.push({ id, metadataOnly: true, metadata: structuredClone(metadata) });
       return structuredClone(next);
     },
+    async updateSharedEventPropertiesIfUnchanged(id, etag, sharedChanges) {
+      const event = events.get(id);
+      if (!event || event.etag !== etag) throw Object.assign(new Error("stale shared properties"), { status: 412 });
+      const shared = { ...(event.extendedProperties?.shared || {}) };
+      for (const [key, value] of Object.entries(sharedChanges)) {
+        if (value === null) delete shared[key]; else shared[key] = value;
+      }
+      const updated = { ...event, etag: `${etag}-cleaned`, extendedProperties: { ...event.extendedProperties, shared } };
+      events.set(id, updated);
+      return structuredClone(updated);
+    },
     async upsertEvent(payload, existingId) {
       const id = existingId || payload.id || `calendar-created-${calendarUpserts.length + 1}`;
       const stored = { ...structuredClone(payload), id, status: "confirmed" };
@@ -368,7 +379,8 @@ function fakeClients(state, instances, tasks = new Map(), deltaEvent, extraEvent
     },
   };
   const todoist = {
-    async listProjectComments() { return projectComments.filter(comment => comment.is_deleted !== true).map(comment => structuredClone(comment)); },
+    async listProjectComments(projectId) { return projectComments.filter(comment => comment.project_id === projectId
+      && comment.is_deleted !== true).map(comment => structuredClone(comment)); },
     async upsertProjectComment(projectId, content, existingId) {
       const id = existingId || "provider-mapping";
       const comment = { id, project_id: projectId, content };
@@ -516,6 +528,63 @@ function todoistOwnedLink(master, active, taskId = "task-recurring") {
     updatedAt: "2026-09-06T00:00:00Z",
   };
 }
+
+test("BAU retires a naturally expired Calendar series with no active Todoist task without deleting history", async () => {
+  const taskId = "expired-calendar-task";
+  const updatedAt = "2026-12-01T10:00:00.000Z";
+  const link = { profile: PROFILE, owner: "calendar", taskId, eventId: MASTER, masterEventId: MASTER,
+    seriesId: SERIES, updatedAt };
+  const state = new FakeState(link);
+  const stateMapping = { ...mappingFromLink(link), projectId: profiles[PROFILE].todoistProjectId,
+    calendarId: profiles[PROFILE].calendarId, projectCommentId: "provider-mapping", mappingRevision: 1,
+    recurrenceOwner: "calendar" };
+  state.storeMapping(stateMapping);
+  state.beginMappingRetirement = async (_mapping, input) => { assert.equal(input.kind, "expired"); return "expired-lease"; };
+  state.endMappingRetirement = async (_taskId, token) => assert.equal(token, "expired-lease");
+  state.retireNaturallyExpiredSeriesMapping = async (mapping, observedLink, token) => {
+    assert.equal(mapping.taskId, taskId); assert.equal(observedLink.seriesId, SERIES); assert.equal(token, "expired-lease");
+    await state.deleteMapping(mapping); await state.deleteRecurrenceLink(PROFILE, SERIES); return true;
+  };
+  const shared = { syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
+    taskId, syncTaskId: taskId, syncEventId: MASTER, syncMasterEventId: MASTER, syncSeriesId: SERIES };
+  const master = { id: MASTER, iCalUID: SERIES, status: "confirmed", etag: "expired-master-v1",
+    summary: "Recurring reminder", description: "", start: { date: "2026-11-27" }, end: { date: "2026-11-28" },
+    recurrence: ["RRULE:FREQ=WEEKLY;COUNT=2"], extendedProperties: { shared } };
+  const instances = ["2026-11-27", "2026-12-04"].map((date, index) => ({ ...instance(`expired-${index}`, date, addDay(date)),
+    etag: `expired-instance-${index}`, extendedProperties: { shared: { ...shared, syncEventId: `expired-${index}` } } }));
+  const clients = fakeClients(state, instances, new Map(), undefined, [master]);
+  clients.calendar.listInstances = async masterId => instances.filter(event => event.recurringEventId === masterId)
+    .map(event => structuredClone(clients.events.get(event.id)));
+  // The exact task endpoint confirms the linked task no longer exists.
+  const originalGetTask = clients.todoist.getTask;
+  clients.todoist.getTask = async id => {
+    if (id === taskId) throw Object.assign(new Error("not found"), { status: 404 });
+    return originalGetTask(id);
+  };
+  const sync = new Synchronizer(state, undefined, async () => clients);
+  let retirementAttempted = false;
+  let retirementResult;
+  const retire = sync.retireNaturallyExpiredCalendarSeries.bind(sync);
+  sync.retireNaturallyExpiredCalendarSeries = async (...args) => { retirementAttempted = true; retirementResult = await retire(...args); return retirementResult; };
+  const result = await sync.reconcile(PROFILE);
+  assert.equal(retirementAttempted, true, JSON.stringify(clients.projectComments));
+  assert.equal(retirementResult, true, JSON.stringify({ audits: state.audits, operations: state.operations }));
+  assert.equal(result.total, 0, JSON.stringify({ result, audits: state.audits }));
+  assert.equal(result.unsupported + result.excluded + result.blocked + result.stale + result.unverified, 0);
+  assert.equal(state.mappingsByTask.has(taskId), false);
+  assert.equal(state.links.some(item => item.seriesId === SERIES), false);
+  assert.equal(clients.todoistDeletes.length, 0);
+  assert.equal(clients.todoistUpserts.length, 0);
+  assert.equal(clients.events.get(MASTER).recurrence[0], "RRULE:FREQ=WEEKLY;COUNT=2");
+  assert.equal(clients.events.get(MASTER).status, "confirmed");
+  assert.equal(clients.events.get("expired-0").status, "confirmed");
+  assert.equal(clients.events.get(MASTER).extendedProperties.shared.taskId, undefined);
+  assert.equal(clients.projectComments[0].is_deleted, true);
+  assert.equal(state.audits.filter(item => item.action === "calendar_recurrence_naturally_expired_series_retired").length, 1);
+  const repeated = await new Synchronizer(state, undefined, async () => clients).reconcile(PROFILE);
+  assert.equal(repeated.total, 0);
+  assert.equal(state.audits.filter(item => item.action === "calendar_recurrence_naturally_expired_series_retired").length, 1);
+});
 
 test("selector keeps the linked occurrence until it actually ends", () => {
   const current = instance("current", "2099-01-01", "2099-01-02");
