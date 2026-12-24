@@ -10,6 +10,7 @@ import { calendarRecurrenceMatchesTodoist, calendarRuleMatches, selectNextEffect
 import { providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { sha256 } from "../dist/security.js";
 import { SnapshotReconciler } from "../dist/reconciliation.js";
+import { formatReconciliationOutcome } from "../dist/reconciliation-outcomes.js";
 import { calendarOwnedRecurringTaskPayload, calendarOwnedTodoistRecurrence, verifiedCalendarOwnedRecurrence } from "../dist/calendar-owned-todoist-recurrence.js";
 
 const PROFILE = "home";
@@ -1666,6 +1667,14 @@ test("an exact legacy one-off link to an unsupported Calendar rule is non-blocki
   assert.match(result.details[0].url, /^https:\/\/calendar\.google\.com\//);
   const summaryAudit = state.audits.find(entry => entry.action === "calendar_recurrence_reconciliation_summary");
   assert.equal(summaryAudit.detail.details, undefined);
+  const summary = formatReconciliationOutcome({ profile: PROFILE, pending: false, generation: "test",
+    reason: "manual", requestedAt: "2099-01-01T00:00:00.000Z", status: "succeeded", unresolved: 0,
+    result: { recurrence_unsupported: result.unsupported }, recurrenceDetails: result.details });
+  assert.match(summary, /Unsupported recurrences: 1/);
+  assert.match(summary, /Hourly reminder/);
+  assert.match(summary, /RRULE:FREQ=HOURLY/);
+  assert.match(summary, /calendar\.google\.com/);
+  assert.match(summary, /No action required/);
   assert.equal(clients.tasks.get(taskId).due.is_recurring, undefined);
   assert.equal(clients.todoistUpserts.length, 0);
   assert.equal(clients.calendarCorrelationWrites.length, 0);
