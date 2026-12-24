@@ -416,6 +416,53 @@ test("explicit exclusions are reported without unresolved issues", () => {
   assert.doesNotMatch(message, /Blocked items|Action required/);
 });
 
+test("recurrence details are escaped, linked, capped, and keep the complete counts visible", () => {
+  const details = Array.from({ length: 7 }, (_, index) => ({ category: "unsupported", provider: "todoist",
+    id: `task-${index}`, title: index === 0 ? "Plan <review> & ship" : `Task ${index}`,
+    recurrence: "every 2 weeks", reason: "unsupported_rule",
+    url: `https://app.todoist.com/app/task/task-${index}` }));
+  const message = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
+    result: { recurrence_unsupported: 8, recurrence_excluded: 1 }, recurrenceDetails: [
+      ...details, { category: "excluded", provider: "calendar", id: "master", title: "Finished series",
+        recurrence: "RRULE:FREQ=WEEKLY", reason: "completed_task", url: "https://calendar.google.com/event",
+        counterpartUrl: "https://app.todoist.com/app/task/verified" },
+    ] }));
+  assert.match(message, /Unsupported recurrences: 8/);
+  assert.match(message, /<https:\/\/app\.todoist\.com\/app\/task\/task-0\|Plan &lt;review&gt; &amp; ship>/);
+  assert.match(message, /2 additional unsupported recurrence detail\(s\) omitted/);
+  assert.match(message, /Additional details may be omitted or unavailable/);
+  assert.match(message, /Excluded recurrences: 1\n• <https:\/\/calendar\.google\.com\/event\|Finished series>/);
+  assert.match(message, /<https:\/\/app\.todoist\.com\/app\/task\/verified\|todoist>/);
+  assert.match(message, /No action required for this run/);
+});
+
+test("recurrence details reject untrusted counterpart links and support legacy outcomes", () => {
+  const detail = { category: "unsupported", provider: "calendar", id: "master", reason: "unsupported",
+    url: "https://calendar.google.com/event", counterpartUrl: "https://example.com/task" };
+  const message = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
+    result: { recurrence_unsupported: 1 }, recurrenceDetails: [detail] }));
+  assert.doesNotMatch(message, /example\.com/);
+  const legacy = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
+    result: { recurrence_unsupported: 1 } }));
+  assert.match(legacy, /Unsupported recurrences: 1/);
+  assert.match(legacy, /details may be omitted or unavailable/);
+  assert.match(legacy, /No action required/);
+});
+
+test("long recurrence details preserve complete Slack links and final status", () => {
+  const details = Array.from({ length: 10 }, (_, index) => ({
+    category: index < 5 ? "unsupported" : "excluded", provider: "todoist", id: `task-${index}`,
+    title: "a".repeat(120), recurrence: "b".repeat(90), reason: "c".repeat(100),
+    url: `https://app.todoist.com/app/task/${"x".repeat(400)}${index}`,
+  }));
+  const message = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
+    result: { recurrence_unsupported: 5, recurrence_excluded: 5 }, recurrenceDetails: details }));
+  assert.ok(message.length <= 3500);
+  assert.match(message, /Additional recurrence details omitted/);
+  assert.match(message, /No action required for this run/);
+  assert.equal((message.match(/<https:/g) || []).length, (message.match(/\|[^>]*>/g) || []).length);
+});
+
 test("ambiguous candidate diagnostics are visible without making a reconciliation require review", () => {
   const message = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
     result: { unverified: 2, conflict: 0, blocked: 0 } }));

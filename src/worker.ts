@@ -279,7 +279,7 @@ async function processReconciliationInScope(
         phase: continuation?.phase || "mapped", sequence: continuation?.sequence || 0, deliveryId: delivery.id,
         afterTaskId: continuation?.afterTaskId, afterEventId: continuation?.afterEventId,
         observedAt: new Date().toISOString(),
-      });
+      }, snapshot.recurrence?.details);
       const planned = boundedBudgetContinuation(continuation,snapshot.continuation,Boolean(snapshot.budgetDeferred));
       if (!planned || snapshot.budgetCannotFit) return deferForMutationBudget("mapped_state",{continuation:snapshot.continuation});
       const next = await enqueueReconciliationContinuation(delivery, state, planned);
@@ -313,7 +313,7 @@ async function processReconciliationInScope(
     phase: continuation?.phase || "mapped", sequence: continuation?.sequence || 0, deliveryId: delivery.id,
     afterTaskId: continuation?.afterTaskId, afterEventId: continuation?.afterEventId,
     observedAt: new Date().toISOString(),
-  });
+  }, snapshot.recurrence?.details);
   if (mutationBudget.exhausted) {
     const planned=boundedBudgetContinuation(continuation,{phase:"calendar",sequence:(continuation?.sequence||0)+1},true);
     if (!planned) return deferForMutationBudget("mapped_state");

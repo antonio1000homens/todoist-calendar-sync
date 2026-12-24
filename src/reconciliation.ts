@@ -3266,16 +3266,20 @@ export class SnapshotReconciler {
     const nextSequence = (continuation?.sequence || 0) + 1;
 
     const finishChunk = async (next: ReconciliationContinuation, budgetDeferred = false, budgetCannotFit = false): Promise<SnapshotReconciliationResult> => {
+      const auditSummary = recurrence ? (({ details: _details, ...safe }: RecurrenceReconciliationSummary) => safe)(recurrence) : recurrence;
+      const auditContinuation = next.recurrence
+        ? { ...next, recurrence: (({ details: _details, ...safe }: RecurrenceReconciliationSummary) => safe)(next.recurrence) }
+        : next;
       await this.state.audit(profile, "todoist_snapshot_reconcile_chunk_completed", {
         processedCandidates,
         candidateLimit: maxCandidates,
-        continuation: next,
+        continuation: auditContinuation,
         taskCount: tasks.length,
         mappingCount: mappings.length,
         counts,
-        recurrence,
+        recurrence: auditSummary,
       });
-      return { continuation: { ...next, ...(recurrence ? { recurrence } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}), ...(budgetCannotFit ? { budgetCannotFit: true } : {}) };
+      return { continuation: { ...next, ...(auditSummary ? { recurrence: auditSummary } : {}) }, processedCandidates, counts, recurrence, ...(budgetDeferred ? { budgetDeferred: true } : {}), ...(budgetCannotFit ? { budgetCannotFit: true } : {}) };
     };
 
     if (!continuation || continuation.phase === "mapped") {
@@ -3358,13 +3362,14 @@ export class SnapshotReconciler {
       }
     }
 
+    const auditRecurrence = recurrence ? (({ details: _details, ...safe }: RecurrenceReconciliationSummary) => safe)(recurrence) : recurrence;
     await this.state.audit(profile, "todoist_snapshot_reconcile_completed", {
       taskCount: tasks.length,
       mappingCount: mappings.length,
       processedCandidates,
       continuationSequence: continuation?.sequence || 0,
       counts,
-      recurrence,
+      recurrence: auditRecurrence,
     });
     await this.retireVerifiedDeletedCases(profile, clients);
     await this.retireVerifiedDeletedCases(profile, clients, true);

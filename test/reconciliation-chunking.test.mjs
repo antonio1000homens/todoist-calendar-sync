@@ -66,7 +66,8 @@ test("snapshot reconciliation resumes after the last processed task id and does 
   const inspectedEvents = [];
   const audits = [];
   let recurrenceRuns = 0;
-  const recurrence = { total: 3, converged: 2, repaired: 0, unsupported: 1, excluded: 0, blocked: 0, stale: 0, unverified: 0 };
+  const recurrence = { total: 3, converged: 2, repaired: 0, unsupported: 1, excluded: 0, blocked: 0, stale: 0, unverified: 0,
+    details: [{ category: "unsupported", provider: "todoist", id: "private-task", title: "Private task", reason: "unsupported" }] };
 
   const state = {
     async syncBlocked() { return false; },
@@ -100,14 +101,16 @@ test("snapshot reconciliation resumes after the last processed task id and does 
   );
 
   const first = await reconciler.reconcile("home", undefined, 2);
-  assert.deepEqual(first.continuation, { sequence: 1, phase: "mapped", afterTaskId: "task-2", recurrence });
+  const { details: _details, ...continuationRecurrence } = recurrence;
+  assert.deepEqual(first.continuation, { sequence: 1, phase: "mapped", afterTaskId: "task-2", recurrence: continuationRecurrence });
+  assert.deepEqual(first.recurrence.details, recurrence.details);
   assert.equal(first.processedCandidates, 2);
   assert.equal(first.counts.recurrence_converged, 2);
   assert.equal(first.counts.recurrence_unsupported, 1);
   assert.equal(first.counts.recurrence_reported, 1);
 
   const second = await reconciler.reconcile("home", first.continuation, 2);
-  assert.deepEqual(second.continuation, { sequence: 2, phase: "mapped", afterTaskId: "task-4", recurrence });
+  assert.deepEqual(second.continuation, { sequence: 2, phase: "mapped", afterTaskId: "task-4", recurrence: continuationRecurrence });
   assert.equal(second.processedCandidates, 2);
 
   const third = await reconciler.reconcile("home", second.continuation, 2);
@@ -118,6 +121,8 @@ test("snapshot reconciliation resumes after the last processed task id and does 
   assert.deepEqual(inspectedEvents, ids.map((id) => `event-${id}`));
   assert.equal(audits.filter((entry) => entry.action === "todoist_snapshot_reconcile_chunk_completed").length, 2);
   assert.equal(audits.filter((entry) => entry.action === "todoist_snapshot_reconcile_completed").length, 1);
+  assert.equal(JSON.stringify(audits).includes("private-task"), false);
+  assert.equal(third.recurrence.details, undefined);
 });
 
 test("mapped recurring occurrence 400 fails closed with the exact item and permits a fresh reconciliation", async () => {

@@ -107,6 +107,9 @@ export interface RecurrenceReconciliationSummary {
   unverified: number;
   /** Bounded reason counters for acceptance diagnostics; never contains entity identities. */
   diagnostics?: Record<string, number>;
+  /** Bounded, run-scoped item details for informational recurrence outcomes. */
+  details?: Array<{ category: "unsupported" | "excluded"; provider: "todoist" | "calendar"; id: string;
+    title?: string; recurrence?: string; reason: string; url?: string; counterpartUrl?: string }>;
 }
 
 export interface Delivery {
