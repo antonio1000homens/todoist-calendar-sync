@@ -73,6 +73,47 @@ test("conditional-only transaction cancellation defers while unexpected transact
     { name: "ProvisionedThroughputExceededException" });
 });
 
+test("expired retirement accepts absent legacy comment metadata and fences that absence through deletion", async t => {
+  const { projectCommentId: _commentId, mappingRevision: _revision, ...legacyMapping } = mapping;
+  const currentRows = keys.map((_, index) => ({ ...legacyMapping, updatedAt: rows[index].updatedAt }));
+  let reservation;
+  const transactions = [];
+  t.mock.method(documentClient, "send", async command => {
+    if (command instanceof GetCommand) {
+      const index = keys.findIndex(key => key.pk === command.input.Key.pk && key.sk === command.input.Key.sk);
+      if (index >= 0) return { Item: currentRows[index] };
+      if (command.input.Key.pk === `MAPPING_RETIREMENT#${legacyMapping.taskId}`) return { Item: reservation };
+      return {};
+    }
+    if (command instanceof TransactWriteCommand) {
+      validateTransaction(command.input.TransactItems);
+      transactions.push(command.input.TransactItems);
+      const lock = command.input.TransactItems.find(item => item.Put?.Item.pk === `MAPPING_RETIREMENT#${legacyMapping.taskId}`);
+      if (lock) reservation = lock.Put.Item;
+      return {};
+    }
+    throw new Error(`Unexpected command ${command.constructor.name}`);
+  });
+  const token = await state.beginMappingRetirement(legacyMapping, { kind: "expired" });
+  assert.equal(typeof token, "string");
+  const reservationChecks = transactions[0].filter(item => keys.some(key =>
+    key.pk === item.ConditionCheck?.Key.pk && key.sk === item.ConditionCheck?.Key.sk));
+  assert.equal(reservationChecks.length, 3);
+  assert.ok(reservationChecks.every(item =>
+    item.ConditionCheck.ConditionExpression.includes("attribute_not_exists(#identity4)")
+      && item.ConditionCheck.ConditionExpression.includes("attribute_not_exists(#identity5)")));
+
+  const link = { profile: legacyMapping.profile, owner: "calendar", seriesId: legacyMapping.seriesId,
+    masterEventId: legacyMapping.masterEventId, taskId: legacyMapping.taskId, eventId: legacyMapping.eventId,
+    updatedAt: legacyMapping.updatedAt };
+  assert.equal(await state.retireNaturallyExpiredSeriesMapping(legacyMapping, link, token), true);
+  const deletes = transactions.at(-1).filter(item => keys.some(key =>
+    key.pk === item.Delete?.Key.pk && key.sk === item.Delete?.Key.sk));
+  assert.equal(deletes.length, 3);
+  assert.ok(deletes.every(item => item.Delete.ConditionExpression.includes("attribute_not_exists(projectCommentId)")
+    && item.Delete.ConditionExpression.includes("attribute_not_exists(mappingRevision)")));
+});
+
 
 // A mocked DynamoDB success alone would not detect the production ValidationException.
 // Check the actual emitted expressions, alias bindings and value bindings before
