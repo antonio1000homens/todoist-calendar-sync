@@ -430,7 +430,7 @@ test("recurrence details are escaped, linked, capped, and keep the complete coun
   assert.match(message, /Unsupported recurrences: 8/);
   assert.match(message, /<https:\/\/app\.todoist\.com\/app\/task\/task-0\|Plan &lt;review&gt; &amp; ship>/);
   assert.match(message, /2 additional unsupported recurrence detail\(s\) omitted/);
-  assert.match(message, /Some outcomes may share an item or have unavailable details/);
+  assert.match(message, /Additional details may be omitted or unavailable/);
   assert.match(message, /Excluded recurrences: 1\n• <https:\/\/calendar\.google\.com\/event\|Finished series>/);
   assert.match(message, /<https:\/\/app\.todoist\.com\/app\/task\/verified\|todoist>/);
   assert.match(message, /No action required for this run/);
@@ -445,7 +445,7 @@ test("recurrence details reject untrusted counterpart links and support legacy o
   const legacy = formatReconciliationOutcome(run({ pending: false, status: "succeeded", unresolved: 0,
     result: { recurrence_unsupported: 1 } }));
   assert.match(legacy, /Unsupported recurrences: 1/);
-  assert.match(legacy, /unavailable details/);
+  assert.match(legacy, /details may be omitted or unavailable/);
   assert.match(legacy, /No action required/);
 });
 

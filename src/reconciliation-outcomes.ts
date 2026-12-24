@@ -54,7 +54,7 @@ export function formatReconciliationOutcome(run: ReconciliationState): string {
         const omitted = details.length - shown.length;
         if (omitted) lines.push(`• ${omitted} additional ${category} recurrence detail(s) omitted`);
         if ((counts[key] || 0) > details.length)
-          lines.push("• Some outcomes may share an item or have unavailable details.");
+          lines.push("• Additional details may be omitted or unavailable, or outcomes may share an item.");
       }
     }
   }
