@@ -529,7 +529,7 @@ function todoistOwnedLink(master, active, taskId = "task-recurring") {
   };
 }
 
-test("BAU retires a naturally expired Calendar series with no active Todoist task without deleting history", async () => {
+for (const completed of [false, true]) test(`BAU retires an expired series with a past Todoist task (${completed ? "completed" : "open"}) without deleting history`, async () => {
   const taskId = "expired-calendar-task";
   const updatedAt = "2026-12-01T10:00:00.000Z";
   const link = { profile: PROFILE, owner: "calendar", taskId, eventId: MASTER, masterEventId: MASTER,
@@ -555,20 +555,25 @@ test("BAU retires a naturally expired Calendar series with no active Todoist tas
   const clients = fakeClients(state, instances, new Map(), undefined, [master]);
   clients.calendar.listInstances = async masterId => instances.filter(event => event.recurringEventId === masterId)
     .map(event => structuredClone(clients.events.get(event.id)));
-  // The exact task endpoint confirms the linked task no longer exists.
+  const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId, content: "Recurring reminder",
+    description: "", is_completed: completed, ...(completed ? { completed_at: "2026-12-05T00:00:00Z" } : {}),
+    updated_at: "2026-12-05T00:00:00Z" };
   const originalGetTask = clients.todoist.getTask;
+  let taskLookups = 0;
   clients.todoist.getTask = async id => {
-    if (id === taskId) throw Object.assign(new Error("not found"), { status: 404 });
-    return originalGetTask(id);
+    if (id !== taskId) return originalGetTask(id);
+    taskLookups++;
+    return structuredClone(task);
   };
   const sync = new Synchronizer(state, undefined, async () => clients);
   let retirementAttempted = false;
-  let retirementResult;
+  const retirementResults = [];
   const retire = sync.retireNaturallyExpiredCalendarSeries.bind(sync);
-  sync.retireNaturallyExpiredCalendarSeries = async (...args) => { retirementAttempted = true; retirementResult = await retire(...args); return retirementResult; };
+  sync.retireNaturallyExpiredCalendarSeries = async (...args) => { retirementAttempted = true; const result = await retire(...args); retirementResults.push(result); return result; };
   const result = await sync.reconcile(PROFILE);
   assert.equal(retirementAttempted, true, JSON.stringify(clients.projectComments));
-  assert.equal(retirementResult, true, JSON.stringify({ audits: state.audits, operations: state.operations }));
+  assert.deepEqual(retirementResults, [true], JSON.stringify({ audits: state.audits, operations: state.operations }));
+  assert.equal(taskLookups, 0, "natural expiry is decided before any task status lookup");
   assert.equal(result.total, 0, JSON.stringify({ result, audits: state.audits }));
   assert.equal(result.unsupported + result.excluded + result.blocked + result.stale + result.unverified, 0);
   assert.equal(state.mappingsByTask.has(taskId), false);
