@@ -1081,7 +1081,7 @@ export class Synchronizer {
     const calendarId = profiles[profile].calendarId;
     if (mapping.profile !== profile || mapping.projectId !== projectId
       || mapping.calendarId && mapping.calendarId !== calendarId
-      || mapping.taskId !== taskId || mapping.eventId !== master.id || mapping.masterEventId !== master.id
+      || mapping.taskId !== taskId || !mapping.eventId || mapping.masterEventId !== master.id
       || mapping.seriesId !== (master.iCalUID || master.id)
       || mapping.projectCommentId !== undefined && mapping.projectCommentId !== null && !mapping.projectCommentId
       || mapping.mappingRevision !== undefined && mapping.mappingRevision !== null
@@ -1103,7 +1103,8 @@ export class Synchronizer {
     const stateAlreadyRetired = !owner && !link;
     if (!stateAlreadyRetired && (!owner || !link)) return false;
     const retirementMapping = owner || mapping;
-    if (!stateAlreadyRetired && (owner!.profile !== profile || owner!.taskId !== mapping.taskId || owner!.eventId !== mapping.eventId
+    if (!stateAlreadyRetired && (owner!.profile !== profile || owner!.taskId !== mapping.taskId
+      || (mapping.eventId !== master.id && owner!.eventId !== mapping.eventId)
       || owner!.updatedAt !== mapping.updatedAt
       || (owner!.projectCommentId !== mapping.projectCommentId && owner!.projectCommentId !== undefined
         && owner!.projectCommentId !== null)
@@ -1112,7 +1113,7 @@ export class Synchronizer {
       || owner!.seriesId !== mapping.seriesId
       || owner!.masterEventId !== mapping.masterEventId
       || link!.owner !== "calendar" || link!.profile !== profile || link!.taskId !== taskId
-      || link!.eventId !== master.id || link!.seriesId !== mapping.seriesId || link!.masterEventId !== master.id
+      || link!.eventId !== owner!.eventId || link!.seriesId !== mapping.seriesId || link!.masterEventId !== master.id
       || !link!.updatedAt)) return false;
     const masterShared = master.extendedProperties?.shared || {};
     const masterOwners = [masterShared.taskId, masterShared.syncTaskId].filter((id): id is string => Boolean(id));
@@ -1162,6 +1163,15 @@ export class Synchronizer {
       if (exceptions.some(event => event.recurringEventId !== master.id || !byId.has(event.id)
         || fingerprint(byId.get(event.id)!) !== fingerprint(event))) return undefined;
       const combined = [...byId.values()];
+      // Legacy mappings can point to an occurrence. Verify that exact ID is
+      // part of this master's complete inventory on every read, including
+      // the recheck under the retirement lease.
+      const occurrenceId = retirementMapping.eventId;
+      if (occurrenceId !== master.id) {
+        const occurrence = combined.find(event => event.id === occurrenceId);
+        if (!occurrence || occurrence.recurringEventId !== master.id || occurrence.status !== "confirmed"
+          || !occurrence.etag) return undefined;
+      }
       if ([liveMaster, ...combined].some(hasLineageEvidence)) return undefined;
       if (!finiteCalendarRecurrenceBoundaryElapsed(liveMaster, combined, Date.now(), timeZone)
         || !finiteSeriesHasNoFutureLiveInstances(liveMaster, combined, Date.now(), timeZone)) return undefined;
@@ -1190,7 +1200,7 @@ export class Synchronizer {
           || entry.comment.project_id !== projectId
           || entry.comment.task_id || entry.comment.is_deleted || entry.payload.profile !== profile
           || entry.payload.projectId !== projectId || entry.payload.taskId !== taskId
-          || entry.payload.eventId !== master.id || entry.payload.seriesId !== mapping.seriesId
+          || entry.payload.eventId !== mapping.eventId || entry.payload.seriesId !== mapping.seriesId
           || entry.payload.masterEventId !== master.id || entry.payload.updatedAt !== mapping.updatedAt) return undefined;
         found = { id: entry.comment.id, content: entry.comment.content || "" };
       }
