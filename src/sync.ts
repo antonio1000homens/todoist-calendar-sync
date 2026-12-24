@@ -2704,7 +2704,8 @@ export class Synchronizer {
             ...(detail.recurrence ? { recurrence: detail.recurrence.slice(0, 200) } : {}),
             ...(detail.url && detail.url.length <= 500 ? { url: detail.url } : {}),
             ...(detail.counterpartUrl && detail.counterpartUrl.length <= 500 ? { counterpartUrl: detail.counterpartUrl } : {}),
-            reason: recurrenceDetailReason(reason || (pendingDiagnosticOutcome === outcome ? pendingDiagnosticReasons.join(", ") : "recurrence was excluded during reconciliation")).slice(0, 160) });
+            reason: recurrenceDetailReason(reason || (pendingDiagnosticOutcome === outcome && pendingDiagnosticReasons.length
+              ? pendingDiagnosticReasons.join(", ") : "Reason unavailable")).slice(0, 160) });
         }
       }
       if (reason && (outcome === "unsupported" || outcome === "stale" || outcome === "unverified"))
