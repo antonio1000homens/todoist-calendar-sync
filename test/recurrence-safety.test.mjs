@@ -529,10 +529,10 @@ function todoistOwnedLink(master, active, taskId = "task-recurring") {
   };
 }
 
-for (const completed of [false, true]) for (const legacyMetadata of [false, true]) test(`BAU retires an expired series with a past Todoist task (${completed ? "completed" : "open"}${legacyMetadata ? ", legacy mapping metadata" : ""}) without deleting history`, async () => {
+for (const completed of [false, true]) for (const legacyMetadata of [false, true]) for (const occurrenceLinked of [false, true]) for (const invalidOccurrence of occurrenceLinked ? ["", "missing", "wrong parent", "missing etag"] : [""]) test(`BAU handles an expired series (${completed ? "completed" : "open"}${legacyMetadata ? ", legacy metadata" : ""}${occurrenceLinked ? ", occurrence linked" : ""}${invalidOccurrence ? `, ${invalidOccurrence}` : ""})`, async () => {
   const taskId = "expired-calendar-task";
   const updatedAt = "2026-12-01T10:00:00.000Z";
-  const link = { profile: PROFILE, owner: "calendar", taskId, eventId: MASTER, masterEventId: MASTER,
+  const link = { profile: PROFILE, owner: "calendar", taskId, eventId: occurrenceLinked ? "expired-0" : MASTER, masterEventId: MASTER,
     seriesId: SERIES, updatedAt };
   const state = new FakeState(link);
   const stateMapping = { ...mappingFromLink(link), projectId: profiles[PROFILE].todoistProjectId,
@@ -557,8 +557,13 @@ for (const completed of [false, true]) for (const legacyMetadata of [false, true
   const instances = ["2026-11-27", "2026-12-04"].map((date, index) => ({ ...instance(`expired-${index}`, date, addDay(date)),
     etag: `expired-instance-${index}`, extendedProperties: { shared: { ...shared, syncEventId: `expired-${index}` } } }));
   const clients = fakeClients(state, instances, new Map(), undefined, [master]);
-  clients.calendar.listInstances = async masterId => instances.filter(event => event.recurringEventId === masterId)
-    .map(event => structuredClone(clients.events.get(event.id)));
+  clients.calendar.listInstances = async masterId => instances.filter(event => event.recurringEventId === masterId && (invalidOccurrence !== "missing" || event.id !== "expired-0"))
+    .map(event => {
+      const current = structuredClone(clients.events.get(event.id));
+      if (event.id === "expired-0" && invalidOccurrence === "wrong parent") current.recurringEventId = "other-master";
+      if (event.id === "expired-0" && invalidOccurrence === "missing etag") delete current.etag;
+      return current;
+    });
   const task = { id: taskId, project_id: profiles[PROFILE].todoistProjectId, content: "Recurring reminder",
     description: "", is_completed: completed, ...(completed ? { completed_at: "2026-12-05T00:00:00Z" } : {}),
     updated_at: "2026-12-05T00:00:00Z" };
@@ -576,6 +581,12 @@ for (const completed of [false, true]) for (const legacyMetadata of [false, true
   sync.retireNaturallyExpiredCalendarSeries = async (...args) => { retirementAttempted = true; const result = await retire(...args); retirementResults.push(result); return result; };
   const result = await sync.reconcile(PROFILE);
   assert.equal(retirementAttempted, true, JSON.stringify(clients.projectComments));
+  if (invalidOccurrence) {
+    assert.deepEqual(retirementResults, [false]);
+    assert.equal(state.mappingsByTask.has(taskId), true);
+    assert.equal(clients.projectComments[0].is_deleted, undefined);
+    return;
+  }
   assert.deepEqual(retirementResults, [true], JSON.stringify({ audits: state.audits, operations: state.operations }));
   assert.equal(taskLookups, 0, "natural expiry is decided before any task status lookup");
   assert.equal(result.total, 0, JSON.stringify({ result, audits: state.audits }));
