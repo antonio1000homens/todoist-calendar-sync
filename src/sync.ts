@@ -2808,6 +2808,89 @@ export class Synchronizer {
         continue;
       }
       const legacy = mappingFromProjectMappingComment(entries[0]);
+      // The stable Mapping projection intentionally omits transient occurrence
+      // fields. Read these only from the raw, parsed provider comment for this
+      // narrowly guarded migration path.
+      const legacyPayload = entries[0].payload;
+      if (legacy.seriesId === taskId && !legacy.masterEventId
+        && legacy.eventId === legacyPayload.activeInstanceId
+        && legacyPayload.originalStart && legacyPayload.activeEffectiveStart) {
+        const legacyOccurrence = { ...legacy, activeInstanceId: legacyPayload.activeInstanceId,
+          originalStart: legacyPayload.originalStart, activeEffectiveStart: legacyPayload.activeEffectiveStart };
+        // Older Todoist-owned series comments can point at their original
+        // standalone Calendar event. Promote only when exact provider
+        // ownership and the due cadence prove its DTSTART is the real anchor.
+        try {
+          const [task, event, comment] = await Promise.all([
+            todoist.getTask(taskId), calendar.getEvent(legacyOccurrence.eventId), todoist.getComment(entries[0].comment.id),
+          ]);
+          const shared = event.extendedProperties?.shared || {};
+          const due = task.due?.date;
+          const expectedRule = task.due?.is_recurring ? todoistRecurrenceToRrule(task) : undefined;
+          const todoistSemantic = expectedRule && due
+            ? classifyTodoistRule(todoistRecurrenceKey(task) || "", { start: due }).semantic : undefined;
+          const calendarSemantic = expectedRule && event.start?.date
+            ? classifyCalendarRule(expectedRule, { start: event.start.date }).semantic : undefined;
+          const phaseVerified = Boolean(due && todoistSemantic && calendarSemantic
+            && recurrenceCadenceMatchesAtDate(calendarSemantic, todoistSemantic, due));
+          const parsed = parseMappingComment(comment);
+          const sameComment = Boolean(parsed && !("error" in parsed)
+            && comment.id === legacy.projectCommentId && comment.project_id === projectId
+            && parsed.payload.taskId === taskId && parsed.payload.eventId === legacyOccurrence.eventId
+            && parsed.payload.mappingRevision === legacy.mappingRevision
+            && parsed.payload.updatedAt === legacy.updatedAt);
+          const competingMapping = providerMappings.some(entry => entry.payload.taskId !== taskId
+            && (entry.payload.eventId === event.id || entry.payload.masterEventId === event.id
+              || entry.payload.seriesId === taskId));
+          const exactPair = event.id === legacy.eventId && Boolean(event.etag) && event.status === "confirmed"
+            && !event.recurrence?.length && !event.recurringEventId && Boolean(event.start?.date)
+            && legacyOccurrence.originalStart === event.start?.date && legacyOccurrence.activeEffectiveStart === event.start?.date
+            && task.id === taskId && task.project_id === projectId && task.due?.is_recurring
+            && !task.is_deleted && !task.is_completed && !task.completed_at
+            && normalizedText(event.summary) === normalizedText(task.content)
+            && normalizedDescription(event.description) === normalizedDescription(task.description)
+            && shared.syncSchemaVersion === "2" && shared.syncProfile === profile
+            && shared.syncCalendarId === profiles[profile].calendarId
+            && shared.taskId === taskId && shared.syncTaskId === taskId
+            && shared.syncEventId === event.id && shared.syncSeriesId === taskId
+            && !shared.syncMasterEventId && sameComment && !competingMapping && phaseVerified;
+          if (exactPair && expectedRule && !await this.state.syncBlocked(profile, { taskId, eventId: event.id })
+            && await this.state.mutationAllowed(profile)) {
+            const [freshTask, freshEvent, freshComment] = await Promise.all([
+              todoist.getTask(taskId), calendar.getEvent(event.id), todoist.getComment(comment.id),
+            ]);
+            const freshParsed = parseMappingComment(freshComment);
+            if (freshEvent.etag === event.etag && freshEvent.status === "confirmed"
+              && !freshEvent.recurrence?.length && !freshEvent.recurringEventId
+              && freshTask.updated_at === task.updated_at && freshTask.due?.date === due
+              && freshTask.due?.string === task.due?.string
+              && todoistRecurrenceToRrule(freshTask) === expectedRule
+              && freshParsed && !("error" in freshParsed) && freshComment.id === comment.id
+              && freshParsed.payload.mappingRevision === legacy.mappingRevision
+              && freshParsed.payload.updatedAt === legacy.updatedAt) {
+              const { activeInstanceId: _activeInstanceId, originalStart: _originalStart,
+                activeEffectiveStart: _activeEffectiveStart, ...stableLegacy } = legacyOccurrence;
+              const promoted: Mapping = {
+                ...stableLegacy, profile, projectId, calendarId: profiles[profile].calendarId,
+                eventId: event.id, masterEventId: event.id, seriesId: taskId,
+                updatedAt: new Date().toISOString(),
+              };
+              const saved = await this.persistProviderMapping(promoted, todoist, undefined, legacy);
+              if (saved.eventId === event.id && saved.masterEventId === event.id && saved.seriesId === taskId
+                && !saved.activeInstanceId && !saved.originalStart && !saved.activeEffectiveStart) {
+                await this.state.recordMutation(profile);
+                promotedLegacyTaskIds.add(taskId);
+                await this.state.audit(profile, "todoist_recurrence_flattened_anchor_mapping_promoted", {
+                  taskId, masterEventId: event.id,
+                });
+              }
+            }
+          }
+        } catch (error) {
+          if (![404, 410].includes(Number((error as { status?: number }).status))) throw error;
+        }
+        continue;
+      }
       if (legacy.seriesId || legacy.masterEventId) continue;
       if (!/_\d{8}(?:T\d{6}Z)?$/.test(legacy.eventId)) continue;
       let occurrence: CalendarEvent;

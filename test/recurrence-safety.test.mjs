@@ -503,6 +503,49 @@ test("reconciliation restores a missing six-week Calendar rule on its verified m
   assert.equal(clients.events.get(MASTER).recurrence[0], "RRULE:FREQ=WEEKLY;INTERVAL=6;BYDAY=WE");
 });
 
+test("reconciliation promotes the verified legacy anchor mapping before repairing its missing rule", async () => {
+  const taskId = "six-week-wednesday-legacy-task";
+  const task = {
+    id: taskId, project_id: profiles[PROFILE].todoistProjectId, content: "Change beds and towels", description: "",
+    due: { date: "2026-12-09", string: "every 6 weeks Wed", is_recurring: true },
+    updated_at: "2026-12-18T09:00:00Z",
+  };
+  const master = {
+    id: MASTER, iCalUID: SERIES, etag: "legacy-missing-rule-v1", status: "confirmed",
+    summary: task.content, description: "", start: { date: "2026-10-28" }, end: { date: "2026-10-29" },
+    extendedProperties: { shared: {
+      syncSchemaVersion: "2", syncProfile: PROFILE, syncCalendarId: profiles[PROFILE].calendarId,
+      taskId, syncTaskId: taskId, syncEventId: MASTER, syncSeriesId: taskId,
+    } },
+  };
+  const state = new FakeState({ profile: PROFILE, taskId, eventId: MASTER, seriesId: taskId,
+    activeInstanceId: MASTER, originalStart: "2026-10-28", activeEffectiveStart: "2026-10-28",
+    owner: "todoist", updatedAt: "2026-12-18T09:00:00Z" });
+  const clients = fakeClients(state, [], new Map([[taskId, task]]), undefined, [master]);
+  clients.projectComments[0].content = ["todoist-calendar-sync:mapping:v2", JSON.stringify({
+    schemaVersion: 2, profile: PROFILE, projectId: profiles[PROFILE].todoistProjectId,
+    taskId, eventId: MASTER, seriesId: taskId, activeInstanceId: MASTER,
+    originalStart: "2026-10-28", activeEffectiveStart: "2026-10-28",
+    mappingRevision: 1, updatedAt: "2026-12-18T09:00:00Z",
+  })].join("\n");
+  const sync = new Synchronizer(state, undefined, async () => clients);
+
+  const first = await sync.reconcile(PROFILE);
+  assert.equal(first.repaired, 1, JSON.stringify({ first, audits: state.audits }));
+  assert.deepEqual(clients.events.get(MASTER).recurrence,
+    ["RRULE:FREQ=WEEKLY;INTERVAL=6;BYDAY=WE"]);
+  assert.equal(clients.calendarUpserts.length, 1);
+  const mapping = parseMappingComment(clients.projectComments[0]);
+  assert.equal(mapping.payload.masterEventId, MASTER);
+  assert.equal(mapping.payload.calendarId, profiles[PROFILE].calendarId);
+  assert.equal(mapping.payload.activeInstanceId, undefined);
+  assert.equal(mapping.payload.originalStart, undefined);
+
+  const second = await sync.reconcile(PROFILE);
+  assert.equal(second.repaired, 0);
+  assert.equal(clients.calendarUpserts.length, 1, "a repeat pass performs no additional Calendar write");
+});
+
 function todoistOwnedLink(master, active, taskId = "task-recurring") {
   return {
     profile: PROFILE,
