@@ -587,6 +587,8 @@ for (const completed of [false, true]) for (const legacyMetadata of [false, true
   assert.equal(retirementAttempted, true, JSON.stringify(clients.projectComments));
   if (invalidOccurrence) {
     assert.deepEqual(retirementResults, [false]);
+    assert.ok(state.audits.some(item => item.action === "calendar_recurrence_natural_expiry_deferred"
+      && item.detail.reason === "series_inventory_or_boundary_unverified"));
     assert.equal(state.mappingsByTask.has(taskId), true);
     assert.equal(clients.projectComments[0].is_deleted, undefined);
     return;

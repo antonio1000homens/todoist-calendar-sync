@@ -1079,6 +1079,12 @@ export class Synchronizer {
   ): Promise<boolean> {
     const projectId = profiles[profile].todoistProjectId;
     const calendarId = profiles[profile].calendarId;
+    const decline = async (reason: string): Promise<false> => {
+      await this.state.audit(profile, "calendar_recurrence_natural_expiry_deferred", {
+        taskId, masterEventId: master.id, reason,
+      });
+      return false;
+    };
     if (mapping.profile !== profile || mapping.projectId !== projectId
       || mapping.calendarId && mapping.calendarId !== calendarId
       || mapping.taskId !== taskId || !mapping.eventId || mapping.masterEventId !== master.id
@@ -1092,7 +1098,7 @@ export class Synchronizer {
       || !master.etag || typeof calendar.listInstances !== "function"
       || typeof calendar.listExplicitSeriesExceptions !== "function" || typeof calendar.getTimeZone !== "function"
       || typeof calendar.updateSharedEventPropertiesIfUnchanged !== "function"
-      || typeof calendar.listLinkedEventsByTodoistTaskId !== "function") return false;
+      || typeof calendar.listLinkedEventsByTodoistTaskId !== "function") return decline("initial_identity_or_provider_capability");
     const expectedProjectCommentId = typeof mapping.projectCommentId === "string" && mapping.projectCommentId.length > 0
       ? mapping.projectCommentId : undefined;
     const expectedMappingRevision = typeof mapping.mappingRevision === "number"
@@ -1101,7 +1107,7 @@ export class Synchronizer {
     const owner = await this.state.getMappingByTask(profile, taskId);
     const link = await this.state.getRecurrenceLink(profile, mapping.seriesId);
     const stateAlreadyRetired = !owner && !link;
-    if (!stateAlreadyRetired && (!owner || !link)) return false;
+    if (!stateAlreadyRetired && (!owner || !link)) return decline("incomplete_state_pair");
     const retirementMapping = owner || mapping;
     if (!stateAlreadyRetired && (owner!.profile !== profile || owner!.taskId !== mapping.taskId
       || (mapping.eventId !== master.id && owner!.eventId !== mapping.eventId)
@@ -1117,14 +1123,14 @@ export class Synchronizer {
       || owner!.masterEventId !== mapping.masterEventId
       || link!.owner !== "calendar" || link!.profile !== profile || link!.taskId !== taskId
       || link!.eventId !== owner!.eventId || link!.seriesId !== mapping.seriesId || link!.masterEventId !== master.id
-      || !link!.updatedAt)) return false;
+      || !link!.updatedAt)) return decline("state_identity_mismatch");
     const masterShared = master.extendedProperties?.shared || {};
     const masterOwners = [masterShared.taskId, masterShared.syncTaskId].filter((id): id is string => Boolean(id));
     if (!stateAlreadyRetired && (!masterOwners.length || masterOwners.some(id => id !== taskId)
       || masterShared.syncProfile !== profile || masterShared.syncCalendarId !== calendarId
       || masterShared.syncMasterEventId !== master.id
       || masterShared.syncEventId !== master.id || masterShared.syncSchemaVersion !== "2"
-      || masterShared.syncSeriesId !== mapping.seriesId && masterShared.syncSeriesId !== taskId)) return false;
+      || masterShared.syncSeriesId !== mapping.seriesId && masterShared.syncSeriesId !== taskId)) return decline("master_correlation_mismatch");
     const linkedIdentity = (events: CalendarEvent[]) => JSON.stringify(events.map(event => [event.id, event.etag || null,
       event.status, event.recurringEventId || null]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
     const linkedNow = await calendar.listLinkedEventsByTodoistTaskId(taskId, calendarId);
@@ -1138,7 +1144,7 @@ export class Synchronizer {
       return (shared.taskId === taskId || shared.syncTaskId === taskId)
         && (event.id !== master.id && event.recurringEventId !== master.id);
     });
-    if (linkedAtStart || linkedHasSuccessor(linkedNow)) return false;
+    if (linkedAtStart || linkedHasSuccessor(linkedNow)) return decline("linked_successor");
     const hasLineageEvidence = (event: CalendarEvent) => {
       const shared = event.extendedProperties?.shared || {};
       const owners = [shared.taskId, shared.syncTaskId].filter((value): value is string => Boolean(value));
@@ -1222,10 +1228,11 @@ export class Synchronizer {
       throw error;
     }
     const comment = await exactComment();
-    if (!initial || !comment) return false;
+    if (!initial) return decline("series_inventory_or_boundary_unverified");
+    if (!comment) return decline("project_comment_unverified");
     const token = stateAlreadyRetired ? undefined
       : await this.state.beginMappingRetirement(retirementMapping, { kind: "expired" });
-    if (!stateAlreadyRetired && !token) return false;
+    if (!stateAlreadyRetired && !token) return decline("retirement_reservation_rejected");
     try {
       // Recheck the complete Calendar inventory and exact mapping while the
       // mapping lease prevents a concurrent writer from replacing it.
