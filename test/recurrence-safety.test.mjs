@@ -557,6 +557,10 @@ for (const completed of [false, true]) for (const legacyMetadata of [false, true
   const instances = ["2026-11-27", "2026-12-04"].map((date, index) => ({ ...instance(`expired-${index}`, date, addDay(date)),
     etag: `expired-instance-${index}`, extendedProperties: { shared: { ...shared, syncEventId: `expired-${index}` } } }));
   const clients = fakeClients(state, instances, new Map(), undefined, [master]);
+  if (occurrenceLinked) {
+    // Legacy state predates the independently updated provider comment.
+    state.storeMapping({ ...stateMapping, updatedAt: "2026-11-19T10:00:00.000Z" });
+  }
   clients.calendar.listInstances = async masterId => instances.filter(event => event.recurringEventId === masterId && (invalidOccurrence !== "missing" || event.id !== "expired-0"))
     .map(event => {
       const current = structuredClone(clients.events.get(event.id));

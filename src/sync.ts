@@ -1105,7 +1105,10 @@ export class Synchronizer {
     const retirementMapping = owner || mapping;
     if (!stateAlreadyRetired && (owner!.profile !== profile || owner!.taskId !== mapping.taskId
       || (mapping.eventId !== master.id && owner!.eventId !== mapping.eventId)
-      || owner!.updatedAt !== mapping.updatedAt
+      // The provider comment and legacy state may have independent versions.
+      // The retirement lease and conditional deletes fence the state version;
+      // exactComment separately rechecks the provider comment version.
+      || !owner!.updatedAt || !Number.isFinite(Date.parse(owner!.updatedAt))
       || (owner!.projectCommentId !== mapping.projectCommentId && owner!.projectCommentId !== undefined
         && owner!.projectCommentId !== null)
       || (owner!.mappingRevision !== mapping.mappingRevision && owner!.mappingRevision !== undefined
