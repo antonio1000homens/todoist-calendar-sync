@@ -253,11 +253,17 @@ const retirementIdentityFields = ["profile", "taskId", "eventId", "projectId", "
 type RetirementSnapshot = { eventUpdatedAt: string | null; taskUpdatedAt: string | null; ownerUpdatedAt: string | null;
   completedRows?: Array<Record<string, unknown> | null>; recurrenceRow?: Record<string, unknown> | null;
   freshTerminal?: boolean };
-function eligibleStandaloneMapRow(row: Record<string, unknown>, mapping: Mapping): boolean {
+function eligibleStandaloneMapRow(
+  row: Record<string, unknown>, mapping: Mapping, allowMissingProjectCommentId = false,
+): boolean {
   // Provider comments are authoritative; legacy revision and optional calendar
-  // identity may be older or absent. Never accept a conflicting claim.
+  // identity may be older or absent. Fresh-terminal callers have verified the
+  // current project comment, so a missing legacy comment ID may be fenced as
+  // absent; an explicit conflicting claim is never accepted.
   return row.profile === mapping.profile && row.taskId === mapping.taskId && row.eventId === mapping.eventId
-    && row.projectId === mapping.projectId && row.projectCommentId === mapping.projectCommentId
+    && row.projectId === mapping.projectId
+    && (row.projectCommentId === mapping.projectCommentId
+      || allowMissingProjectCommentId && row.projectCommentId === undefined)
     && (row.calendarId === undefined || row.calendarId === mapping.calendarId
       || mapping.calendarId === undefined && row.calendarId === profiles[mapping.profile].calendarId)
     && (row.mappingRevision === undefined || typeof row.mappingRevision === "number"
@@ -2756,7 +2762,7 @@ export class StateRepository {
     const exactOccurrenceMapRow = (row: Record<string, unknown> | undefined) => Boolean(row
       && eligibleHistoricalOccurrenceMapRow(row,mapping));
     if ((!absentMapping && !rowValues.every(row => completed
-      ? (freshTerminal && !row || Boolean(row && eligibleStandaloneMapRow(row, mapping))) : occurrence ? !row || exactOccurrenceMapRow(row)
+      ? (freshTerminal && !row || Boolean(row && eligibleStandaloneMapRow(row, mapping, freshTerminal))) : occurrence ? !row || exactOccurrenceMapRow(row)
         : commentless ? commentlessOrphanRow(row,mapping) : same(row)))
       || !commentless && !expired && (!mapping.projectCommentId || !mapping.mappingRevision)) return undefined;
     const snapshot: RetirementSnapshot = { eventUpdatedAt: rowValues[0]?.updatedAt as string|null|undefined ?? null,
@@ -2995,7 +3001,7 @@ export class StateRepository {
         const observed = snapshot.completedRows;
         if (!Array.isArray(observed) || observed.length !== 3
           || !observed.every((entry,index) => (entry === null ? versions[index] === null : Boolean(entry
-            && (row.kind === "completed" ? eligibleStandaloneMapRow(entry, mapping)
+            && (row.kind === "completed" ? eligibleStandaloneMapRow(entry, mapping, snapshot.freshTerminal === true)
               : eligibleHistoricalOccurrenceMapRow(entry,mapping)) && entry.updatedAt === versions[index])))) return undefined;
       }
       if(row.kind==="occurrence"){

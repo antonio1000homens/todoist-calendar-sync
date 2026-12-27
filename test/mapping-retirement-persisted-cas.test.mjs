@@ -338,3 +338,62 @@ test("fresh standalone recovery ignores legacy baselines and fences partial or a
   currentRows = [{ ...m, taskId: "another-owner", updatedAt: rows[0].updatedAt }, undefined, undefined];
   assert.equal(await state.beginMappingRetirement(m, { kind: "completed", completedAt, freshTerminal: true }), undefined);
 });
+
+test("fresh-terminal retirement accepts an absent legacy project comment ID only beside its verified current mapping", async t => {
+  const m = { profile: "home", taskId: "legacy-standalone-task", eventId: "legacy-standalone-event",
+    projectId: "legacy-project", projectCommentId: "current-project-comment", mappingRevision: 13,
+    updatedAt: "2026-12-16T23:14:40.758Z" };
+  const mapKeys = [
+    { pk: `EVENT#${m.profile}#${m.eventId}`, sk: "MAP" },
+    { pk: `TASK#${m.profile}#${m.taskId}`, sk: "MAP" },
+    { pk: `TASKOWNER#${m.taskId}`, sk: "MAP" },
+  ];
+  const completedAt = "2026-12-13T16:38:35.491Z";
+  let currentRows = [];
+  const transactions = [];
+  t.mock.method(documentClient, "send", async command => {
+    if (command instanceof GetCommand) {
+      const index = mapKeys.findIndex(key => key.pk === command.input.Key.pk && key.sk === command.input.Key.sk);
+      if (index >= 0) return !currentRows[index] ? {} : { Item: currentRows[index] };
+      if (command.input.Key.pk === `COMPLETED_EVENT#${m.profile}#${m.eventId}`) return { Item: {
+        profile: m.profile, taskId: m.taskId, eventId: m.eventId, completedAt,
+      } };
+      return {};
+    }
+    if (command instanceof TransactWriteCommand) {
+      validateTransaction(command.input.TransactItems);
+      transactions.push(command.input.TransactItems);
+      return {};
+    }
+    throw new Error(`Unexpected command ${command.constructor.name}`);
+  });
+  const legacy = { profile: m.profile, taskId: m.taskId, eventId: m.eventId, projectId: m.projectId,
+    updatedAt: "2026-10-21T09:15:00.000Z" };
+  const cases = [
+    { name: "missing comment ID and revision", row: legacy, freshTerminal: true, accepted: true },
+    { name: "missing comment ID without fresh provider proof", row: legacy, freshTerminal: false, accepted: false },
+    { name: "matching comment ID and older revision", row: { ...legacy, projectCommentId: m.projectCommentId,
+      mappingRevision: 8 }, freshTerminal: true, accepted: true },
+    { name: "conflicting comment ID", row: { ...legacy, projectCommentId: "foreign-comment" }, freshTerminal: true, accepted: false },
+    { name: "newer mapping revision", row: { ...legacy, mappingRevision: 14 }, freshTerminal: true, accepted: false },
+  ];
+  for (const scenario of cases) {
+    currentRows = mapKeys.map(() => ({ ...scenario.row }));
+    const before = transactions.length;
+    const token = await state.beginMappingRetirement(m, {
+      kind: "completed", completedAt, freshTerminal: scenario.freshTerminal,
+    });
+    assert.equal(typeof token === "string", scenario.accepted,
+      `${scenario.name}; token=${String(token)}; rows=${JSON.stringify(currentRows)}; transactions=${transactions.length}`);
+    if (scenario.accepted) {
+      assert.equal(transactions.length, before + 1, scenario.name);
+      const observed = transactions.at(-1).filter(item => mapKeys.some(key =>
+        key.pk === item.ConditionCheck?.Key.pk && key.sk === item.ConditionCheck?.Key.sk));
+      assert.equal(observed.length, 3, scenario.name);
+      if (scenario.row.projectCommentId === undefined) {
+        assert.ok(observed.every(item => item.ConditionCheck.ConditionExpression.includes("attribute_not_exists(#observed4)")),
+          "the final CAS fences that the legacy row still has no project comment ID");
+      }
+    } else assert.equal(transactions.length, before, scenario.name);
+  }
+});
