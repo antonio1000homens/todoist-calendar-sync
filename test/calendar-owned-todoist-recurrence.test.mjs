@@ -268,6 +268,9 @@ test("finite fixed monthly day lists preserve every date and the inclusive end",
   assert.equal(recurrence.dueString, "every 2, 15, 27 starting 2 Jan 2027 and ending 31 Mar 2027");
   assert.deepEqual(recurrence.monthDays, [2, 15, 27]);
   const task = { id: "month-day-task", ...calendarOwnedRecurringTaskPayload(schedule[0], recurrence, "Europe/London") };
+  assert.match(calendarOwnedRecurringTaskPayload(schedule[1], recurrence, "Europe/London").due.string,
+    /starting 2 Jan 2027 and ending 31 Mar 2027$/i,
+    "a general multi-date monthly UNTIL projection must not re-anchor from a later instance");
   assert.equal(matchesCalendarOwnedRecurringTask(task, schedule[0], recurrence, "Europe/London"), true,
     JSON.stringify(calendarOwnedRecurringTaskReadback(task, schedule[0], recurrence, "Europe/London")));
   assert.equal(calendarOwnedTodoistRecurrence(master, schedule.slice(1), "Europe/London"), undefined);
@@ -312,7 +315,10 @@ test("finite weekly UNTIL payload starts at the verified outstanding occurrence 
   assert.equal(schedule.at(-1).start.date,"2027-03-16");
   assert.equal(schedule.some(item=>item.start.date>"2027-03-19"),false);
   const active=schedule[1];
-  const payload=calendarOwnedRecurringTaskPayload(active,recurrence,"Europe/London");
+  const ordinaryProjection=calendarOwnedRecurringTaskPayload(active,recurrence,"Europe/London");
+  assert.match(ordinaryProjection.due.string,/starting 29 Dec 2026 and ending 19 Mar 2027$/i,
+    "general UNTIL projections retain their original anchor");
+  const payload=calendarOwnedRecurringTaskPayload(active,recurrence,"Europe/London",true);
   assert.match(payload.due.string,/starting 5 Jan 2027 and ending 19 Mar 2027$/i);
   assert.equal(payload.due.date,"2027-01-05");
   assert.equal(todoistRecurrenceToRrule({id:"task",due:payload.due},{start:"2027-01-05",timeZone:"Europe/London"}),

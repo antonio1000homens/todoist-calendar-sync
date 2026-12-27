@@ -306,6 +306,76 @@ test("finite repair readback mismatch does not commit a baseline or blindly roll
   assert.deepEqual(f.mapped().syncBaseline,baseline,"unverified provider state is not committed as baseline");
   assert.equal(f.audits.some(entry=>entry.action==="calendar_recurrence_rule_edit_readback_mismatch"),true);
 });
+test("finite repair rejects a predecessor version change after authority verification",async()=>{
+  const f=await alreadyReboundFixture();
+  const baseline=structuredClone(f.mapped().syncBaseline);
+  const getEvent=f.calendar.getEvent.bind(f.calendar);
+  let predecessorReads=0,taskWrites=0;
+  f.calendar.getEvent=async id=>{
+    const observed=await getEvent(id);
+    if(id===oldId&&++predecessorReads===2) {
+      f.events.set(oldId,{...f.events.get(oldId),etag:"predecessor-changed-after-authority"});
+    }
+    return observed;
+  };
+  f.todoist.upsertTask=async(payload,id)=>{
+    taskWrites+=1;
+    f.task={...f.task,...payload};
+    return {...structuredClone(f.task),id};
+  };
+  await f.sync.process(f.delivery);
+  assert.equal(taskWrites,0,"the final pre-write check must compare with the predecessor version authority verified");
+  assert.deepEqual(f.mapped().syncBaseline,baseline,
+    JSON.stringify({message:"no baseline commit follows stale predecessor evidence",writes:f.writes,audits:f.audits}));
+});
+test("finite snapshot repair uses the same predecessor version guard and rejects stale proof",async()=>{
+  const f=await alreadyReboundFixture();
+  const getEvent=f.calendar.getEvent.bind(f.calendar);
+  let predecessorReads=0,taskWrites=0;
+  f.calendar.getEvent=async id=>{
+    const observed=await getEvent(id);
+    if(id===oldId&&++predecessorReads===2) {
+      f.events.set(oldId,{...f.events.get(oldId),etag:"snapshot-predecessor-changed-after-authority"});
+    }
+    return observed;
+  };
+  f.todoist.upsertTask=async(payload,id)=>{taskWrites+=1;f.task={...f.task,...payload};return {...f.task,id};};
+  const baseline=structuredClone(f.mapped().syncBaseline);
+  const result=await reconcileUnmappedCalendar(profile,f.state,async()=>({calendar:f.calendar,todoist:f.todoist}),
+    new ReconciliationMutationBudget(10));
+  assert.equal(taskWrites,0,"snapshot recovery must use the guarded series writer");
+  assert.equal(result.conflicts,1,JSON.stringify({result,audits:f.audits}));
+  assert.deepEqual(f.mapped().syncBaseline,baseline,"stale predecessor evidence cannot commit a baseline");
+});
+for(const [label,corrupt] of [
+  ["stale predecessor cutoff",shared=>{shared.syncHistoryCutoff="2026-12-15";}],
+  ["missing predecessor link",shared=>{delete shared.syncHistoryMasterId;}],
+  ["malformed split version",shared=>{shared.syncSplitVersion="2";}],
+  ["contradictory predecessor link",shared=>{shared.syncHistoryMasterId="other-master";}],
+]) {
+  test(`Phase B classification rejects ${label} without verified split lineage`,async()=>{
+    const f=await alreadyReboundFixture();
+    const master=f.events.get(masterId);
+    corrupt(master.extendedProperties.shared);
+    const outcome=await f.sync.preserveTodoistPhaseBNativeMaster(f.delivery,f.task,master,f.mapped(),f.todoist);
+    assert.equal(outcome,"blocked");
+    assert.deepEqual(f.writes,[]);
+    assert.equal(f.audits.at(-1).action,"todoist_phase_b_native_identity_conflict");
+    assert.equal(f.audits.at(-1).detail.reason,"split_lineage_not_verified");
+  });
+}
+test("unrelated task-ID native series keeps ordinary Phase B classification",async()=>{
+  const f=await alreadyReboundFixture();
+  const master=f.events.get(masterId);
+  const shared=master.extendedProperties.shared;
+  delete shared.syncSplitVersion;
+  delete shared.syncHistoryMasterId;
+  delete shared.syncHistoryCutoff;
+  const outcome=await f.sync.preserveTodoistPhaseBNativeMaster(f.delivery,f.task,master,f.mapped(),f.todoist);
+  assert.equal(outcome,"unsupported");
+  assert.equal(f.audits.at(-1).action,"todoist_recurrence_unsupported_rule");
+  assert.deepEqual(f.writes,[]);
+});
 test("finite split authority rejects task-ID series without the exact split proof",async()=>{
   const f=await alreadyReboundFixture();
   const mapping=f.mapped(), master=f.events.get(masterId), occurrence=f.events.get(activeId);
