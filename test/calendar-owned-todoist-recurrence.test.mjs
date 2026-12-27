@@ -297,6 +297,32 @@ test("finite all-day weekly UNTIL preserves its inclusive boundary after exact i
     "an incomplete finite occurrence inventory is rejected");
 });
 
+test("finite weekly UNTIL payload starts at the verified outstanding occurrence and keeps the inclusive end", async () => {
+  const master={id:"finite-continuation",iCalUID:"finite-continuation-series",summary:"Task",
+    start:{date:"2026-12-29"},recurrence:["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]};
+  const schedule=Array.from({length:12},(_,index)=>{
+    const date=new Date(Date.UTC(2026,11,29+index*7)).toISOString().slice(0,10);
+    return {id:`finite-${date}`,recurringEventId:master.id,status:"confirmed",originalStartTime:{date},
+      start:{date},end:{date:new Date(Date.parse(`${date}T00:00:00Z`)+86400000).toISOString().slice(0,10)}};
+  });
+  const recurrence=await verifiedCalendarOwnedRecurrence(master,schedule,"Europe/London");
+  assert.ok(recurrence);
+  assert.equal(recurrence.endDate,"2027-03-19");
+  assert.equal(schedule.length,12);
+  assert.equal(schedule.at(-1).start.date,"2027-03-16");
+  assert.equal(schedule.some(item=>item.start.date>"2027-03-19"),false);
+  const active=schedule[1];
+  const payload=calendarOwnedRecurringTaskPayload(active,recurrence,"Europe/London");
+  assert.match(payload.due.string,/starting 5 Jan 2027 and ending 19 Mar 2027$/i);
+  assert.equal(payload.due.date,"2027-01-05");
+  assert.equal(todoistRecurrenceToRrule({id:"task",due:payload.due},{start:"2027-01-05",timeZone:"Europe/London"}),
+    "RRULE:FREQ=WEEKLY;BYDAY=TU;UNTIL=20270319");
+  const endingOnly={id:"task",due:{...payload.due,
+    string:"every Tuesday ending 19 Mar 2027"}};
+  assert.equal(calendarOwnedRecurringTaskReadback(endingOnly,active,recurrence,"Europe/London").matches,true,
+    "provider ending-only canonicalization is accepted by semantic readback");
+});
+
 test("finite weekly COUNT verifies more than the shared 100-occurrence comparison window", () => {
   const start = "2027-01-01";
   const master = { id: "master", start: { date: start }, recurrence: ["RRULE:FREQ=WEEKLY;COUNT=101"] };

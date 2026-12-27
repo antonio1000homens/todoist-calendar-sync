@@ -3,8 +3,11 @@ import test from "node:test";
 import { profiles } from "../dist/config.js";
 import { Synchronizer } from "../dist/sync.js";
 import { calendarOwnedTodoistRecurrence } from "../dist/calendar-owned-todoist-recurrence.js";
-import { mirroredMetadataHash } from "../dist/provider-sync-baseline.js";
+import { mirroredMetadataHash, providerSyncBaseline } from "../dist/provider-sync-baseline.js";
 import { parseMappingComment, mappingFromProjectMappingComment, serializeMappingComment } from "../dist/mapping-comments.js";
+import { reconcileUnmappedCalendar } from "../dist/calendar-reconciliation.js";
+import { ReconciliationMutationBudget } from "../dist/mutation-budget.js";
+import { calendarFiniteSplitContinuationRepairAuthority } from "../dist/recurrence-repair-authority.js";
 
 const profile = "home";
 const { calendarId, todoistProjectId: projectId } = profiles[profile];
@@ -71,6 +74,14 @@ function fixture() {
     async getTimeZone(){return "Europe/London"},
     async listTasks(){return [structuredClone(f.task)]},
     async listProjectComments(){return structuredClone(f.comments)},
+    async upsertProjectComment(project,content,existingId){
+      assert.equal(project,projectId);
+      const index=existingId?f.comments.findIndex(comment=>comment.id===existingId):-1;
+      const comment={id:existingId||"mapping-comment-new",project_id:project,content};
+      if(index>=0)f.comments[index]=comment;else f.comments.push(comment);
+      f.writes.push("mapping");
+      return structuredClone(comment);
+    },
     async updateTaskMetadata(id,metadata){assert.equal(id,taskId);f.task={...f.task,...metadata};f.writes.push("task");return structuredClone(f.task)},
     async updateComment(id,content){assert.equal(id,stale.projectCommentId);if(f.failAt==="comment")throw new Error("simulated provider failure");
       f.comments[0]={...f.comments[0],content};f.writes.push("comment");return structuredClone(f.comments[0]);}
@@ -102,9 +113,25 @@ function fixture() {
   };
   f.mapped=mapped;
   f.sync=sync;
+  f.state=state;
   f.calendar=calendar;
   f.todoist=todoist;
   f.delivery=delivery;
+  return f;
+}
+async function alreadyReboundFixture() {
+  const f=fixture();
+  assert.equal(await f.run(),true,"the fixture first establishes the verified reciprocal split lineage");
+  f.writes.length=0;
+  const master=f.events.get(masterId), active=f.events.get(activeId);
+  const rebound={...f.mapped(),eventId:masterId,masterEventId:masterId,seriesId:taskId,
+    activeInstanceId:undefined,originalStart:undefined,activeEffectiveStart:undefined,
+    syncBaseline:providerSyncBaseline(f.task,active,master),mappingRevision:8};
+  master.extendedProperties.shared.syncSeriesId=taskId;
+  f.comments[0].content=serializeMappingComment(rebound,projectId);
+  f.refreshObservedMapping();
+  f.sync.providerMappingByEvent=async()=>f.mapped();
+  f.sync.providerSeriesMapping=async()=>f.mapped();
   return f;
 }
 test("verified adjacent historical and successor series rebind the same task and preserve the Jan 5 due",async()=>{
@@ -161,7 +188,7 @@ test("scheduled reconciliation finds and guards a bounded continuation linked to
   assert.deepEqual(f.events.get(masterId).recurrence,["RRULE:FREQ=WEEKLY;WKST=MO;UNTIL=20270319;BYDAY=TU"]);
   assert.equal(f.task.due.date,"2027-01-05");
 });
-test("scheduled reconciliation repairs a split before verifying the stale predecessor mapping",async()=>{
+test("scheduled reconciliation repairs a split without routing through the legacy verifier",async()=>{
   const f=fixture(), verified=[], repairs=[];
   delete f.calendar.listLinkedEventsByTodoistTaskId;
   f.calendar.listTaskLinkInventory=async()=>[...f.events.values()].map(event=>structuredClone(event));
@@ -175,11 +202,141 @@ test("scheduled reconciliation repairs a split before verifying the stale predec
   assert.equal(summary.repaired,1,JSON.stringify(f.audits));
   assert.deepEqual(repairs,[masterId]);
   assert.equal(summary.unverified,0,JSON.stringify(f.audits));
-  assert.deepEqual(verified,[{id:taskId,masterId}]);
+  assert.deepEqual(verified,[]);
   assert.equal(f.mapped().masterEventId,masterId);
   assert.equal(f.mapped().mappingRevision,22);
   assert.deepEqual(f.task.due,{date:"2027-01-05",is_recurring:true,string:"every Tue"});
   assert.deepEqual(f.writes,[masterId,oldId,"task","comment"]);
+});
+test("already-rebound finite continuation mirrors its UNTIL without moving the outstanding due",async()=>{
+  const f=await alreadyReboundFixture();
+  const master=f.events.get(masterId);
+  const due=structuredClone(f.task.due);
+  const projectCommentId=f.mapped().projectCommentId;
+  f.todoist.upsertTask=async(payload,id)=>{
+    assert.equal(id,taskId);
+    f.writes.push("recurrence");
+    f.task={...f.task,...payload};
+    return structuredClone(f.task);
+  };
+  const first=await f.sync.reconcile(profile);
+  assert.equal(first.repaired,1,JSON.stringify({first,audits:f.audits}));
+  assert.equal(f.task.id,taskId);
+  assert.deepEqual(f.task.due.date,due.date);
+  assert.equal(f.task.due.is_recurring,true);
+  assert.match(f.task.due.string,/ending 19 Mar 2027/i);
+  assert.deepEqual(f.events.get(masterId).recurrence,master.recurrence);
+  assert.equal(f.mapped().seriesId,taskId);
+  const writes=f.writes.filter(value=>value==="recurrence").length;
+  assert.equal(writes,1);
+  const second=await f.sync.reconcile(profile);
+  assert.equal(second.converged,1,JSON.stringify({second,audits:f.audits}));
+  assert.equal(f.writes.filter(value=>value==="recurrence").length,writes);
+  assert.equal(f.audits.some(entry=>entry.action==="todoist_recurrence_finite_boundary_not_mirrored"),false);
+  assert.equal(f.mapped().projectCommentId,projectCommentId);
+  assert.equal(f.comments.length,1);
+  f.task={...f.task,updated_at:"2027-01-12T00:00:00Z",due:{...f.task.due,date:"2027-01-12"}};
+  const advanced=await f.sync.reconcile(profile);
+  assert.equal(f.task.due.date,"2027-01-12");
+  assert.equal(f.writes.filter(value=>value==="recurrence").length,writes,
+    JSON.stringify({advanced,audits:f.audits}));
+});
+test("normal Calendar delivery repairs the already-rebound finite boundary in the existing task",async()=>{
+  const f=await alreadyReboundFixture();
+  const projectCommentId=f.mapped().projectCommentId;
+  f.todoist.upsertTask=async(payload,id)=>{
+    assert.equal(id,taskId);
+    const start=payload.due.string.match(/\bstarting\s+(\d{1,2}\s+[A-Za-z]{3}\s+\d{4})/i)?.[1];
+    assert.ok(start,"provider stub honors the natural-language start clause");
+    const parsed=new Date(`${start} 00:00:00Z`);
+    f.task={...f.task,...payload,due:{...payload.due,date:parsed.toISOString().slice(0,10)}};
+    f.writes.push("recurrence");
+    return structuredClone(f.task);
+  };
+  await f.sync.process(f.delivery);
+  assert.equal(f.task.id,taskId);
+  assert.equal(f.task.due.date,"2027-01-05");
+  assert.match(f.task.due.string,/starting 5 Jan 2027 and ending 19 Mar 2027/i);
+  assert.equal(f.writes.filter(value=>value==="recurrence").length,1);
+  const observed=providerSyncBaseline(f.task,f.events.get(activeId),f.events.get(masterId));
+  assert.equal(f.mapped().syncBaseline.todoist.recurrence,observed.todoist.recurrence);
+  assert.equal(f.mapped().syncBaseline.calendar.recurrence,observed.calendar.recurrence);
+  assert.equal(f.mapped().projectCommentId,projectCommentId);
+  assert.equal(f.comments.length,1);
+  const writes=f.writes.filter(value=>value==="recurrence").length;
+  await f.sync.process(f.delivery);
+  assert.equal(f.writes.filter(value=>value==="recurrence").length,writes,"Calendar delivery replay is idempotent");
+});
+test("Calendar snapshot recovery uses the same verified finite split authority",async()=>{
+  const f=await alreadyReboundFixture();
+  const projectCommentId=f.mapped().projectCommentId;
+  f.todoist.upsertTask=async(payload,id)=>{
+    assert.equal(id,taskId);
+    f.task={...f.task,...payload};
+    f.writes.push("recurrence");
+    return structuredClone(f.task);
+  };
+  const result=await reconcileUnmappedCalendar(profile,f.state,async()=>({calendar:f.calendar,todoist:f.todoist}),
+    new ReconciliationMutationBudget(10));
+  assert.equal(result.rebound,0);
+  assert.equal(result.conflicts,0,JSON.stringify(f.audits));
+  assert.equal(f.task.id,taskId);
+  assert.equal(f.task.due.date,"2027-01-05");
+  assert.match(f.task.due.string,/ending 19 Mar 2027/i);
+  assert.equal(f.writes.filter(value=>value==="recurrence").length,1);
+  const observed=providerSyncBaseline(f.task,f.events.get(activeId),f.events.get(masterId));
+  assert.equal(f.mapped().syncBaseline.todoist.recurrence,observed.todoist.recurrence);
+  assert.equal(f.mapped().syncBaseline.calendar.recurrence,observed.calendar.recurrence);
+  assert.equal(f.mapped().projectCommentId,projectCommentId);
+  assert.equal(f.comments.length,1);
+});
+test("finite repair readback mismatch does not commit a baseline or blindly roll back",async()=>{
+  const f=await alreadyReboundFixture();
+  const baseline=structuredClone(f.mapped().syncBaseline);
+  let writes=0;
+  f.todoist.upsertTask=async(payload,id)=>{
+    assert.equal(id,taskId);
+    writes+=1;
+    f.task={...f.task,...payload,due:{...payload.due,date:"2026-12-29"}};
+    return structuredClone(f.task);
+  };
+  await f.sync.process(f.delivery);
+  assert.equal(writes,1,"no blind rollback overwrites the provider readback");
+  assert.equal(f.task.due.date,"2026-12-29");
+  assert.deepEqual(f.mapped().syncBaseline,baseline,"unverified provider state is not committed as baseline");
+  assert.equal(f.audits.some(entry=>entry.action==="calendar_recurrence_rule_edit_readback_mismatch"),true);
+});
+test("finite split authority rejects task-ID series without the exact split proof",async()=>{
+  const f=await alreadyReboundFixture();
+  const mapping=f.mapped(), master=f.events.get(masterId), occurrence=f.events.get(activeId);
+  const recurrence=calendarOwnedTodoistRecurrence(master,await f.calendar.listInstances(masterId),"Europe/London");
+  const evidence={profile,calendarId,projectId,predecessor:f.events.get(oldId),occurrence,recurrence,
+    predecessorFuture:f.future,predecessorExceptions:f.exceptions,
+    instances:await f.calendar.listInstances(masterId),mappings:[mapping],taskOwner:mapping,
+    aliases:await f.calendar.listLinkedEventsByTodoistTaskId(taskId),timeZone:"Europe/London"};
+  assert.equal(calendarFiniteSplitContinuationRepairAuthority(mapping,f.task,master,evidence),"repair");
+  const rejects=[
+    ["unrelated native series",{...evidence,predecessor:{...evidence.predecessor,
+      extendedProperties:{shared:{}}}}],
+    ["missing predecessor",{...evidence,predecessor:{...evidence.predecessor,id:"missing-predecessor"}}],
+    ["ambiguous comment claims",{...evidence,mappings:[mapping,{...mapping,projectCommentId:"other-comment"}]}],
+    ["foreign task owner",{...evidence,taskOwner:{...mapping,profile:"work"}}],
+    ["competing Calendar alias",{...evidence,aliases:[...evidence.aliases,{id:"another-series",status:"confirmed"}]}],
+    ["incomplete finite inventory",{...evidence,instances:evidence.instances.slice(1)}],
+    ["moved current occurrence",{...evidence,occurrence:{...occurrence,start:{date:"2027-01-06"}}}],
+    ["cross-profile Calendar correlation",{...evidence,predecessor:evidence.predecessor,
+      occurrence:{...occurrence,extendedProperties:{shared:{syncProfile:"work"}}}}],
+  ];
+  for(const [label,changed] of rejects) {
+    assert.equal(calendarFiniteSplitContinuationRepairAuthority(mapping,f.task,master,changed),"ambiguous",label);
+  }
+  assert.equal(calendarFiniteSplitContinuationRepairAuthority({...mapping,syncBaseline:undefined},f.task,master,evidence),
+    "ambiguous","missing baseline");
+  assert.equal(calendarFiniteSplitContinuationRepairAuthority(mapping,{...f.task,
+    due:{...f.task.due,date:"2027-01-12"}},master,evidence),"ambiguous","independently advanced due");
+  assert.equal(calendarFiniteSplitContinuationRepairAuthority(mapping,{...f.task,
+    due:{...f.task.due,string:"every Wednesday"}},master,evidence),"ambiguous","independent recurrence edit");
+  assert.deepEqual(f.writes,[]);
 });
 test("bounded future successor does not rebind before Todoist naturally reaches its first occurrence",async()=>{
   const f=fixture();

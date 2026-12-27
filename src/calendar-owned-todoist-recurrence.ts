@@ -978,7 +978,7 @@ function projectionDueString(
   const effective = event.start?.dateTime || event.start?.date;
   const zone = verifiedTimeZone || semantic?.timeZone;
   if (!semantic || (semantic.count !== undefined && !recurrence.endDate)
-    || semantic.until !== undefined || !original || !effective
+    || !original || !effective
     || (original.includes("T") && !zone)) return recurrence.dueString;
   const anchor = recurrenceCivilAnchor(original, zone);
   const active = recurrenceCivilAnchor(effective, zone);
