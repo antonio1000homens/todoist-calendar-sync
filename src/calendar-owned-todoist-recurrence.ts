@@ -972,13 +972,15 @@ function projectionDueString(
   event: CalendarEvent,
   recurrence: CalendarOwnedTodoistRecurrence,
   verifiedTimeZone?: string,
+  allowVerifiedFiniteSplitReanchor = false,
 ): string {
   const semantic = recurrence.semantic;
   const original = event.originalStartTime?.dateTime || event.originalStartTime?.date;
   const effective = event.start?.dateTime || event.start?.date;
   const zone = verifiedTimeZone || semantic?.timeZone;
   if (!semantic || (semantic.count !== undefined && !recurrence.endDate)
-    || semantic.until !== undefined || !original || !effective
+    || semantic.until !== undefined && !allowVerifiedFiniteSplitReanchor
+    || !original || !effective
     || (original.includes("T") && !zone)) return recurrence.dueString;
   const anchor = recurrenceCivilAnchor(original, zone);
   const active = recurrenceCivilAnchor(effective, zone);
@@ -996,6 +998,7 @@ export function calendarOwnedRecurringTaskPayload(
   event: CalendarEvent,
   recurrence: CalendarOwnedTodoistRecurrence,
   verifiedTimeZone?: string,
+  allowVerifiedFiniteSplitReanchor = false,
 ): Omit<TodoistTask, "id"> {
   const start = event.start || {};
   return {
@@ -1004,7 +1007,7 @@ export function calendarOwnedRecurringTaskPayload(
     due: {
       ...(start.dateTime ? { datetime: start.dateTime, ...(verifiedTimeZone || start.timeZone ? { timezone: verifiedTimeZone || start.timeZone } : {}) } : {}),
       ...(start.date ? { date: start.date } : {}),
-      string: projectionDueString(event, recurrence, verifiedTimeZone),
+      string: projectionDueString(event, recurrence, verifiedTimeZone, allowVerifiedFiniteSplitReanchor),
       lang: "en",
       is_recurring: true,
     },
