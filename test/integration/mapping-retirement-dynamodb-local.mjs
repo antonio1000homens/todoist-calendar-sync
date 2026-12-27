@@ -306,6 +306,32 @@ test("real DynamoDB Local retirement transactions", async t => {
       assert.equal(await begin(), undefined);
     });
 
+    await t.test("fresh terminal proof retires legacy MAP rows without comment ID or revision under exact CAS", async () => {
+      const m = { profile: "home", taskId: "local-legacy-comment-task", eventId: "local-legacy-comment-event",
+        projectId: "local-legacy-project", projectCommentId: "current-provider-comment", mappingRevision: 13,
+        updatedAt: old };
+      const maps = [key(`EVENT#home#${m.eventId}`, "MAP"), key(`TASK#home#${m.taskId}`, "MAP"),
+        key(`TASKOWNER#${m.taskId}`, "MAP")];
+      const legacy = { profile: m.profile, taskId: m.taskId, eventId: m.eventId, projectId: m.projectId, updatedAt: old };
+      const proofKey = key(`COMPLETED_EVENT#home#${m.eventId}`);
+      await put(proofKey, { profile: m.profile, taskId: m.taskId, eventId: m.eventId, completedAt: old });
+      const begin = () => state.beginMappingRetirement(m, { kind: "completed", completedAt: old, freshTerminal: true });
+      const finish = token => state.retireVerifiedCompletedStandaloneMapping(m, old, undefined, token, true);
+      for (const k of maps) await put(k, legacy);
+      const token = await begin();
+      assert.equal(typeof token, "string", "fresh provider proof admits exact legacy rows");
+      await put(maps[1], { ...legacy, projectCommentId: m.projectCommentId });
+      assert.equal(await finish(token), false, "a legacy row changing after reservation fails the final CAS");
+      assert.ok(await get(proofKey));
+      for (const k of maps) assert.ok(await get(k));
+      await state.endMappingRetirement(m.taskId, token);
+      for (const k of maps) await put(k, legacy);
+      const retry = await begin();
+      assert.equal(typeof retry, "string");
+      assert.equal(await finish(retry), true);
+      for (const k of [...maps, proofKey]) assert.equal(await get(k), undefined);
+    });
+
     await t.test("provider-only completed comment lease fences absent rows and detects competing mapping",async()=>{
       const {profiles}=await import("../../dist/config.js");
       const m={profile:"home",taskId:"missing-calendar-task",eventId:"missing-calendar-event",projectId:profiles.home.todoistProjectId,
